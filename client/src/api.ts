@@ -110,13 +110,13 @@ export const api = {
 
   // Rules
   async getRules(): Promise<Rule[]> {
-    const res = await fetch(`${API_BASE}/rules`);
+    const res = await fetch(`${getApiBase()}/rules`);
     const data = await res.json();
     return data.rules || [];
   },
 
   async createRule(rule: Partial<Rule>): Promise<void> {
-    const res = await fetch(`${API_BASE}/rules`, {
+    const res = await fetch(`${getApiBase()}/rules`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
@@ -126,7 +126,7 @@ export const api = {
   },
 
   async updateRule(id: number, rule: Partial<Rule>): Promise<void> {
-    const res = await fetch(`${API_BASE}/rules/${id}`, {
+    const res = await fetch(`${getApiBase()}/rules/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
@@ -136,11 +136,11 @@ export const api = {
   },
 
   async deleteRule(id: number): Promise<void> {
-    await fetch(`${API_BASE}/rules/${id}`, { method: 'DELETE' });
+    await fetch(`${getApiBase()}/rules/${id}`, { method: 'DELETE' });
   },
 
   async testRule(text: string, platform = 'all'): Promise<any> {
-    const res = await fetch(`${API_BASE}/rules/test`, {
+    const res = await fetch(`${getApiBase()}/rules/test`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, platform })
@@ -150,13 +150,13 @@ export const api = {
 
   // Scheduled Posts
   async getPosts(): Promise<ScheduledPost[]> {
-    const res = await fetch(`${API_BASE}/posts`);
+    const res = await fetch(`${getApiBase()}/posts`);
     const data = await res.json();
     return data.posts || [];
   },
 
   async createPost(post: Partial<ScheduledPost>): Promise<void> {
-    const res = await fetch(`${API_BASE}/posts`, {
+    const res = await fetch(`${getApiBase()}/posts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(post)
@@ -166,11 +166,11 @@ export const api = {
   },
 
   async deletePost(id: number): Promise<void> {
-    await fetch(`${API_BASE}/posts/${id}`, { method: 'DELETE' });
+    await fetch(`${getApiBase()}/posts/${id}`, { method: 'DELETE' });
   },
 
   async publishPostNow(id: number): Promise<void> {
-    const res = await fetch(`${API_BASE}/posts/${id}/publish-now`, { method: 'POST' });
+    const res = await fetch(`${getApiBase()}/posts/${id}/publish-now`, { method: 'POST' });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
   },
@@ -188,7 +188,7 @@ export const api = {
     const formData = new FormData();
     formData.append('media', file);
 
-    const res = await fetch(`${API_BASE}/upload`, {
+    const res = await fetch(`${getApiBase()}/upload`, {
       method: 'POST',
       body: formData
     });
@@ -200,13 +200,13 @@ export const api = {
 
   // Comments / Inbox
   async getComments(filter = 'all', platform = 'all'): Promise<CommentItem[]> {
-    const res = await fetch(`${API_BASE}/comments?filter=${filter}&platform=${platform}`);
+    const res = await fetch(`${getApiBase()}/comments?filter=${filter}&platform=${platform}`);
     const data = await res.json();
     return data.comments || [];
   },
 
   async replyToComment(id: string, text: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/comments/${id}/reply`, {
+    const res = await fetch(`${getApiBase()}/comments/${id}/reply`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text })
@@ -217,13 +217,13 @@ export const api = {
 
   // Settings
   async getSettings(): Promise<Record<string, string>> {
-    const res = await fetch(`${API_BASE}/settings`);
+    const res = await fetch(`${getApiBase()}/settings`);
     const data = await res.json();
     return data.settings || {};
   },
 
   async updateSettings(settings: Record<string, string>): Promise<void> {
-    const res = await fetch(`${API_BASE}/settings`, {
+    const res = await fetch(`${getApiBase()}/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settings)
@@ -238,13 +238,13 @@ export const api = {
     if (status !== 'all') params.append('status', status);
     if (search) params.append('search', search);
 
-    const res = await fetch(`${API_BASE}/whatsapp/contacts?${params.toString()}`);
+    const res = await fetch(`${getApiBase()}/whatsapp/contacts?${params.toString()}`);
     const data = await res.json();
     return data.contacts || [];
   },
 
   async saveWhatsAppContact(contact: any): Promise<void> {
-    const res = await fetch(`${API_BASE}/whatsapp/contacts`, {
+    const res = await fetch(`${getApiBase()}/whatsapp/contacts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(contact)
@@ -254,17 +254,17 @@ export const api = {
   },
 
   async deleteWhatsAppContact(id: number): Promise<void> {
-    await fetch(`${API_BASE}/whatsapp/contacts/${id}`, { method: 'DELETE' });
+    await fetch(`${getApiBase()}/whatsapp/contacts/${id}`, { method: 'DELETE' });
   },
 
   async getWhatsAppMessages(phone: string): Promise<{ contact: any; messages: any[] }> {
-    const res = await fetch(`${API_BASE}/whatsapp/messages/${encodeURIComponent(phone)}`);
+    const res = await fetch(`${getApiBase()}/whatsapp/messages/${encodeURIComponent(phone)}`);
     const data = await res.json();
     return { contact: data.contact, messages: data.messages || [] };
   },
 
   async sendWhatsAppMessage(phone: string, message: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/whatsapp/send`, {
+    const res = await fetch(`${getApiBase()}/whatsapp/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone_number: phone, message })
@@ -275,7 +275,7 @@ export const api = {
   },
 
   async broadcastWhatsApp(template: string, status = 'all', tag = ''): Promise<{ sentCount: number }> {
-    const res = await fetch(`${API_BASE}/whatsapp/broadcast`, {
+    const res = await fetch(`${getApiBase()}/whatsapp/broadcast`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message_template: template, filter_status: status, filter_tag: tag })
@@ -286,7 +286,7 @@ export const api = {
   },
 
   async simulateWhatsApp(phone: string, senderName: string, message: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/whatsapp/simulate`, {
+    const res = await fetch(`${getApiBase()}/whatsapp/simulate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone_number: phone, sender_name: senderName, message })
@@ -297,13 +297,13 @@ export const api = {
   },
 
   async getWhatsAppSettings(): Promise<any> {
-    const res = await fetch(`${API_BASE}/whatsapp/settings`);
+    const res = await fetch(`${getApiBase()}/whatsapp/settings`);
     const data = await res.json();
     return data.settings || {};
   },
 
   async saveWhatsAppSettings(settings: any): Promise<void> {
-    const res = await fetch(`${API_BASE}/whatsapp/settings`, {
+    const res = await fetch(`${getApiBase()}/whatsapp/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settings)
@@ -314,19 +314,19 @@ export const api = {
 
   // WhatsApp Web QR Code Link
   async getWhatsAppWebStatus(): Promise<{ status: string; qrCode: string | null; user: any }> {
-    const res = await fetch(`${API_BASE}/whatsapp/web/status`);
+    const res = await fetch(`${getApiBase()}/whatsapp/web/status`);
     const data = await res.json();
     return data;
   },
 
   async connectWhatsAppWeb(): Promise<{ status: string; qrCode: string | null; user: any }> {
-    const res = await fetch(`${API_BASE}/whatsapp/web/connect`, { method: 'POST' });
+    const res = await fetch(`${getApiBase()}/whatsapp/web/connect`, { method: 'POST' });
     const data = await res.json();
     return data;
   },
 
   async disconnectWhatsAppWeb(): Promise<void> {
-    await fetch(`${API_BASE}/whatsapp/web/disconnect`, { method: 'POST' });
+    await fetch(`${getApiBase()}/whatsapp/web/disconnect`, { method: 'POST' });
   },
 
   // Instagram Leads & DM Automation
@@ -334,13 +334,13 @@ export const api = {
     const params = new URLSearchParams();
     if (status && status !== 'all') params.append('status', status);
     if (search) params.append('search', search);
-    const res = await fetch(`${API_BASE}/instagram/leads?${params.toString()}`);
+    const res = await fetch(`${getApiBase()}/instagram/leads?${params.toString()}`);
     const data = await res.json();
     return data.leads || [];
   },
 
   async createInstagramLead(lead: any): Promise<any> {
-    const res = await fetch(`${API_BASE}/instagram/leads`, {
+    const res = await fetch(`${getApiBase()}/instagram/leads`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(lead)
@@ -351,7 +351,7 @@ export const api = {
   },
 
   async updateInstagramLead(id: number, lead: any): Promise<void> {
-    const res = await fetch(`${API_BASE}/instagram/leads/${id}`, {
+    const res = await fetch(`${getApiBase()}/instagram/leads/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(lead)
@@ -361,17 +361,17 @@ export const api = {
   },
 
   async deleteInstagramLead(id: number): Promise<void> {
-    await fetch(`${API_BASE}/instagram/leads/${id}`, { method: 'DELETE' });
+    await fetch(`${getApiBase()}/instagram/leads/${id}`, { method: 'DELETE' });
   },
 
   async getInstagramMessages(username: string): Promise<any[]> {
-    const res = await fetch(`${API_BASE}/instagram/messages/${encodeURIComponent(username)}`);
+    const res = await fetch(`${getApiBase()}/instagram/messages/${encodeURIComponent(username)}`);
     const data = await res.json();
     return data.messages || [];
   },
 
   async sendInstagramMessage(username: string, text: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/instagram/messages/send`, {
+    const res = await fetch(`${getApiBase()}/instagram/messages/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, text })
@@ -382,7 +382,7 @@ export const api = {
   },
 
   async simulateInstagram(username: string, fullName: string, messageText: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/instagram/simulate`, {
+    const res = await fetch(`${getApiBase()}/instagram/simulate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, fullName, messageText })
@@ -393,7 +393,7 @@ export const api = {
   },
 
   async broadcastInstagram(template: string, targetStatus = 'all', targetTag = ''): Promise<{ count: number }> {
-    const res = await fetch(`${API_BASE}/instagram/broadcast`, {
+    const res = await fetch(`${getApiBase()}/instagram/broadcast`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ template, targetStatus, targetTag })
@@ -404,13 +404,13 @@ export const api = {
   },
 
   async getInstagramSettings(): Promise<any> {
-    const res = await fetch(`${API_BASE}/instagram/settings`);
+    const res = await fetch(`${getApiBase()}/instagram/settings`);
     const data = await res.json();
     return data.settings || {};
   },
 
   async saveInstagramSettings(settings: any): Promise<void> {
-    const res = await fetch(`${API_BASE}/instagram/settings`, {
+    const res = await fetch(`${getApiBase()}/instagram/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settings)
@@ -421,7 +421,7 @@ export const api = {
 
   // Telegram Integration & Leads Automation
   async connectTelegram(botToken: string, channelId = ''): Promise<any> {
-    const res = await fetch(`${API_BASE}/channels/connect-telegram`, {
+    const res = await fetch(`${getApiBase()}/channels/connect-telegram`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ botToken, channelId })
@@ -432,7 +432,7 @@ export const api = {
   },
 
   async verifyTelegramBot(botToken: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/telegram/verify`, {
+    const res = await fetch(`${getApiBase()}/telegram/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ botToken })
@@ -457,13 +457,13 @@ export const api = {
     const params = new URLSearchParams();
     if (status && status !== 'all') params.append('status', status);
     if (search) params.append('search', search);
-    const res = await fetch(`${API_BASE}/telegram/leads?${params.toString()}`);
+    const res = await fetch(`${getApiBase()}/telegram/leads?${params.toString()}`);
     const data = await res.json();
     return data.leads || [];
   },
 
   async createTelegramLead(lead: any): Promise<any> {
-    const res = await fetch(`${API_BASE}/telegram/leads`, {
+    const res = await fetch(`${getApiBase()}/telegram/leads`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(lead)
@@ -474,7 +474,7 @@ export const api = {
   },
 
   async updateTelegramLead(id: number, lead: any): Promise<void> {
-    const res = await fetch(`${API_BASE}/telegram/leads/${id}`, {
+    const res = await fetch(`${getApiBase()}/telegram/leads/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(lead)
@@ -484,17 +484,17 @@ export const api = {
   },
 
   async deleteTelegramLead(id: number): Promise<void> {
-    await fetch(`${API_BASE}/telegram/leads/${id}`, { method: 'DELETE' });
+    await fetch(`${getApiBase()}/telegram/leads/${id}`, { method: 'DELETE' });
   },
 
   async getTelegramMessages(chatId: string): Promise<any[]> {
-    const res = await fetch(`${API_BASE}/telegram/messages/${encodeURIComponent(chatId)}`);
+    const res = await fetch(`${getApiBase()}/telegram/messages/${encodeURIComponent(chatId)}`);
     const data = await res.json();
     return data.messages || [];
   },
 
   async sendTelegramMessage(chatId: string, text: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/telegram/messages/send`, {
+    const res = await fetch(`${getApiBase()}/telegram/messages/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chatId, text })
@@ -505,7 +505,7 @@ export const api = {
   },
 
   async simulateTelegram(chatId: string, username: string, firstName: string, messageText: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/telegram/simulate`, {
+    const res = await fetch(`${getApiBase()}/telegram/simulate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chatId, username, firstName, messageText })
@@ -516,7 +516,7 @@ export const api = {
   },
 
   async broadcastTelegram(template: string, targetStatus = 'all', targetTag = ''): Promise<{ count: number }> {
-    const res = await fetch(`${API_BASE}/telegram/broadcast`, {
+    const res = await fetch(`${getApiBase()}/telegram/broadcast`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ template, targetStatus, targetTag })

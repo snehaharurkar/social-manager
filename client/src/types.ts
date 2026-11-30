@@ -222,7 +222,9 @@ export interface ProviderStatusCard {
     agentConfigured?: boolean;
     phoneConfigured?: boolean;
     agentId?: string;
+    assistantId?: string;
     phoneNumber?: string;
+    phoneNumberId?: string;
     assistantName?: string;
     phoneNumberName?: string;
   };
@@ -396,7 +398,8 @@ export interface ParsedSheetPreview {
     consentCol: string;
   };
   sampleRows: Array<Record<string, string>>;
-  validLeads: Array<{
+  parsedRows?: any[];
+  validLeads?: Array<{
     rowIndex: number;
     name: string;
     phone_number: string;

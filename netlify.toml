@@ -4,15 +4,16 @@
   publish = "dist"
   command = "npm run build"
 
-# Optional: If backend is hosted on Render/Railway, proxy API calls to avoid CORS:
-# [[redirects]]
-#   from = "/api/*"
-#   to = "https://your-backend-service.onrender.com/api/:splat"
-#   status = 200
-#   force = true
+# Proxy all API requests directly to the deployed Render backend to avoid CORS and prevent SPA 404 HTML fallback
+[[redirects]]
+  from = "/api/*"
+  to = "https://social-manager-backend-9ibk.onrender.com/api/:splat"
+  status = 200
+  force = true
 
 # SPA Fallback rule: routes all frontend URLs to index.html
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
+

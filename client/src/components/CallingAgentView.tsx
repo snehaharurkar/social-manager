@@ -48,16 +48,17 @@ import type {
   ProviderStatusCard,
   CallingProviderId
 } from '../types';
-import { api } from '../api';
+import { api, getApiBase, safeJson } from '../api';
+import * as XLSX from 'xlsx';
 
 const DEFAULT_PROVIDERS: ProviderStatusCard[] = [
   {
     id: 'vapi',
     name: 'Vapi',
     isActive: true,
-    isConfigured: true,
-    missingFields: [],
-    details: { apiKeyConfigured: true, agentConfigured: true, phoneConfigured: true },
+    isConfigured: false,
+    missingFields: ['VAPI_API_KEY', 'VAPI_ASSISTANT_ID'],
+    details: {},
     capabilities: { supportsRecordings: true, supportsTranscripts: true, supportsEndingCall: true, supportsDynamicPrompts: true, supportsWebhooks: true }
   },
   {
@@ -280,8 +281,8 @@ export const CallingAgentView: React.FC = () => {
       if (leadStatusFilter !== 'all') params.append('status', leadStatusFilter);
       if (leadSearch.trim()) params.append('search', leadSearch.trim());
 
-      const res = await fetch(`/api/calling/leads?${params.toString()}`);
-      const data = await res.json();
+      const res = await fetch(`${getApiBase()}/calling/leads?${params.toString()}`);
+      const data = await safeJson(res, 'Failed to fetch leads');
       setLeads(data.leads || []);
     } catch (e) {
       console.error('Failed to fetch leads:', e);
@@ -293,8 +294,8 @@ export const CallingAgentView: React.FC = () => {
   const fetchCampaigns = async () => {
     setLoadingCampaigns(true);
     try {
-      const res = await fetch('/api/calling/campaigns');
-      const data = await res.json();
+      const res = await fetch(`${getApiBase()}/calling/campaigns`);
+      const data = await safeJson(res, 'Failed to fetch campaigns');
       setCampaigns(data.campaigns || []);
     } catch (e) {
       console.error('Failed to fetch campaigns:', e);
@@ -306,8 +307,8 @@ export const CallingAgentView: React.FC = () => {
   const fetchFollowUps = async () => {
     setLoadingFollowUps(true);
     try {
-      const res = await fetch('/api/calling/follow-ups');
-      const data = await res.json();
+      const res = await fetch(`${getApiBase()}/calling/follow-ups`);
+      const data = await safeJson(res, 'Failed to fetch follow-ups');
       setFollowUps(data.followUps || []);
     } catch (e) {
       console.error('Failed to fetch follow-ups:', e);
@@ -407,8 +408,8 @@ export const CallingAgentView: React.FC = () => {
       if (historyProviderFilter !== 'all') params.append('provider', historyProviderFilter);
       if (historySearch.trim()) params.append('search', historySearch.trim());
 
-      const res = await fetch(`/api/calling/history?${params.toString()}`);
-      const data = await res.json();
+      const res = await fetch(`${getApiBase()}/calling/history?${params.toString()}`);
+      const data = await safeJson(res, 'Failed to fetch call history');
       setCallHistory(data.logs || []);
     } catch (e) {
       console.error('Failed to fetch history:', e);
@@ -455,7 +456,7 @@ export const CallingAgentView: React.FC = () => {
     setCallingInProgress(true);
     setActiveCallError(null);
     try {
-      const res = await fetch(`/api/calling/leads/${callModalLead.id}/call`, {
+      const res = await fetch(`${getApiBase()}/calling/leads/${callModalLead.id}/call`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
@@ -463,7 +464,7 @@ export const CallingAgentView: React.FC = () => {
           customOpeningMessage: callOpeningMessage 
         })
       });
-      const data = await res.json();
+      const data = await safeJson(res, 'Failed to dispatch call');
       if (!data.success) {
         throw new Error(data.error || 'Failed to dispatch call');
       }
@@ -495,8 +496,8 @@ export const CallingAgentView: React.FC = () => {
   const handleOpenLeadDetails = async (lead: CallingLead) => {
     setSelectedLeadForDetails(lead);
     try {
-      const res = await fetch(`/api/calling/leads/${lead.id}`);
-      const data = await res.json();
+      const res = await fetch(`${getApiBase()}/calling/leads/${lead.id}`);
+      const data = await safeJson(res, 'Failed to fetch lead details');
       if (data.success) {
         setSelectedLeadForDetails(data.lead);
         setLeadCallHistory(data.callHistory || []);
@@ -580,20 +581,158 @@ export const CallingAgentView: React.FC = () => {
     if (!file) return;
 
     setUploadingFile(true);
-    const formData = new FormData();
-    formData.append('sheet', file);
-
     try {
-      const res = await fetch('/api/calling/upload-sheet', {
-        method: 'POST',
-        body: formData
-      });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Upload failed');
+      // 1. Direct high-speed client-side spreadsheet inspection using XLSX
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+      const sheetName = workbook.SheetNames[0] || 'Sheet1';
+      const worksheet = workbook.Sheets[sheetName];
+      const rawMatrix: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
 
-      setParsedPreview(data);
-      setCustomMapping(data.suggestedMapping || {});
-      setNewCampaignTitle(data.fileName.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ') + ' Campaign');
+      if (!rawMatrix || rawMatrix.length === 0) {
+        throw new Error('The selected spreadsheet contains no data.');
+      }
+
+      // Locate header row
+      let headerIndex = 0;
+      for (let i = 0; i < Math.min(rawMatrix.length, 10); i++) {
+        const row = rawMatrix[i];
+        if (Array.isArray(row) && row.filter(c => String(c || '').trim() !== '').length >= 2) {
+          headerIndex = i;
+          break;
+        }
+      }
+
+      const headerRow = rawMatrix[headerIndex] || [];
+      const detectedColumns: string[] = [];
+      const colIndexMap: Record<string, number> = {};
+
+      headerRow.forEach((col, idx) => {
+        const str = String(col || '').trim();
+        const cleanName = str || `Column_${idx + 1}`;
+        detectedColumns.push(cleanName);
+        colIndexMap[cleanName] = idx;
+      });
+
+      const findBestCol = (candidates: string[]) => {
+        for (const cand of candidates) {
+          const match = detectedColumns.find(c => {
+            const clean = c.toLowerCase().replace(/[_\s-]+/g, '');
+            return clean === cand || clean.includes(cand);
+          });
+          if (match) return match;
+        }
+        return '';
+      };
+
+      const suggestedMapping = {
+        nameCol: findBestCol(['name', 'fullname', 'contactname', 'leadname', 'student', 'candidate', 'client', 'customer']),
+        phoneCol: findBestCol(['phone', 'phonenumber', 'mobile', 'mobilenumber', 'contact', 'contactnumber', 'cell', 'whatsapp', 'tel']),
+        emailCol: findBestCol(['email', 'mail', 'emailaddress', 'emailid']),
+        interestCol: findBestCol(['interest', 'course', 'service', 'subject', 'program', 'topic', 'inquiry', 'query', 'product']),
+        notesCol: findBestCol(['notes', 'remark', 'remarks', 'comment', 'description', 'message']),
+        consentCol: findBestCol(['consent', 'permission', 'optin', 'agree', 'allowcall', 'status'])
+      };
+
+      // Top sample rows
+      const sampleRows: any[] = [];
+      const maxSample = Math.min(rawMatrix.length, headerIndex + 6);
+      for (let i = headerIndex + 1; i < maxSample; i++) {
+        const rawR = rawMatrix[i];
+        if (Array.isArray(rawR) && rawR.some(c => String(c || '').trim() !== '')) {
+          const rowObj: Record<string, string> = {};
+          detectedColumns.forEach((col, idx) => {
+            rowObj[col] = rawR[idx] !== undefined ? String(rawR[idx]).trim() : '';
+          });
+          sampleRows.push(rowObj);
+        }
+      }
+
+      // Validate and parse leads
+      const dataRows = rawMatrix.slice(headerIndex + 1);
+      const parsedRows: any[] = [];
+      let validCallableCount = 0;
+      let invalidPhoneCount = 0;
+      let duplicateCount = 0;
+      const seenPhones = new Set<string>();
+
+      const phoneColIdx = suggestedMapping.phoneCol ? colIndexMap[suggestedMapping.phoneCol] : -1;
+      const nameColIdx = suggestedMapping.nameCol ? colIndexMap[suggestedMapping.nameCol] : -1;
+      const emailColIdx = suggestedMapping.emailCol ? colIndexMap[suggestedMapping.emailCol] : -1;
+      const interestColIdx = suggestedMapping.interestCol ? colIndexMap[suggestedMapping.interestCol] : -1;
+      const notesColIdx = suggestedMapping.notesCol ? colIndexMap[suggestedMapping.notesCol] : -1;
+
+      dataRows.forEach((rawR, rIdx) => {
+        if (!Array.isArray(rawR) || !rawR.some(c => String(c || '').trim() !== '')) return;
+        const rawPhone = phoneColIdx >= 0 ? String(rawR[phoneColIdx] || '').trim() : '';
+        const rawName = nameColIdx >= 0 ? String(rawR[nameColIdx] || '').trim() : `Contact #${rIdx + 1}`;
+        const rawEmail = emailColIdx >= 0 ? String(rawR[emailColIdx] || '').trim() : '';
+        const rawInterest = interestColIdx >= 0 ? String(rawR[interestColIdx] || '').trim() : '';
+        const rawNotes = notesColIdx >= 0 ? String(rawR[notesColIdx] || '').trim() : '';
+
+        // Clean phone digits
+        const digits = rawPhone.replace(/\D/g, '');
+        let formattedPhone = rawPhone;
+        let isCallable = false;
+        let exclusionReason: string | null = null;
+
+        if (digits.length >= 10) {
+          isCallable = true;
+          formattedPhone = digits.startsWith('91') && digits.length === 12
+            ? `+${digits}`
+            : digits.length === 10 ? `+91${digits}` : `+${digits}`;
+        } else {
+          exclusionReason = 'Invalid or missing phone number';
+          invalidPhoneCount++;
+        }
+
+        const isDup = isCallable && seenPhones.has(formattedPhone);
+        if (isCallable && !isDup) {
+          seenPhones.add(formattedPhone);
+          validCallableCount++;
+        } else if (isDup) {
+          isCallable = false;
+          exclusionReason = 'Duplicate phone number in spreadsheet';
+          duplicateCount++;
+        }
+
+        parsedRows.push({
+          rowNumber: rIdx + headerIndex + 2,
+          name: rawName || 'Unnamed Contact',
+          phone: formattedPhone,
+          rawPhone,
+          email: rawEmail,
+          interest: rawInterest,
+          notes: rawNotes,
+          is_callable: isCallable,
+          exclusion_reason: exclusionReason
+        });
+      });
+
+      const previewData: ParsedSheetPreview = {
+        success: true,
+        fileName: file.name,
+        storedFileName: file.name,
+        filePath: file.name,
+        sheetName,
+        totalRows: dataRows.length,
+        validCallableLeads: validCallableCount,
+        excludedLeadsCount: invalidPhoneCount + duplicateCount,
+        missingPhoneCount: invalidPhoneCount,
+        missingConsentCount: 0,
+        duplicateCount,
+        skippedRowsCount: 0,
+        detectedColumns,
+        headerRowIndex: headerIndex,
+        suggestedMapping,
+        sampleRows,
+        parsedRows,
+        validLeads: parsedRows as any
+      };
+
+      setParsedPreview(previewData);
+      setCustomMapping(suggestedMapping);
+      setNewCampaignTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ') + ' Campaign');
       setUploadStep('mapping');
     } catch (err: any) {
       alert(`Failed to parse spreadsheet: ${err.message}`);
@@ -1548,15 +1687,15 @@ export const CallingAgentView: React.FC = () => {
 
                         <div className="flex items-center justify-between">
                           <span className="text-slate-500 text-[11px]">Agent / Assistant</span>
-                          <span className="font-mono text-[11px] text-slate-700 truncate max-w-[140px]" title={p.details?.assistantName || p.details?.agentId || 'None'}>
-                            {p.details?.assistantName || (p.details?.agentId ? `${p.details.agentId.slice(0, 10)}...` : 'Not set')}
+                          <span className="font-mono text-[11px] text-slate-700 truncate max-w-[140px]" title={p.details?.assistantName || p.details?.agentId || (p.id === 'vapi' && settings.VAPI_ASSISTANT_ID ? settings.VAPI_ASSISTANT_ID : 'None')}>
+                            {p.details?.assistantName || (p.details?.agentId ? `${p.details.agentId.slice(0, 10)}...` : (p.id === 'vapi' && settings.VAPI_ASSISTANT_ID ? `${settings.VAPI_ASSISTANT_ID.slice(0, 10)}...` : 'Not set'))}
                           </span>
                         </div>
 
                         <div className="flex items-center justify-between">
                           <span className="text-slate-500 text-[11px]">Phone Number</span>
                           <span className="font-mono text-[11px] text-slate-700">
-                            {p.details?.phoneNumberName || p.details?.phoneNumber || (p.details?.phoneConfigured ? 'Assigned' : 'None')}
+                            {p.details?.phoneNumberName || p.details?.phoneNumber || (p.details?.phoneNumberId ? `${p.details.phoneNumberId.slice(0, 10)}...` : (p.id === 'vapi' && settings.VAPI_PHONE_NUMBER_ID ? `${settings.VAPI_PHONE_NUMBER_ID.slice(0, 10)}...` : 'Not set'))}
                           </span>
                         </div>
                       </div>

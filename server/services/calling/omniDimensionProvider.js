@@ -58,7 +58,10 @@ class OmniDimensionProvider extends BaseCallingProvider {
       details: {
         hasApiKey: Boolean(apiKey),
         hasAgentId: Boolean(agentId),
-        hasPhoneNumber: Boolean(this.getPhoneNumber())
+        hasPhoneNumber: Boolean(this.getPhoneNumber()),
+        agentId: agentId || '',
+        phoneNumber: this.getPhoneNumber() || '',
+        assistantName: agentId ? `Agent (${agentId.slice(0, 8)}...)` : ''
       }
     };
   }

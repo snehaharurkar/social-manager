@@ -49,7 +49,10 @@ class RetellProvider extends BaseCallingProvider {
       details: {
         hasApiKey: Boolean(apiKey),
         hasAgentId: Boolean(agentId),
-        hasPhoneNumber: Boolean(fromNumber)
+        hasPhoneNumber: Boolean(fromNumber),
+        agentId: agentId || '',
+        phoneNumber: fromNumber || '',
+        assistantName: agentId ? `Agent (${agentId.slice(0, 8)}...)` : ''
       }
     };
   }

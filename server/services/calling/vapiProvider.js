@@ -41,6 +41,7 @@ class VapiProvider extends BaseCallingProvider {
 
     const missing = [];
     if (!apiKey) missing.push('VAPI_API_KEY');
+    if (!assistantId) missing.push('VAPI_ASSISTANT_ID');
     if (!phoneNumberId) missing.push('VAPI_PHONE_NUMBER_ID');
 
     return {
@@ -49,7 +50,11 @@ class VapiProvider extends BaseCallingProvider {
       details: {
         hasApiKey: Boolean(apiKey),
         hasAssistantId: Boolean(assistantId),
-        hasPhoneNumberId: Boolean(phoneNumberId)
+        hasPhoneNumberId: Boolean(phoneNumberId),
+        agentId: assistantId || '',
+        assistantId: assistantId || '',
+        phoneNumberId: phoneNumberId || '',
+        assistantName: assistantId ? `Assistant (${assistantId.slice(0, 8)}...)` : ''
       }
     };
   }
