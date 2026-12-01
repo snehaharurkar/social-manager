@@ -15,7 +15,9 @@ import {
   ChevronLeft, 
   ChevronRight, 
   X,
-  Bot
+  Bot,
+  Send,
+  Mail
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -75,6 +77,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'automations', 
       label: 'AI Automations', 
       icon: Zap 
+    },
+    { 
+      id: 'telegram', 
+      label: 'Telegram Bot & Hub', 
+      icon: Send 
+    },
+    { 
+      id: 'email', 
+      label: 'Email Automation', 
+      icon: Mail 
     },
     { 
       id: 'calling', 

@@ -1,20 +1,17 @@
-const XLSX = require('xlsx');
 const fs = require('fs');
 const { db, logActivity } = require('../db');
 const { formatPhoneNumber, isNumberSuppressed } = require('./vapi');
+const { readSpreadsheetMatrix } = require('./spreadsheet');
 
 /**
- * Inspect an uploaded spreadsheet (.xlsx, .xls, .csv), detect columns, and suggest mappings.
+ * Inspect an uploaded spreadsheet (.xlsx, .csv), detect columns, and suggest mappings.
  */
-function inspectSpreadsheet(filePath, customMapping = null) {
+async function inspectSpreadsheet(filePath, customMapping = null) {
   if (!fs.existsSync(filePath)) {
     throw new Error('Spreadsheet file not found on disk.');
   }
 
-  const workbook = XLSX.readFile(filePath, { cellDates: true });
-  const sheetName = workbook.SheetNames[0];
-  const worksheet = workbook.Sheets[sheetName];
-  const rawMatrix = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+  const { sheetName, rawMatrix } = await readSpreadsheetMatrix(filePath);
 
   if (!rawMatrix || rawMatrix.length === 0) {
     throw new Error('The uploaded spreadsheet contains no data.');
@@ -245,7 +242,8 @@ function importLeadsToCampaign({ campaignTitle, fileName, leads, customScript, d
   let excludedCount = 0;
 
   for (const lead of leads) {
-    const isCallable = lead.is_callable !== false && lead.phone_number && !lead.phone_number.startsWith('Invalid');
+    const resolvedPhone = lead.phone_number || lead.phone || '';
+    const isCallable = lead.is_callable !== false && Boolean(resolvedPhone) && !String(resolvedPhone).startsWith('Invalid');
     const initialStatus = isCallable ? 'pending' : (lead.exclusion_reason?.includes('DND') ? 'dnc' : 'failed');
     const isDnd = initialStatus === 'dnc' ? 1 : 0;
 
@@ -254,7 +252,7 @@ function importLeadsToCampaign({ campaignTitle, fileName, leads, customScript, d
     insertLead.run(
       campaignId,
       lead.name || 'Unnamed Contact',
-      lead.phone_number,
+      resolvedPhone,
       lead.email || null,
       lead.company || null,
       lead.interest || null,

@@ -47,6 +47,21 @@ export const getApiBase = (): string => {
   return '/api';
 };
 
+export const resolveMediaUrl = (url?: string | null): string => {
+  if (!url) return '';
+  const clean = String(url).trim();
+  if (!clean) return '';
+  if (/^(https?:|blob:|data:)/i.test(clean)) return clean;
+  if (clean.startsWith('/uploads/')) {
+    const apiBase = getApiBase();
+    if (/^https?:\/\//i.test(apiBase)) {
+      const origin = apiBase.replace(/\/api\/?$/, '');
+      return `${origin}${clean}`;
+    }
+  }
+  return clean;
+};
+
 export async function safeJson(res: Response, defaultErrMsg: string = 'Request failed') {
   const text = await res.text();
   if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html') || text.includes('DOCTYPE html')) {
@@ -61,8 +76,6 @@ export async function safeJson(res: Response, defaultErrMsg: string = 'Request f
   }
 }
 
-const API_BASE = getApiBase();
-
 export const api = {
   // Stats & Dashboard
   async getStats(): Promise<{ stats: DashboardStats; recentLogs: ActivityLog[] }> {
@@ -71,19 +84,32 @@ export const api = {
     return data;
   },
 
-  // Channels
+  // Channels & Publishing Targets
   async getChannels(): Promise<Channel[]> {
     const res = await fetch(`${getApiBase()}/channels`);
     const data = await safeJson(res, 'Failed to fetch channels');
     return data.channels || [];
   },
 
+  async getPublishingTargets(): Promise<Channel[]> {
+    const res = await fetch(`${getApiBase()}/channels/targets`);
+    const data = await safeJson(res, 'Failed to fetch publishing targets');
+    return data.targets || [];
+  },
+
+  async testChannelConnection(id: string): Promise<{ success: boolean; message: string; error?: string }> {
+    const res = await fetch(`${getApiBase()}/channels/${encodeURIComponent(id)}/test`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to test account connection');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Connection test failed');
+    return data;
+  },
+
   async deleteChannel(id: string): Promise<void> {
-    await fetch(`${getApiBase()}/channels/${id}`, { method: 'DELETE' });
+    await fetch(`${getApiBase()}/channels/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
   async updateChannel(id: string, data: any): Promise<Channel> {
-    const res = await fetch(`${getApiBase()}/channels/${id}`, {
+    const res = await fetch(`${getApiBase()}/channels/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -97,7 +123,7 @@ export const api = {
     await fetch(`${getApiBase()}/channels/sync`, { method: 'POST' });
   },
 
-  async connectUplika(data: { apiKey?: string; mcpUrl?: string; customUsername?: string }): Promise<any> {
+  async connectUplika(data: { apiKey?: string; mcpUrl?: string; customUsername?: string; customLabel?: string; connectionId?: string }): Promise<any> {
     const res = await fetch(`${getApiBase()}/channels/connect-uplika`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -165,6 +191,17 @@ export const api = {
     if (!data.success) throw new Error(data.error);
   },
 
+  async updatePost(id: number, post: Partial<ScheduledPost> & { platform_meta?: Record<string, any> }): Promise<ScheduledPost> {
+    const res = await fetch(`${getApiBase()}/posts/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(post)
+    });
+    const data = await safeJson(res, 'Failed to update post');
+    if (!data.success) throw new Error(data.error || 'Failed to update post');
+    return data.post;
+  },
+
   async deletePost(id: number): Promise<void> {
     await fetch(`${getApiBase()}/posts/${id}`, { method: 'DELETE' });
   },
@@ -193,8 +230,10 @@ export const api = {
       body: formData
     });
 
-    const data = await res.json();
-    if (!data.success) throw new Error(data.error || 'Failed to upload media');
+    const data = await safeJson(res, `Upload failed (HTTP ${res.status})`);
+    if (!res.ok || !data.success || !data.file?.url) {
+      throw new Error(data.error || `Failed to upload media (HTTP ${res.status})`);
+    }
     return data.file;
   },
 
@@ -419,16 +458,73 @@ export const api = {
     if (!data.success) throw new Error(data.error);
   },
 
-  // Telegram Integration & Leads Automation
-  async connectTelegram(botToken: string, channelId = ''): Promise<any> {
+  // Telegram Integration, Multi-Bot & Multi-Destination
+  async connectTelegram(botToken: string, channelId = '', customLabel = '', destLabel = ''): Promise<any> {
     const res = await fetch(`${getApiBase()}/channels/connect-telegram`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ botToken, channelId })
+      body: JSON.stringify({ botToken, channelId, customLabel, destLabel })
     });
-    const data = await res.json();
+    const data = await safeJson(res, 'Failed to connect Telegram bot');
     if (!data.success) throw new Error(data.error);
     return data;
+  },
+
+  async getTelegramBots(): Promise<{ bots: any[]; aiProviders?: any }> {
+    const res = await fetch(`${getApiBase()}/telegram/bots`);
+    const data = await safeJson(res, 'Failed to fetch Telegram bots');
+    return { bots: data.bots || [], aiProviders: data.aiProviders };
+  },
+
+  async saveTelegramBotSettings(botId: string, payload: { custom_label?: string; status?: string; aiConfig?: Record<string, any> }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/bots/${encodeURIComponent(botId)}/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save bot settings');
+    if (!data.success) throw new Error(data.error || 'Failed to save bot settings');
+    return data;
+  },
+
+  async getTelegramDestinations(botChannelId?: string): Promise<any[]> {
+    const qs = botChannelId ? `?botChannelId=${encodeURIComponent(botChannelId)}` : '';
+    const res = await fetch(`${getApiBase()}/telegram/destinations${qs}`);
+    const data = await safeJson(res, 'Failed to fetch Telegram destinations');
+    return data.destinations || [];
+  },
+
+  async createTelegramDestination(payload: { label?: string; chatId: string; destType?: string; botChannelId?: string; verify?: boolean }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/destinations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to register destination');
+    if (!data.success) throw new Error(data.error || 'Failed to register destination');
+    return data.destination;
+  },
+
+  async updateTelegramDestination(id: number, payload: any): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/destinations/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to update destination');
+    if (!data.success) throw new Error(data.error || 'Failed to update destination');
+    return data.destination;
+  },
+
+  async testTelegramDestination(id: number): Promise<{ success: boolean; message: string }> {
+    const res = await fetch(`${getApiBase()}/telegram/destinations/${id}/test`, { method: 'POST' });
+    const data = await safeJson(res, 'Destination test failed');
+    if (!data.success) throw new Error(data.error || 'Destination test failed');
+    return data;
+  },
+
+  async deleteTelegramDestination(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/telegram/destinations/${id}`, { method: 'DELETE' });
   },
 
   async verifyTelegramBot(botToken: string): Promise<any> {
@@ -487,28 +583,29 @@ export const api = {
     await fetch(`${getApiBase()}/telegram/leads/${id}`, { method: 'DELETE' });
   },
 
-  async getTelegramMessages(chatId: string): Promise<any[]> {
-    const res = await fetch(`${getApiBase()}/telegram/messages/${encodeURIComponent(chatId)}`);
+  async getTelegramMessages(chatId: string, botChannelId?: string): Promise<any[]> {
+    const qs = botChannelId ? `?botChannelId=${encodeURIComponent(botChannelId)}` : '';
+    const res = await fetch(`${getApiBase()}/telegram/messages/${encodeURIComponent(chatId)}${qs}`);
     const data = await res.json();
     return data.messages || [];
   },
 
-  async sendTelegramMessage(chatId: string, text: string): Promise<any> {
+  async sendTelegramMessage(chatId: string, text: string, botChannelId?: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/telegram/messages/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chatId, text })
+      body: JSON.stringify({ chatId, text, botChannelId })
     });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
     return data.result;
   },
 
-  async simulateTelegram(chatId: string, username: string, firstName: string, messageText: string): Promise<any> {
+  async simulateTelegram(chatId: string, username: string, firstName: string, messageText: string, botChannelId?: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/telegram/simulate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chatId, username, firstName, messageText })
+      body: JSON.stringify({ chatId, username, firstName, messageText, botChannelId })
     });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
@@ -523,6 +620,112 @@ export const api = {
     });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
+    return data;
+  },
+
+  async sendInteractiveTelegram(payload: any): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/send-interactive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to send Telegram message');
+    if (!data.success && !Array.isArray(data.results)) throw new Error(data.error || 'Failed to send Telegram message');
+    return data;
+  },
+
+  async broadcastTelegramRich(payload: any): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/broadcast`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to broadcast Telegram message');
+    if (!data.success) throw new Error(data.error || 'Failed to broadcast');
+    return data;
+  },
+
+  async getTelegramBroadcasts(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/telegram/broadcasts`);
+    const data = await safeJson(res, 'Failed to fetch broadcasts');
+    return data.broadcasts || [];
+  },
+
+  async getTelegramConversations(botChannelId?: string): Promise<any[]> {
+    const qs = botChannelId ? `?botChannelId=${encodeURIComponent(botChannelId)}` : '';
+    const res = await fetch(`${getApiBase()}/telegram/conversations${qs}`);
+    const data = await safeJson(res, 'Failed to fetch conversations');
+    return data.conversations || [];
+  },
+
+  async toggleTelegramLeadBot(chatId: string, botPaused: boolean, botChannelId?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/leads/${encodeURIComponent(chatId)}/toggle-bot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bot_paused: botPaused, botChannelId })
+    });
+    return await safeJson(res, 'Failed to toggle bot status');
+  },
+
+  async getTelegramCommands(botChannelId?: string): Promise<any[]> {
+    const qs = botChannelId ? `?botChannelId=${encodeURIComponent(botChannelId)}` : '';
+    const res = await fetch(`${getApiBase()}/telegram/commands${qs}`);
+    const data = await safeJson(res, 'Failed to fetch commands');
+    return data.commands || [];
+  },
+
+  async saveTelegramCommand(cmd: any): Promise<any> {
+    const url = cmd.id ? `${getApiBase()}/telegram/commands/${cmd.id}` : `${getApiBase()}/telegram/commands`;
+    const res = await fetch(url, {
+      method: cmd.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cmd)
+    });
+    const data = await safeJson(res, 'Failed to save command');
+    if (!data.success) throw new Error(data.error || 'Failed to save command');
+    return data;
+  },
+
+  async deleteTelegramCommand(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/telegram/commands/${id}`, { method: 'DELETE' });
+  },
+
+  async syncTelegramCommands(botChannelId?: string): Promise<{ success: boolean; count: number }> {
+    const res = await fetch(`${getApiBase()}/telegram/commands/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ botChannelId })
+    });
+    const data = await safeJson(res, 'Failed to sync commands to Telegram');
+    if (!data.success) throw new Error(data.error || 'Sync failed');
+    return data;
+  },
+
+  async getScheduledTelegramMessages(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/telegram/scheduled`);
+    const data = await safeJson(res, 'Failed to fetch scheduled Telegram messages');
+    return data.scheduled || [];
+  },
+
+  async createScheduledTelegramMessage(payload: any): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/scheduled`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to schedule Telegram message');
+    if (!data.success) throw new Error(data.error || 'Failed to schedule Telegram message');
+    return data.item;
+  },
+
+  async deleteScheduledTelegramMessage(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/telegram/scheduled/${id}`, { method: 'DELETE' });
+  },
+
+  async runScheduledTelegramMessageNow(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/scheduled/${id}/run-now`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to send scheduled Telegram message');
+    if (!data.success) throw new Error(data.error || 'Failed to run scheduled job');
     return data;
   },
 
@@ -1138,6 +1341,70 @@ export const api = {
     await safeJson(res, 'Failed to clear executions');
   },
 
+  async getAutomationCenter(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/automations/center`);
+    return await safeJson(res, 'Failed to fetch automation center data');
+  },
+
+  async toggleTelegramAiAutomation(enabled: boolean): Promise<{ success: boolean; enabled: boolean }> {
+    const res = await fetch(`${getApiBase()}/automations/telegram-ai/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    return await safeJson(res, 'Failed to toggle Telegram AI');
+  },
+
+  async saveNotificationRule(rule: any): Promise<any> {
+    const url = rule.id ? `${getApiBase()}/automations/notifications/${rule.id}` : `${getApiBase()}/automations/notifications`;
+    const res = await fetch(url, {
+      method: rule.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rule)
+    });
+    const json = await safeJson(res, 'Failed to save notification rule');
+    if (!json.success) throw new Error(json.error || 'Failed to save notification rule');
+    return json.rule;
+  },
+
+  async toggleNotificationRule(id: number, is_enabled: boolean): Promise<any> {
+    const res = await fetch(`${getApiBase()}/automations/notifications/${id}/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_enabled })
+    });
+    return await safeJson(res, 'Failed to toggle notification rule');
+  },
+
+  async testNotificationRule(id: number, payload?: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/automations/notifications/${id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ payload })
+    });
+    return await safeJson(res, 'Failed to test notification rule');
+  },
+
+  async retryNotificationLog(logId: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/automations/notifications/logs/${logId}/retry`, {
+      method: 'POST'
+    });
+    return await safeJson(res, 'Failed to retry notification');
+  },
+
+  async deleteNotificationRule(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/automations/notifications/${id}`, { method: 'DELETE' });
+  },
+
+  async triggerAutomationEvent(event_type: string, payload: Record<string, any>, dedup_key?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/automations/events/trigger`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event_type, payload, dedup_key })
+    });
+    return await safeJson(res, 'Failed to trigger event');
+  },
+
   // AI Copilot
   async askCopilot(prompt: string): Promise<{ reply: string; groundedData: any }> {
     const res = await fetch(`${getApiBase()}/copilot/chat`, {
@@ -1272,5 +1539,542 @@ export const api = {
     if (start && end) { q.set('start', start); q.set('end', end); }
     const res = await fetch(`${getApiBase()}/analytics/unified?${q.toString()}`);
     return await safeJson(res, 'Failed to fetch unified analytics');
+  },
+
+  // ----------------------------------------------------
+  // Integration Guides & Live Connection Testing
+  // ----------------------------------------------------
+  async getIntegrationUrls(): Promise<{
+    baseOrigin: string;
+    youtubeRedirectUri: string;
+    instagramRedirectUri: string;
+    instagramWebhookUrl: string;
+    whatsappWebhookUrl: string;
+    vapiWebhookUrl: string;
+    retellWebhookUrl: string;
+    omnidimensionWebhookUrl: string;
+  }> {
+    const res = await fetch(`${getApiBase()}/settings/integration-urls`);
+    return await safeJson(res, 'Failed to resolve integration URLs');
+  },
+
+  async testIntegration(integration: string): Promise<{ success: boolean; message: string; error?: string }> {
+    const res = await fetch(`${getApiBase()}/settings/test-integration`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ integration })
+    });
+    return await safeJson(res, 'Failed to test integration connection');
+  },
+
+  // ----------------------------------------------------
+  // Complete Email Automation & Marketing API
+  // ----------------------------------------------------
+  async getEmailAccounts(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/accounts`);
+    const data = await safeJson(res, 'Failed to fetch email accounts');
+    return data.accounts || [];
+  },
+  async getEmailOAuthUrls(): Promise<{ gmailRedirectUri: string; outlookRedirectUri: string; gmailAuthEntry: string; outlookAuthEntry: string }> {
+    const res = await fetch(`${getApiBase()}/email/accounts/oauth-urls`);
+    return await safeJson(res, 'Failed to resolve email OAuth URLs');
+  },
+  async getGmailOAuthConfig(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/gmail/config`);
+    const data = await safeJson(res, 'Failed to load Gmail OAuth configuration');
+    return data.config;
+  },
+  async saveGmailOAuthConfig(payload: { clientId?: string; clientSecret?: string; customRedirectUri?: string }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/gmail/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save Gmail OAuth configuration');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save configuration');
+    return data.config;
+  },
+  async testGmailOAuthConfig(): Promise<{ success: boolean; message: string; redirectUri?: string }> {
+    const res = await fetch(`${getApiBase()}/email/gmail/config/test`, { method: 'POST' });
+    const data = await safeJson(res, 'Gmail OAuth configuration check failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Gmail OAuth check failed');
+    return data;
+  },
+  async clearGmailOAuthConfig(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/gmail/config`, { method: 'DELETE' });
+    const data = await safeJson(res, 'Failed to clear Gmail OAuth configuration');
+    return data.config;
+  },
+  getGmailConnectHref(opts?: { reconnectEmail?: string; accountId?: string }): string {
+    const base = getApiBase();
+    const qs = new URLSearchParams();
+    if (typeof window !== 'undefined' && window.location.origin) {
+      qs.set('returnOrigin', window.location.origin);
+    }
+    if (opts?.reconnectEmail) qs.set('reconnectEmail', opts.reconnectEmail);
+    if (opts?.accountId) qs.set('accountId', opts.accountId);
+    const query = qs.toString();
+    return `${base}/auth/gmail${query ? `?${query}` : ''}`;
+  },
+  getOutlookConnectHref(opts?: { accountId?: string }): string {
+    const base = getApiBase();
+    const qs = new URLSearchParams();
+    if (typeof window !== 'undefined' && window.location.origin) {
+      qs.set('returnOrigin', window.location.origin);
+    }
+    if (opts?.accountId) qs.set('accountId', opts.accountId);
+    const query = qs.toString();
+    return `${base}/auth/outlook${query ? `?${query}` : ''}`;
+  },
+  async connectSmtpEmailAccount(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/accounts/smtp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to connect SMTP/IMAP account');
+    if (!data.success) throw new Error(data.error || 'SMTP/IMAP connection failed');
+    return data.account;
+  },
+  async updateEmailAccount(id: string, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/accounts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to update email account');
+    if (!data.success) throw new Error(data.error);
+    return data.account;
+  },
+  async testEmailAccount(id: string): Promise<{ success: boolean; message: string }> {
+    const res = await fetch(`${getApiBase()}/email/accounts/${encodeURIComponent(id)}/test`, { method: 'POST' });
+    const data = await safeJson(res, 'Account connection test failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Account test failed');
+    return data;
+  },
+  async syncEmailAccount(id: string): Promise<{ synced: number; totalScanned: number }> {
+    const res = await fetch(`${getApiBase()}/email/accounts/${encodeURIComponent(id)}/sync`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await safeJson(res, 'Failed to sync mailbox');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Sync failed');
+    return data;
+  },
+  async deleteEmailAccount(id: string): Promise<void> {
+    const res = await fetch(`${getApiBase()}/email/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to delete email account');
+  },
+
+  async getEmailMessages(params: Record<string, string> = {}): Promise<any[]> {
+    const qs = new URLSearchParams(params).toString();
+    const res = await fetch(`${getApiBase()}/email/messages${qs ? `?${qs}` : ''}`);
+    const data = await safeJson(res, 'Failed to fetch emails');
+    return data.messages || [];
+  },
+  async getEmailThread(threadId: string): Promise<{ messages: any[]; contact: any }> {
+    const res = await fetch(`${getApiBase()}/email/threads/${encodeURIComponent(threadId)}`);
+    return await safeJson(res, 'Failed to fetch email thread');
+  },
+  async uploadEmailAttachment(file: File): Promise<any> {
+    const form = new FormData();
+    form.append('file', file);
+    const res = await fetch(`${getApiBase()}/email/upload-attachment`, { method: 'POST', body: form });
+    const data = await safeJson(res, 'Failed to upload attachment');
+    if (!data.success) throw new Error(data.error || 'Upload failed');
+    return data.attachment;
+  },
+  async sendEmailMessage(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to send email');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Email send failed');
+    return data;
+  },
+  async patchEmailMessage(id: number, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/messages/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to update email');
+  },
+  async retryEmailMessage(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/messages/${id}/retry`, { method: 'POST' });
+    const data = await safeJson(res, 'Retry failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Retry failed');
+    return data;
+  },
+  async convertEmailMessage(id: number, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/messages/${id}/convert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Conversion failed');
+  },
+  async deleteEmailMessage(id: number, permanent = false): Promise<void> {
+    await fetch(`${getApiBase()}/email/messages/${id}${permanent ? '?permanent=true' : ''}`, { method: 'DELETE' });
+  },
+
+  async emailAiAssist(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/ai/assist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'AI assistant failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'AI generation failed');
+    return data;
+  },
+  async emailAiAnalyze(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/ai/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'AI analysis failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'AI analysis failed');
+    return data.analysis;
+  },
+  async emailAiGenerateTemplate(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/ai/template`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'AI template generation failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'AI template generation failed');
+    return data.template;
+  },
+
+  async getEmailContacts(params: Record<string, string> = {}): Promise<any[]> {
+    const qs = new URLSearchParams(params).toString();
+    const res = await fetch(`${getApiBase()}/email/contacts${qs ? `?${qs}` : ''}`);
+    const data = await safeJson(res, 'Failed to fetch contacts');
+    return data.contacts || [];
+  },
+  async saveEmailContact(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/contacts${payload.id ? `/${payload.id}` : ''}`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save contact');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Save contact failed');
+    return data.contact;
+  },
+  async deleteEmailContact(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/contacts/${id}`, { method: 'DELETE' });
+  },
+  async syncEmailCrmLeads(): Promise<{ synced: number }> {
+    const res = await fetch(`${getApiBase()}/email/contacts/sync-crm`, { method: 'POST' });
+    return await safeJson(res, 'CRM sync failed');
+  },
+  async inspectEmailContactsSheet(file: File): Promise<any> {
+    const form = new FormData();
+    form.append('file', file);
+    const res = await fetch(`${getApiBase()}/email/contacts/import/inspect`, { method: 'POST', body: form });
+    const data = await safeJson(res, 'Failed to read spreadsheet');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Inspect failed');
+    return data;
+  },
+  async importEmailContactsSheet(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/contacts/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Import failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Import failed');
+    return data;
+  },
+  async getEmailLists(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/lists`);
+    const data = await safeJson(res, 'Failed to fetch lists');
+    return data.lists || [];
+  },
+  async createEmailList(name: string, description = ''): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/lists`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, description })
+    });
+    return await safeJson(res, 'Failed to create list');
+  },
+  async deleteEmailList(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/lists/${id}`, { method: 'DELETE' });
+  },
+  async getEmailSegments(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/segments`);
+    const data = await safeJson(res, 'Failed to fetch segments');
+    return data.segments || [];
+  },
+  async createEmailSegment(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/segments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to create segment');
+  },
+  async deleteEmailSegment(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/segments/${id}`, { method: 'DELETE' });
+  },
+  async getEmailSuppressions(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/suppressions`);
+    const data = await safeJson(res, 'Failed to fetch suppressions');
+    return data.suppressions || [];
+  },
+  async addEmailSuppression(email: string, reason = 'manual'): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/suppressions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, reason })
+    });
+    return await safeJson(res, 'Failed to suppress email');
+  },
+  async removeEmailSuppression(email: string): Promise<void> {
+    await fetch(`${getApiBase()}/email/suppressions/${encodeURIComponent(email)}`, { method: 'DELETE' });
+  },
+
+  async getEmailTemplates(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/templates`);
+    const data = await safeJson(res, 'Failed to fetch templates');
+    return data.templates || [];
+  },
+  async saveEmailTemplate(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/templates${payload.id ? `/${payload.id}` : ''}`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save template');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Template save failed');
+    return data.template;
+  },
+  async deleteEmailTemplate(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/templates/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailCampaigns(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/campaigns`);
+    const data = await safeJson(res, 'Failed to fetch campaigns');
+    return data.campaigns || [];
+  },
+  async saveEmailCampaign(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/campaigns${payload.id ? `/${payload.id}` : ''}`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save campaign');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Save campaign failed');
+    return data.campaign;
+  },
+  async duplicateEmailCampaign(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/duplicate`, { method: 'POST' });
+    return await safeJson(res, 'Duplicate failed');
+  },
+  async sendTestEmailCampaign(id: number, testEmail: string, accountId?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ testEmail, accountId })
+    });
+    const data = await safeJson(res, 'Test send failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Test send failed');
+    return data;
+  },
+  async dispatchEmailCampaign(id: number, payload: Record<string, any> = {}): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Dispatch failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Dispatch failed');
+    return data;
+  },
+  async pauseEmailCampaign(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/campaigns/${id}/pause`, { method: 'POST' });
+  },
+  async resumeEmailCampaign(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/resume`, { method: 'POST' });
+    return await safeJson(res, 'Resume failed');
+  },
+  async retryFailedCampaign(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/retry-failed`, { method: 'POST' });
+    return await safeJson(res, 'Retry failed');
+  },
+  async getCampaignRecipients(id: number): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/recipients`);
+    const data = await safeJson(res, 'Failed to fetch recipients');
+    return data.recipients || [];
+  },
+  async deleteEmailCampaign(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/campaigns/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailAutomations(): Promise<{ automations: any[]; runs: any[] }> {
+    const res = await fetch(`${getApiBase()}/email/automations`);
+    return await safeJson(res, 'Failed to fetch automations');
+  },
+  async saveEmailAutomation(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/automations${payload.id ? `/${payload.id}` : ''}`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save automation');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Save failed');
+    return data;
+  },
+  async toggleEmailAutomation(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/automations/${id}/toggle`, { method: 'POST' });
+    return await safeJson(res, 'Toggle failed');
+  },
+  async triggerEmailAutomation(id: number, payload: Record<string, any> = {}): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/automations/${id}/trigger`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Trigger failed');
+  },
+  async deleteEmailAutomation(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/automations/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailSequences(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/sequences`);
+    const data = await safeJson(res, 'Failed to fetch sequences');
+    return data.sequences || [];
+  },
+  async createEmailSequence(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/sequences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to create sequence');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Create sequence failed');
+    return data.sequence;
+  },
+  async enrollInEmailSequence(id: number, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/sequences/${id}/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Enroll failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Enroll failed');
+    return data;
+  },
+  async toggleEmailSequence(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/sequences/${id}/toggle`, { method: 'POST' });
+    return await safeJson(res, 'Toggle failed');
+  },
+  async deleteEmailSequence(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/sequences/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailFollowups(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/followups`);
+    const data = await safeJson(res, 'Failed to fetch follow-ups');
+    return data.rules || [];
+  },
+  async createEmailFollowup(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/followups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save follow-up');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Save follow-up failed');
+    return data.rule;
+  },
+  async runEmailFollowupsNow(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/followups/run`, { method: 'POST' });
+    return await safeJson(res, 'Follow-up run failed');
+  },
+  async deleteEmailFollowup(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/followups/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailEventRules(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/event-rules`);
+    const data = await safeJson(res, 'Failed to fetch event rules');
+    return data.rules || [];
+  },
+  async saveEmailEventRule(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/event-rules${payload.id ? `/${payload.id}` : ''}`, {
+      method: payload.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to save event rule');
+  },
+  async triggerEmailEventRule(eventType: string, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/event-rules/trigger`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventType, payload })
+    });
+    return await safeJson(res, 'Event trigger failed');
+  },
+  async deleteEmailEventRule(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/event-rules/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailTasks(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/tasks`);
+    const data = await safeJson(res, 'Failed to fetch email tasks');
+    return data.tasks || [];
+  },
+  async createEmailTask(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to create task');
+  },
+  async updateEmailTask(id: number, payload: Record<string, any>): Promise<void> {
+    await fetch(`${getApiBase()}/email/tasks/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  },
+  async deleteEmailTask(id: number): Promise<void> {
+    await fetch(`${getApiBase()}/email/tasks/${id}`, { method: 'DELETE' });
+  },
+
+  async getEmailDeliveryLogs(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/delivery-logs`);
+    const data = await safeJson(res, 'Failed to fetch delivery logs');
+    return data.logs || [];
+  },
+  async getEmailAuditLogs(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/email/audit-logs`);
+    const data = await safeJson(res, 'Failed to fetch audit logs');
+    return data.logs || [];
+  },
+  async getEmailAnalytics(accountId = 'all'): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/analytics?accountId=${encodeURIComponent(accountId)}`);
+    return await safeJson(res, 'Failed to fetch email analytics');
+  },
+  async getEmailSettings(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/email/settings`);
+    return await safeJson(res, 'Failed to fetch email settings');
+  },
+  async saveEmailSettings(payload: Record<string, any>): Promise<void> {
+    const res = await fetch(`${getApiBase()}/email/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    await safeJson(res, 'Failed to save email settings');
   }
 };

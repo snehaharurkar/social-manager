@@ -14,8 +14,10 @@ import {
   RefreshCw,
   AlertCircle
 } from 'lucide-react';
-import { api } from '../api';
+import { api, getApiBase } from '../api';
 import type { BrandKnowledgeItem, BrandVoiceSettings } from '../types';
+import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
+import type { IntegrationGuideId } from '../data/integrationGuides';
 
 export const SettingsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'keys' | 'voice' | 'knowledge'>('keys');
@@ -23,6 +25,8 @@ export const SettingsView: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
+  const [dynamicUrls, setDynamicUrls] = useState<{ youtubeRedirectUri: string; instagramRedirectUri: string } | null>(null);
 
   // Settings State (API Keys)
   const [settings, setSettings] = useState<Record<string, string>>({
@@ -69,12 +73,19 @@ export const SettingsView: React.FC = () => {
   const loadAllSettings = async () => {
     try {
       setLoading(true);
-      const [settingsData, knowledgeRes] = await Promise.all([
+      const [settingsData, knowledgeRes, urlsRes] = await Promise.all([
         api.getSettings().catch(() => ({})),
-        api.getBrandKnowledge().catch(() => ({ items: [], brandVoice: null }))
+        api.getBrandKnowledge().catch(() => ({ items: [], brandVoice: null })),
+        api.getIntegrationUrls().catch(() => null)
       ]);
 
       setSettings(prev => ({ ...prev, ...settingsData }));
+      if (urlsRes?.youtubeRedirectUri) {
+        setDynamicUrls({
+          youtubeRedirectUri: urlsRes.youtubeRedirectUri,
+          instagramRedirectUri: urlsRes.instagramRedirectUri
+        });
+      }
       if (knowledgeRes?.brandVoice) {
         setBrandVoice(knowledgeRes.brandVoice);
       }
@@ -199,8 +210,12 @@ export const SettingsView: React.FC = () => {
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
-  const ytRedirectUri = `${window.location.protocol}//${window.location.hostname}:5000/api/auth/youtube/callback`;
-  const igRedirectUri = `${window.location.protocol}//${window.location.hostname}:5000/api/auth/instagram/callback`;
+  const apiBase = getApiBase();
+  const fallbackOrigin = apiBase.startsWith('http')
+    ? apiBase.replace(/\/api\/?$/, '')
+    : window.location.origin;
+  const ytRedirectUri = dynamicUrls?.youtubeRedirectUri || `${fallbackOrigin}/api/auth/youtube/callback`;
+  const igRedirectUri = dynamicUrls?.instagramRedirectUri || `${fallbackOrigin}/api/auth/instagram/callback`;
 
   const filteredKnowledge = knowledgeCategory === 'all' 
     ? knowledgeItems 
@@ -273,7 +288,10 @@ export const SettingsView: React.FC = () => {
                   <Server className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="font-semibold text-slate-900 text-sm">Backend Server Connection</h3>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h3 className="font-semibold text-slate-900 text-sm">Backend Server Connection</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('backend')} />
+                  </div>
                   <p className="text-[11px] text-slate-400">
                     Connect Netlify frontend to your self-hosted backend or local instance.
                   </p>
@@ -336,7 +354,10 @@ export const SettingsView: React.FC = () => {
                   YT
                 </div>
                 <div>
-                  <h3 className="font-semibold text-slate-900 text-sm">Google Cloud & YouTube Data API</h3>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h3 className="font-semibold text-slate-900 text-sm">Google Cloud & YouTube Data API</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('youtube')} />
+                  </div>
                   <p className="text-[11px] text-slate-400">Enables connecting YouTube channels, polling comments, and replying.</p>
                 </div>
               </div>
@@ -397,7 +418,10 @@ export const SettingsView: React.FC = () => {
                   IG
                 </div>
                 <div>
-                  <h3 className="font-semibold text-slate-900 text-sm">Meta App (Instagram Graph API)</h3>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h3 className="font-semibold text-slate-900 text-sm">Meta App (Instagram Graph API)</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('instagram_meta')} />
+                  </div>
                   <p className="text-[11px] text-slate-400">Enables connecting Instagram Professional/Creator accounts and photo publishing.</p>
                 </div>
               </div>
@@ -458,11 +482,12 @@ export const SettingsView: React.FC = () => {
                   <Sparkles className="w-4 h-4" />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center flex-wrap gap-2">
                     <h3 className="font-semibold text-slate-900 text-sm">Instagram via Uplika / MCP</h3>
                     <span className="text-[10px] font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded-full border border-purple-200">
                       Recommended
                     </span>
+                    <HowToConnectButton onClick={() => setActiveGuideId('instagram_uplika')} />
                   </div>
                   <p className="text-[11px] text-slate-400">Direct Instagram connection without requiring Meta App review.</p>
                 </div>
@@ -525,7 +550,10 @@ export const SettingsView: React.FC = () => {
             <div className="space-y-3">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-semibold text-slate-700">Google Gemini API Key (Recommended - Free Tier)</label>
+                  <div className="flex items-center gap-2">
+                    <label className="block text-xs font-semibold text-slate-700">Google Gemini API Key (Recommended - Free Tier)</label>
+                    <HowToConnectButton onClick={() => setActiveGuideId('gemini')} />
+                  </div>
                   <span className="text-[10px] text-emerald-600 font-semibold bg-emerald-50 px-2 py-0.5 rounded-full">Generous Free Tier</span>
                 </div>
                 <input
@@ -538,9 +566,12 @@ export const SettingsView: React.FC = () => {
               </div>
 
               <div className="pt-2 border-t border-slate-100">
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Or OpenAI / Groq Compatible API Key (Optional)
-                </label>
+                <div className="flex items-center gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Or OpenAI / Groq Compatible API Key (Optional)
+                  </label>
+                  <HowToConnectButton onClick={() => setActiveGuideId('openai')} />
+                </div>
                 <input
                   type="password"
                   value={settings.OPENAI_API_KEY || ''}
@@ -549,6 +580,23 @@ export const SettingsView: React.FC = () => {
                   className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-mono"
                 />
               </div>
+            </div>
+          </div>
+
+          {/* Section 4: Messaging & Voice AI Integration Guides Quick Access */}
+          <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-slate-900 text-sm">Messaging & AI Voice Provider Guides</h3>
+              <p className="text-[11px] text-slate-400">
+                Step-by-step setup & live connection tests for messaging channels and voice calling providers.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <HowToConnectButton label="Telegram Bot" onClick={() => setActiveGuideId('telegram')} />
+              <HowToConnectButton label="WhatsApp API" onClick={() => setActiveGuideId('whatsapp')} />
+              <HowToConnectButton label="Vapi" onClick={() => setActiveGuideId('vapi')} />
+              <HowToConnectButton label="Retell AI" onClick={() => setActiveGuideId('retell')} />
+              <HowToConnectButton label="OmniDimension" onClick={() => setActiveGuideId('omnidimension')} />
             </div>
           </div>
 
@@ -881,6 +929,12 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Integration Setup Guide Drawer */}
+      <SetupGuideDrawer
+        guideId={activeGuideId}
+        onClose={() => setActiveGuideId(null)}
+      />
     </div>
   );
 };

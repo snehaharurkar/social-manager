@@ -17,7 +17,9 @@ import {
   MessageCircle
 } from 'lucide-react';
 import type { InstagramLead, InstagramMessage, InstagramSettings } from '../types';
-import { api } from '../api';
+import { api, getApiBase } from '../api';
+import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
+import type { IntegrationGuideId } from '../data/integrationGuides';
 
 const InstagramIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
   <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -68,6 +70,8 @@ export const InstagramView: React.FC = () => {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSavedToast, setSettingsSavedToast] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
+  const [dynamicWebhookUrl, setDynamicWebhookUrl] = useState('');
 
   // Simulator State
   const [simUsername, setSimUsername] = useState('ananya_music');
@@ -88,6 +92,9 @@ export const InstagramView: React.FC = () => {
   useEffect(() => {
     loadLeads();
     loadSettings();
+    api.getIntegrationUrls().then((u) => {
+      if (u?.instagramWebhookUrl) setDynamicWebhookUrl(u.instagramWebhookUrl);
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -267,7 +274,9 @@ export const InstagramView: React.FC = () => {
     }
   };
 
-  const webhookUrl = `${window.location.origin}/api/instagram/webhook`;
+  const apiBase = getApiBase();
+  const fallbackOrigin = apiBase.startsWith('http') ? apiBase.replace(/\/api\/?$/, '') : window.location.origin;
+  const webhookUrl = dynamicWebhookUrl || `${fallbackOrigin}/api/instagram/webhook`;
 
   const tabs = [
     { id: 'simulator', label: 'DM & Escalation Simulator', icon: Smartphone, badge: 'Interactive' },
@@ -293,6 +302,8 @@ export const InstagramView: React.FC = () => {
             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-pink-50 text-pink-700 border border-pink-200/60">
               100% Free
             </span>
+            <HowToConnectButton label="Uplika Setup" onClick={() => setActiveGuideId('instagram_uplika')} />
+            <HowToConnectButton label="Meta API Setup" onClick={() => setActiveGuideId('instagram_meta')} />
           </div>
           <p className="text-xs text-slate-500 mt-1">
             Automate Instagram DMs, answer lead inquiries with AI & Knowledge Base, and route stuck leads to a human support manager.
@@ -971,7 +982,11 @@ export const InstagramView: React.FC = () => {
       {activeTab === 'connect' && (
         <div className="bg-white rounded-2xl p-6 border border-slate-200/80 shadow-xs space-y-5 max-w-3xl">
           <div>
-            <h3 className="font-bold text-slate-800 text-sm">Instagram Connection & Webhook Setup</h3>
+            <div className="flex items-center flex-wrap gap-2">
+              <h3 className="font-bold text-slate-800 text-sm">Instagram Connection & Webhook Setup</h3>
+              <HowToConnectButton label="Meta Graph API" onClick={() => setActiveGuideId('instagram_meta')} />
+              <HowToConnectButton label="Uplika MCP" onClick={() => setActiveGuideId('instagram_uplika')} />
+            </div>
             <p className="text-xs text-slate-500 mt-0.5">
               Connect via Uplika MCP or Meta Graph API for automated DM reception.
             </p>
@@ -1128,6 +1143,11 @@ export const InstagramView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <SetupGuideDrawer
+        guideId={activeGuideId}
+        onClose={() => setActiveGuideId(null)}
+      />
     </div>
   );
 };

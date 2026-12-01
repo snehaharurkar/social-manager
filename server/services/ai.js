@@ -87,6 +87,163 @@ Task: Rephrase this response naturally in response to their comment. Keep any li
   return baseTemplate;
 }
 
+/**
+ * Returns status of configured AI providers without exposing raw keys.
+ */
+function getAvailableAiProviders() {
+  const geminiKey = getSetting('GEMINI_API_KEY');
+  const openAiKey = getSetting('OPENAI_API_KEY');
+  const aiBaseUrl = getSetting('AI_BASE_URL') || 'https://api.openai.com/v1';
+  const aiModel = getSetting('AI_MODEL') || 'gpt-4o-mini';
+
+  return {
+    geminiConfigured: Boolean(geminiKey && geminiKey.trim()),
+    openAiConfigured: Boolean(openAiKey && openAiKey.trim()),
+    aiBaseUrl,
+    aiModel
+  };
+}
+
+/**
+ * Multi-turn chat completion for Telegram AI Auto-Replies & Assistant workflows.
+ * Supports Gemini and OpenAI/Groq-compatible APIs cleanly.
+ */
+async function generateAiCompletion({
+  systemPrompt = '',
+  history = [],
+  userMessage,
+  preferredProvider = 'auto',
+  preferredModel = '',
+  temperature = 0.6,
+  maxTokens = 700,
+  responseMimeType = null
+}) {
+  const geminiKey = (getSetting('GEMINI_API_KEY') || '').trim();
+  const openAiKey = (getSetting('OPENAI_API_KEY') || '').trim();
+  const aiBaseUrl = (getSetting('AI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/$/, '');
+  const defaultOpenAiModel = getSetting('AI_MODEL') || 'gpt-4o-mini';
+
+  const tryGemini = async () => {
+    if (!geminiKey) return null;
+    const modelName = (preferredProvider === 'gemini' || preferredProvider === 'auto') && preferredModel
+      ? preferredModel.trim()
+      : 'gemini-2.0-flash';
+
+    const contents = [];
+    for (const msg of history) {
+      if (!msg?.content) continue;
+      contents.push({
+        role: msg.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: String(msg.content) }]
+      });
+    }
+    contents.push({
+      role: 'user',
+      parts: [{ text: String(userMessage) }]
+    });
+
+    const generationConfig = {
+      temperature,
+      maxOutputTokens: maxTokens
+    };
+    if (responseMimeType) {
+      generationConfig.responseMimeType = responseMimeType;
+    }
+
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${geminiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
+            contents,
+            generationConfig
+          })
+        }
+      );
+
+      const data = await res.json().catch(() => ({}));
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (text && text.trim()) {
+        return { reply: text.trim(), provider: 'gemini', model: modelName };
+      }
+      if (!res.ok) {
+        console.error('[AI] Gemini completion HTTP error:', res.status, data.error?.message || '');
+      }
+    } catch (err) {
+      console.error('[AI] Gemini completion error:', err.message);
+    }
+    return null;
+  };
+
+  const tryOpenAi = async () => {
+    if (!openAiKey) return null;
+    const modelName = (preferredProvider === 'openai' || preferredProvider === 'auto') && preferredModel
+      ? preferredModel.trim()
+      : defaultOpenAiModel;
+
+    const messages = [];
+    if (systemPrompt) {
+      messages.push({ role: 'system', content: systemPrompt });
+    }
+    for (const msg of history) {
+      if (!msg?.content) continue;
+      messages.push({
+        role: msg.role === 'assistant' ? 'assistant' : 'user',
+        content: String(msg.content)
+      });
+    }
+    messages.push({ role: 'user', content: String(userMessage) });
+
+    try {
+      const res = await fetch(`${aiBaseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${openAiKey}`
+        },
+        body: JSON.stringify({
+          model: modelName,
+          messages,
+          temperature,
+          max_tokens: maxTokens
+        })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      const content = data.choices?.[0]?.message?.content;
+      if (content && content.trim()) {
+        return { reply: content.trim(), provider: 'openai', model: modelName };
+      }
+      if (!res.ok) {
+        console.error('[AI] OpenAI/Groq completion HTTP error:', res.status, data.error?.message || '');
+      }
+    } catch (err) {
+      console.error('[AI] OpenAI/Groq completion error:', err.message);
+    }
+    return null;
+  };
+
+  if (preferredProvider === 'openai') {
+    const first = await tryOpenAi();
+    if (first) return first;
+    return await tryGemini();
+  }
+
+  const first = await tryGemini();
+  if (first) return first;
+  return await tryOpenAi();
+}
+
+async function generateTelegramChatReply(params) {
+  return await generateAiCompletion(params);
+}
+
 module.exports = {
-  polishReplyWithAi
+  polishReplyWithAi,
+  generateTelegramChatReply,
+  generateAiCompletion,
+  getAvailableAiProviders
 };

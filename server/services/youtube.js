@@ -27,7 +27,7 @@ function getYouTubeAuthUrl(redirectUri, state) {
     response_type: 'code',
     scope: scopes.join(' '),
     access_type: 'offline',
-    prompt: 'consent',
+    prompt: 'select_account consent',
     include_granted_scopes: 'true',
     state: state || 'youtube_oauth'
   });
@@ -96,22 +96,7 @@ async function refreshYouTubeAccessToken(refreshToken) {
   };
 }
 
-// Get YouTube Channel details for the authenticated user
-async function getYouTubeChannelInfo(accessToken) {
-  const res = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true', {
-    headers: { Authorization: `Bearer ${accessToken}` }
-  });
-
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || 'Failed to fetch YouTube channel');
-  }
-
-  const channel = data.items?.[0];
-  if (!channel) {
-    throw new Error('No YouTube channel found for this Google account');
-  }
-
+function mapYouTubeChannelItem(channel) {
   return {
     channelId: channel.id,
     title: channel.snippet.title,
@@ -123,6 +108,31 @@ async function getYouTubeChannelInfo(accessToken) {
     viewCount: channel.statistics?.viewCount || '0',
     uploadsPlaylistId: channel.contentDetails?.relatedPlaylists?.uploads
   };
+}
+
+// Get ALL YouTube Channels managed by the authenticated Google account
+async function getYouTubeChannelsInfo(accessToken) {
+  const res = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true&maxResults=50', {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error?.message || 'Failed to fetch YouTube channels');
+  }
+
+  const items = data.items || [];
+  if (items.length === 0) {
+    throw new Error('No YouTube channel found for this Google account');
+  }
+
+  return items.map(mapYouTubeChannelItem);
+}
+
+// Get primary YouTube Channel details for the authenticated user
+async function getYouTubeChannelInfo(accessToken) {
+  const channels = await getYouTubeChannelsInfo(accessToken);
+  return channels[0];
 }
 
 // Fetch recent videos of the channel
@@ -298,6 +308,7 @@ module.exports = {
   exchangeYouTubeCode,
   refreshYouTubeAccessToken,
   getYouTubeChannelInfo,
+  getYouTubeChannelsInfo,
   getRecentVideos,
   getChannelComments,
   replyToYouTubeComment,

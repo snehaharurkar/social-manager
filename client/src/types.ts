@@ -3,6 +3,7 @@ export interface Channel {
   platform: 'youtube' | 'instagram' | 'telegram';
   platform_id: string;
   display_name: string;
+  custom_label?: string | null;
   username?: string;
   avatar_url?: string;
   status: 'active' | 'needs_reauth' | 'paused';
@@ -20,9 +21,53 @@ export interface Channel {
     publishingEnabled?: boolean;
     publishing_enabled?: boolean;
     privacyStatus?: string;
+    entityType?: 'bot' | 'destination';
+    botChannelId?: string;
+    botName?: string;
+    destType?: string;
+    lastError?: string;
+    lastTestedAt?: string;
+    aiConfig?: Record<string, any>;
     [key: string]: any;
   };
   created_at: string;
+}
+
+export interface TelegramDestination {
+  id: number;
+  label: string;
+  chat_id: string;
+  dest_type: 'channel' | 'group' | 'supergroup' | string;
+  bot_channel_id: string;
+  bot_name?: string;
+  bot_username?: string;
+  bot_status?: string;
+  title?: string;
+  username?: string | null;
+  can_post: number;
+  member_status?: string;
+  status: 'active' | 'error' | string;
+  last_error?: string | null;
+  is_active: number;
+  created_at: string;
+}
+
+export interface TelegramBotAccount extends Channel {
+  aiConfig?: {
+    botName?: string;
+    autoReplyEnabled?: boolean;
+    provider?: string;
+    model?: string;
+    personality?: string;
+    style?: string;
+    welcomeMessage?: string;
+    fallbackMessage?: string;
+    knowledgeBase?: string;
+    handoffKeywords?: string;
+    handoffMessage?: string;
+  };
+  destinationsCount?: number;
+  subscribersCount?: number;
 }
 
 export interface Rule {
@@ -51,6 +96,9 @@ export interface ScheduledPost {
   media_url?: string;
   privacy_status?: 'public' | 'unlisted' | 'private';
   media_type?: 'video' | 'image' | 'text';
+  hashtags?: string;
+  link_url?: string;
+  platform_meta_json?: string;
   published_url?: string;
   scheduled_at: string;
   status: 'pending' | 'published' | 'failed' | 'draft' | 'publishing';
@@ -566,14 +614,34 @@ export interface AppNotification {
   created_at: string;
 }
 
+export interface PlatformPostOverride {
+  title?: string;
+  content?: string;
+  media_url?: string;
+  media_type?: 'video' | 'image' | 'text';
+  privacy_status?: 'public' | 'unlisted' | 'private';
+  hashtags?: string;
+  link_url?: string;
+  scheduled_at?: string;
+  platform_meta?: {
+    disableLinkPreview?: boolean;
+    replyMarkup?: any;
+    [key: string]: any;
+  };
+}
+
 export interface MultiPublishRequest {
   channel_ids: (string | number)[];
   title?: string;
-  content: string;
+  content?: string;
   media_url?: string;
   media_type?: string;
   scheduled_at?: string;
   privacy_status?: string;
+  hashtags?: string;
+  link_url?: string;
+  platform_meta?: Record<string, any>;
+  platform_overrides?: Record<string, PlatformPostOverride>;
   action: 'publish_now' | 'schedule';
   is_draft?: boolean;
 }
@@ -699,4 +767,241 @@ export interface TelegramChannelVerification {
   isAdministrator: boolean;
   canPost: boolean;
   botUsername: string;
+}
+
+// ============================================================================
+// EMAIL AUTOMATION & MARKETING TYPES
+// ============================================================================
+export interface EmailAccount {
+  id: string;
+  provider: 'gmail_oauth' | 'microsoft_oauth' | 'smtp_imap';
+  email_address: string;
+  display_name: string;
+  custom_label?: string | null;
+  avatar_url?: string | null;
+  sender_name?: string;
+  reply_to?: string;
+  signature_html?: string;
+  is_default: number;
+  daily_limit: number;
+  sent_today: number;
+  last_sent_date?: string | null;
+  smtp_host?: string | null;
+  smtp_port?: number | null;
+  smtp_secure?: number;
+  smtp_user?: string | null;
+  imap_host?: string | null;
+  imap_port?: number | null;
+  imap_secure?: number;
+  imap_user?: string | null;
+  hasSmtpPassword?: boolean;
+  hasImapPassword?: boolean;
+  hasOAuthToken?: boolean;
+  status: 'active' | 'needs_reauth' | 'error' | 'paused';
+  last_error?: string | null;
+  last_synced_at?: string | null;
+  provider_account_id?: string | null;
+  connected_at?: string | null;
+  last_reauth_at?: string | null;
+  created_at: string;
+}
+
+export interface GmailOAuthConfig {
+  clientId: string;
+  hasClientSecret: boolean;
+  maskedSecret: string;
+  redirectUri: string;
+  customRedirectUri: string;
+  backendOrigin?: string;
+  status: 'configured' | 'partial' | 'not_configured';
+  updatedAt?: string | null;
+  requiredScopes?: string[];
+}
+
+export interface EmailMessage {
+  id: number;
+  account_id: string;
+  account_email?: string;
+  account_label?: string;
+  provider_message_id?: string | null;
+  thread_id?: string | null;
+  message_id_header?: string | null;
+  in_reply_to?: string | null;
+  references_header?: string | null;
+  folder: 'inbox' | 'sent' | 'drafts' | 'scheduled' | 'archive' | 'spam' | 'trash';
+  direction: 'inbound' | 'outbound';
+  from_name?: string;
+  from_email?: string;
+  to_json: string;
+  cc_json?: string;
+  bcc_json?: string;
+  reply_to?: string | null;
+  subject: string;
+  snippet?: string;
+  body_text?: string;
+  body_html?: string;
+  attachments_json?: string;
+  has_attachments?: number;
+  is_read: number;
+  is_starred: number;
+  is_urgent: number;
+  assigned_to?: string | null;
+  internal_notes?: string | null;
+  ai_category?: string | null;
+  ai_intent?: string | null;
+  ai_sentiment?: string | null;
+  ai_summary?: string | null;
+  ai_urgency_score?: number | null;
+  ai_extracted_json?: string | null;
+  contact_id?: number | null;
+  campaign_id?: number | null;
+  sequence_id?: number | null;
+  status: string;
+  error_message?: string | null;
+  scheduled_at?: string | null;
+  timezone?: string | null;
+  sent_at?: string | null;
+  received_at?: string | null;
+  opened_at?: string | null;
+  clicked_at?: string | null;
+  replied_at?: string | null;
+  created_at: string;
+}
+
+export interface EmailContact {
+  id: number;
+  email: string;
+  name?: string;
+  first_name?: string;
+  last_name?: string;
+  company?: string;
+  phone?: string;
+  job_title?: string;
+  source?: string;
+  lead_status: string;
+  lead_score: number;
+  tags: string[];
+  custom_fields: Record<string, any>;
+  consent_status: 'subscribed' | 'unsubscribed' | 'bounced' | 'suppressed' | 'pending';
+  last_emailed_at?: string | null;
+  last_replied_at?: string | null;
+  last_opened_at?: string | null;
+  last_clicked_at?: string | null;
+  emails_sent_count: number;
+  emails_replied_count: number;
+  assigned_to?: string | null;
+  notes?: string | null;
+  created_at: string;
+}
+
+export interface EmailTemplate {
+  id: number;
+  name: string;
+  category: string;
+  subject?: string;
+  preheader?: string;
+  body_html: string;
+  body_text?: string;
+  blocks_json?: string | null;
+  brand_config_json?: string | null;
+  is_system?: number;
+  created_at: string;
+}
+
+export interface EmailCampaign {
+  id: number;
+  name: string;
+  campaign_type: string;
+  account_id?: string | null;
+  account_email?: string;
+  account_label?: string;
+  template_id?: number | null;
+  subject: string;
+  preheader?: string;
+  body_html: string;
+  body_text?: string;
+  list_id?: number | null;
+  segment_id?: number | null;
+  exclude_unsubscribed: number;
+  track_opens: number;
+  track_clicks: number;
+  status: string;
+  scheduled_at?: string | null;
+  repeat_interval?: string;
+  timezone?: string;
+  total_recipients: number;
+  sent_count: number;
+  delivered_count: number;
+  failed_count: number;
+  open_count: number;
+  click_count: number;
+  reply_count: number;
+  bounce_count: number;
+  last_error?: string | null;
+  created_at: string;
+}
+
+export interface EmailAutomationNode {
+  id: string;
+  type: string;
+  label?: string;
+  config?: Record<string, any>;
+}
+
+export interface EmailAutomation {
+  id: number;
+  name: string;
+  description?: string;
+  trigger_type: string;
+  triggerConfig: Record<string, any>;
+  nodes: EmailAutomationNode[];
+  edges: Array<{ from: string; to: string; branch?: 'true' | 'false'; label?: string }>;
+  account_id?: string | null;
+  is_active: number;
+  run_count: number;
+  last_run_at?: string | null;
+  created_at: string;
+}
+
+export interface EmailSequence {
+  id: number;
+  name: string;
+  sequence_type: string;
+  account_id?: string | null;
+  description?: string;
+  stop_on_reply: number;
+  stop_on_converted: number;
+  stop_on_unsubscribe: number;
+  quiet_hours_start?: string;
+  quiet_hours_end?: string;
+  timezone?: string;
+  max_followups: number;
+  is_active: number;
+  enrolled_count: number;
+  completed_count: number;
+  replied_count: number;
+  steps: Array<any>;
+  enrollments: Array<any>;
+  created_at: string;
+}
+
+export interface EmailAnalyticsData {
+  overview: {
+    totalSent: number;
+    delivered: number;
+    failed: number;
+    bounced: number;
+    opens: number;
+    clicks: number;
+    replies: number;
+    unsubscribes: number;
+    totalContacts: number;
+    convertedContacts: number;
+    conversionRate: number;
+  };
+  trackingNotice: string;
+  topCampaigns: EmailCampaign[];
+  sequenceStats: Array<any>;
+  automationStats: Array<any>;
+  dailySeries: Array<{ day: string; sent: number; failed: number; opens: number }>;
 }

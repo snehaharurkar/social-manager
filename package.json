@@ -18,9 +18,19 @@
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "imapflow": "^2.12.2",
+    "mailparser": "^3.15.1",
     "multer": "^2.5.0",
-    "node-cron": "^3.0.3",
+    "node-cron": "^4.6.0",
+    "nodemailer": "^10.6.2",
+    "papaparse": "^5.7.1",
     "qrcode": "^1.5.4",
-    "xlsx": "^0.18.5"
+    "read-excel-file": "^9.3.20",
+    "write-excel-file": "^4.1.1"
+  },
+  "allowScripts": {
+    "better-sqlite3@11.10.0": true,
+    "protobufjs@7.6.6": true,
+    "@whiskeysockets/baileys@7.0.0-rc14": true
   }
 }

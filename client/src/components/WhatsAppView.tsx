@@ -20,7 +20,9 @@ import {
   Check
 } from 'lucide-react';
 import type { WhatsAppContact, WhatsAppMessage, WhatsAppSettings } from '../types';
-import { api } from '../api';
+import { api, getApiBase } from '../api';
+import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
+import type { IntegrationGuideId } from '../data/integrationGuides';
 
 export const WhatsAppView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'connect' | 'chats' | 'leads' | 'broadcast' | 'knowledge' | 'simulator'>('connect');
@@ -72,6 +74,8 @@ export const WhatsAppView: React.FC = () => {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSavedToast, setSettingsSavedToast] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
+  const [dynamicWebhookUrl, setDynamicWebhookUrl] = useState('');
 
   // Simulator State
   const [simPhone, setSimPhone] = useState('919876543210');
@@ -93,6 +97,9 @@ export const WhatsAppView: React.FC = () => {
     loadContacts();
     loadSettings();
     loadWebStatus();
+    api.getIntegrationUrls().then((u) => {
+      if (u?.whatsappWebhookUrl) setDynamicWebhookUrl(u.whatsappWebhookUrl);
+    }).catch(() => {});
 
     // Poll WhatsApp Web connection status every 3 seconds
     const interval = setInterval(() => {
@@ -312,7 +319,9 @@ export const WhatsAppView: React.FC = () => {
   };
 
   const selectedContact = contacts.find(c => c.phone_number === selectedPhone);
-  const webhookUrl = `${window.location.protocol}//${window.location.host}/api/whatsapp/webhook`;
+  const apiBase = getApiBase();
+  const fallbackOrigin = apiBase.startsWith('http') ? apiBase.replace(/\/api\/?$/, '') : window.location.origin;
+  const webhookUrl = dynamicWebhookUrl || `${fallbackOrigin}/api/whatsapp/webhook`;
 
   return (
     <div className="p-8 space-y-6 max-w-7xl mx-auto">
@@ -328,6 +337,7 @@ export const WhatsAppView: React.FC = () => {
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                 Active
               </span>
+              <HowToConnectButton onClick={() => setActiveGuideId('whatsapp')} />
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               Automated messaging to leads, AI FAQ answering, and instant escalation to your helping person.
@@ -1148,7 +1158,10 @@ export const WhatsAppView: React.FC = () => {
                   <ShieldCheck className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="font-semibold text-slate-800 text-sm">Meta WhatsApp Cloud API (Free 1,000/mo)</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-semibold text-slate-800 text-sm">Meta WhatsApp Cloud API (Free 1,000/mo)</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('whatsapp')} />
+                  </div>
                   <p className="text-[11px] text-slate-400">Direct integration from Meta Developer Dashboard.</p>
                 </div>
               </div>
@@ -1300,6 +1313,14 @@ export const WhatsAppView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <SetupGuideDrawer
+        guideId={activeGuideId}
+        onClose={() => setActiveGuideId(null)}
+        onTestComplete={(_, res) => {
+          if (res.success) loadWebStatus();
+        }}
+      />
     </div>
   );
 };

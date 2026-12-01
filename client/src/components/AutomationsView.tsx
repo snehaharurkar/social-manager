@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { Rule, AutomationExecution, AutomationTemplate } from '../types';
 import { api } from '../api';
+import { AutomationCenterPanel } from './AutomationCenterPanel';
 
 interface AutomationsViewProps {
   rules: Rule[];
@@ -32,7 +33,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   showCreateModal = false,
   onCloseCreateModal
 }) => {
-  const [activeTab, setActiveTab] = useState<'rules' | 'templates' | 'simulator' | 'history'>('rules');
+  const [activeTab, setActiveTab] = useState<'center' | 'notifications' | 'rules' | 'templates' | 'simulator' | 'history'>('center');
   const [modalOpen, setModalOpen] = useState(showCreateModal);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
@@ -189,16 +190,32 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {/* Sub-tabs */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-semibold">
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-semibold flex-wrap">
+            <button
+              onClick={() => setActiveTab('center')}
+              className={`px-3 py-1.5 rounded-lg transition ${
+                activeTab === 'center' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              Automation Center
+            </button>
+            <button
+              onClick={() => setActiveTab('notifications')}
+              className={`px-3 py-1.5 rounded-lg transition ${
+                activeTab === 'notifications' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              Telegram Alerts
+            </button>
             <button
               onClick={() => setActiveTab('rules')}
               className={`px-3 py-1.5 rounded-lg transition ${
                 activeTab === 'rules' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
               }`}
             >
-              Active Rules ({rules.length})
+              Keyword Rules ({rules.length})
             </button>
             <button
               onClick={() => setActiveTab('templates')}
@@ -235,6 +252,14 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* TAB 0: CENTRALIZED AUTOMATION CENTER & TELEGRAM NOTIFICATIONS */}
+      {(activeTab === 'center' || activeTab === 'notifications') && (
+        <AutomationCenterPanel
+          mode={activeTab}
+          onRefreshParent={onRefresh}
+        />
+      )}
 
       {/* TAB 1: ACTIVE RULES */}
       {activeTab === 'rules' && (

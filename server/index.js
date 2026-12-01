@@ -27,8 +27,10 @@ const analyticsRoutes = require('./routes/analytics');
 const automationsRoutes = require('./routes/automations');
 const copilotRoutes = require('./routes/copilot');
 const notificationsRoutes = require('./routes/notifications');
+const emailRoutes = require('./routes/email');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
 // Middleware
@@ -87,6 +89,7 @@ app.use('/api/analytics', analyticsRoutes);
 app.use('/api/automations', automationsRoutes);
 app.use('/api/copilot', copilotRoutes);
 app.use('/api/notifications', notificationsRoutes);
+app.use('/api/email', emailRoutes);
 
 // Global JSON & Express Error Handler
 app.use((err, req, res, next) => {
@@ -133,6 +136,11 @@ if (fs.existsSync(clientDist)) {
     res.sendFile(path.join(clientDist, 'index.html'));
   });
 }
+
+const { ensureExtendedSchema } = require('./services/schemaUpgrades');
+ensureExtendedSchema();
+const { ensureEmailSchema } = require('./services/emailSchema');
+ensureEmailSchema();
 
 // Start background workers
 startScheduler();

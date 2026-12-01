@@ -19,10 +19,14 @@ import {
   X,
   Sliders,
   ShieldCheck,
-  Send
+  Send,
+  Play,
+  Radio
 } from 'lucide-react';
-import type { Channel } from '../types';
-import { api } from '../api';
+import type { Channel, TelegramDestination } from '../types';
+import { api, getApiBase } from '../api';
+import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
+import type { IntegrationGuideId } from '../data/integrationGuides';
 
 interface ChannelsViewProps {
   channels: Channel[];
@@ -40,12 +44,26 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   const [uplikaModalOpen, setUplikaModalOpen] = useState(false);
   const [uplikaKey, setUplikaKey] = useState('');
   const [uplikaUsername, setUplikaUsername] = useState('');
+  const [uplikaLabel, setUplikaLabel] = useState('');
   const [connectingUplika, setConnectingUplika] = useState(false);
 
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [telegramToken, setTelegramToken] = useState('');
+  const [telegramBotLabel, setTelegramBotLabel] = useState('');
   const [telegramChannel, setTelegramChannel] = useState('');
+  const [telegramDestLabel, setTelegramDestLabel] = useState('');
   const [connectingTelegram, setConnectingTelegram] = useState(false);
+
+  // Telegram Destinations State
+  const [tgDestinations, setTgDestinations] = useState<TelegramDestination[]>([]);
+  const [destModalOpen, setDestModalOpen] = useState(false);
+  const [editingDest, setEditingDest] = useState<TelegramDestination | null>(null);
+  const [destForm, setDestForm] = useState({ label: '', chatId: '', destType: 'channel', botChannelId: '' });
+  const [savingDest, setSavingDest] = useState(false);
+
+  // Account Testing Feedback
+  const [testingAccountId, setTestingAccountId] = useState<string | null>(null);
+  const [accountToast, setAccountToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // WhatsApp State
   const [waStatus, setWaStatus] = useState<any>(null);
@@ -56,6 +74,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
   // Syncing
   const [syncing, setSyncing] = useState(false);
+  const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
 
   // Universal Channel Edit Modal State
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
@@ -74,7 +93,20 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
   useEffect(() => {
     fetchWhatsAppInfo();
+    fetchTelegramDestinations();
   }, []);
+
+  const showAccountToast = (type: 'ok' | 'err', text: string) => {
+    setAccountToast({ type, text });
+    setTimeout(() => setAccountToast(null), 5000);
+  };
+
+  const fetchTelegramDestinations = async () => {
+    try {
+      const list = await api.getTelegramDestinations();
+      setTgDestinations(list);
+    } catch {}
+  };
 
   const fetchWhatsAppInfo = async () => {
     try {
@@ -122,6 +154,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     try {
       const payload: any = {
         display_name: editDisplayName.trim(),
+        custom_label: editDisplayName.trim(),
         username: editUsername.trim() || undefined,
         platform_id: editPlatformId.trim() || undefined,
         auto_reply_enabled: editAutoReply,
@@ -189,6 +222,73 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     }
   };
 
+  const handleTestAccount = async (ch: Channel) => {
+    setTestingAccountId(ch.id);
+    try {
+      const res = await api.testChannelConnection(ch.id);
+      showAccountToast('ok', res.message);
+      onRefresh();
+    } catch (err: any) {
+      showAccountToast('err', `${ch.display_name}: ${err.message}`);
+      onRefresh();
+    } finally {
+      setTestingAccountId(null);
+    }
+  };
+
+  const handleSaveDestination = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingDest(true);
+    try {
+      if (editingDest) {
+        await api.updateTelegramDestination(editingDest.id, {
+          label: destForm.label.trim(),
+          bot_channel_id: destForm.botChannelId,
+          dest_type: destForm.destType
+        });
+        showAccountToast('ok', `Updated Telegram destination "${destForm.label}"`);
+      } else {
+        await api.createTelegramDestination({
+          label: destForm.label.trim() || undefined,
+          chatId: destForm.chatId.trim(),
+          destType: destForm.destType,
+          botChannelId: destForm.botChannelId || tgChannels[0]?.id,
+          verify: true
+        });
+        showAccountToast('ok', `Verified and added Telegram destination!`);
+      }
+      setDestModalOpen(false);
+      setEditingDest(null);
+      await fetchTelegramDestinations();
+      onRefresh();
+    } catch (err: any) {
+      showAccountToast('err', err.message || 'Destination setup failed');
+    } finally {
+      setSavingDest(false);
+    }
+  };
+
+  const handleTestDestination = async (dest: TelegramDestination) => {
+    setTestingAccountId(`dest_${dest.id}`);
+    try {
+      const res = await api.testTelegramDestination(dest.id);
+      showAccountToast('ok', res.message);
+      await fetchTelegramDestinations();
+    } catch (err: any) {
+      showAccountToast('err', err.message);
+      await fetchTelegramDestinations();
+    } finally {
+      setTestingAccountId(null);
+    }
+  };
+
+  const handleDeleteDestination = async (dest: TelegramDestination) => {
+    if (!confirm(`Remove Telegram destination "${dest.label}"? Sibling bots and destinations will remain untouched.`)) return;
+    await api.deleteTelegramDestination(dest.id);
+    await fetchTelegramDestinations();
+    onRefresh();
+  };
+
   const handleConnectUplika = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!uplikaKey.trim()) {
@@ -198,13 +298,16 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
     setConnectingUplika(true);
     try {
-      await api.connectUplika({
+      const res = await api.connectUplika({
         apiKey: uplikaKey.trim(),
-        customUsername: uplikaUsername.trim() || undefined
+        customUsername: uplikaUsername.trim() || undefined,
+        customLabel: uplikaLabel.trim() || undefined
       });
       setUplikaModalOpen(false);
       setUplikaKey('');
       setUplikaUsername('');
+      setUplikaLabel('');
+      showAccountToast('ok', `Connected ${res.count || 1} Instagram account(s)!`);
       onRefresh();
     } catch (err: any) {
       alert(`Uplika connection error: ${err.message}`);
@@ -222,10 +325,19 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
     setConnectingTelegram(true);
     try {
-      await api.connectTelegram(telegramToken.trim(), telegramChannel.trim());
+      const res = await api.connectTelegram(
+        telegramToken.trim(),
+        telegramChannel.trim(),
+        telegramBotLabel.trim(),
+        telegramDestLabel.trim()
+      );
       setTelegramModalOpen(false);
       setTelegramToken('');
+      setTelegramBotLabel('');
       setTelegramChannel('');
+      setTelegramDestLabel('');
+      showAccountToast('ok', `Connected Telegram Bot ${res.displayName}!`);
+      await fetchTelegramDestinations();
       onRefresh();
     } catch (err: any) {
       alert(`Telegram connection error: ${err.message}`);
@@ -265,26 +377,42 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-xl transition-all shadow-xs"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Connect YouTube</span>
+            <span>Add YouTube</span>
           </button>
 
           <button
             onClick={() => setUplikaModalOpen(true)}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-pink-600 hover:bg-pink-700 rounded-xl transition-all shadow-xs"
           >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Connect Instagram</span>
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Instagram</span>
           </button>
 
           <button
             onClick={() => setTelegramModalOpen(true)}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-xl transition-all shadow-xs"
           >
-            <Bot className="w-3.5 h-3.5" />
-            <span>Connect Telegram</span>
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Telegram Bot</span>
           </button>
         </div>
       </div>
+
+      {accountToast && (
+        <div
+          className={`p-3 rounded-xl text-xs font-medium flex items-center justify-between border ${
+            accountToast.type === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            {accountToast.type === 'ok' ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" /> : <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />}
+            {accountToast.text}
+          </span>
+          <button onClick={() => setAccountToast(null)} className="px-1 text-slate-400 hover:text-slate-700">✕</button>
+        </div>
+      )}
 
       {/* Empty State */}
       {channels.length === 0 && !isWhatsAppConnected && (
@@ -326,11 +454,18 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       {/* Section 1: YouTube Channels */}
       {ytChannels.length > 0 && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-600"></span>
               <h3 className="font-bold text-slate-800 text-sm tracking-tight">YouTube Channels ({ytChannels.length})</h3>
+              <HowToConnectButton onClick={() => setActiveGuideId('youtube')} />
             </div>
+            <button
+              onClick={() => setConnectingPlatform('youtube')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition"
+            >
+              <Plus className="w-3 h-3" /> Add YouTube Account
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -341,22 +476,32 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
               >
                 <div>
                   <div className="flex items-start justify-between gap-3 mb-3">
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <img 
                         src={ch.avatar_url || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=120&auto=format&fit=crop&q=80'} 
                         alt={ch.display_name} 
-                        className="w-10 h-10 rounded-xl object-cover border border-slate-100 shadow-2xs"
+                        className="w-10 h-10 rounded-xl object-cover border border-slate-100 shadow-2xs shrink-0"
                       />
-                      <div>
-                        <h4 className="font-bold text-slate-900 text-sm">{ch.display_name}</h4>
-                        <p className="text-xs text-slate-400 font-mono">{ch.username || 'Channel'}</p>
+                      <div className="min-w-0">
+                        <h4 className="font-bold text-slate-900 text-sm truncate">{ch.display_name}</h4>
+                        <p className="text-xs text-slate-400 font-mono truncate">{ch.username || 'Channel'}</p>
                       </div>
                     </div>
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                      Active
+                    <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+                      ch.status === 'active'
+                        ? 'text-emerald-700 bg-emerald-50 border-emerald-200/60'
+                        : 'text-amber-700 bg-amber-50 border-amber-200'
+                    }`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${ch.status === 'active' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+                      {ch.status === 'active' ? 'Active' : ch.status}
                     </span>
                   </div>
+
+                  {ch.meta?.lastError && (
+                    <div className="mb-2.5 p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 break-words">
+                      {ch.meta.lastError}
+                    </div>
+                  )}
 
                   {/* Channel Metrics */}
                   <div className="grid grid-cols-3 gap-2 py-2 px-2.5 bg-slate-50/80 rounded-xl mb-3 border border-slate-100 text-center">
@@ -403,7 +548,16 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   <span className="text-[11px] text-slate-400">
                     Connected {new Date(ch.created_at).toLocaleDateString()}
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => handleTestAccount(ch)}
+                      disabled={testingAccountId === ch.id}
+                      className="flex items-center gap-1 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50"
+                      title="Test YouTube connection"
+                    >
+                      {testingAccountId === ch.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                      <span className="text-[11px] font-semibold">Test</span>
+                    </button>
                     <button
                       onClick={() => handleOpenEdit(ch)}
                       className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
@@ -418,7 +572,6 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                       title="Disconnect channel"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span className="text-[11px] font-medium">Disconnect</span>
                     </button>
                   </div>
                 </div>
@@ -431,11 +584,19 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       {/* Section 2: Instagram Profiles */}
       {igChannels.length > 0 && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-pink-500"></span>
               <h3 className="font-bold text-slate-800 text-sm tracking-tight">Instagram Accounts ({igChannels.length})</h3>
+              <HowToConnectButton label="How to Connect (Uplika)?" onClick={() => setActiveGuideId('instagram_uplika')} />
+              <HowToConnectButton label="Meta Graph API" onClick={() => setActiveGuideId('instagram_meta')} />
             </div>
+            <button
+              onClick={() => setUplikaModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-pink-700 bg-pink-50 hover:bg-pink-100 border border-pink-200 rounded-lg transition"
+            >
+              <Plus className="w-3 h-3" /> Add Instagram Account
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -446,28 +607,38 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
               >
                 <div>
                   <div className="flex items-start justify-between gap-3 mb-3">
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <img 
                         src={ch.avatar_url || 'https://images.unsplash.com/photo-1611262588024-d12430b98920?w=120&auto=format&fit=crop&q=80'} 
                         alt={ch.display_name} 
-                        className="w-10 h-10 rounded-xl object-cover border border-slate-100 shadow-2xs"
+                        className="w-10 h-10 rounded-xl object-cover border border-slate-100 shadow-2xs shrink-0"
                       />
-                      <div>
-                        <h4 className="font-bold text-slate-900 text-sm">{ch.display_name}</h4>
-                        <p className="text-xs text-slate-400 font-mono">{ch.username || 'Instagram'}</p>
+                      <div className="min-w-0">
+                        <h4 className="font-bold text-slate-900 text-sm truncate">{ch.display_name}</h4>
+                        <p className="text-xs text-slate-400 font-mono truncate">{ch.username || 'Instagram'}</p>
                       </div>
                     </div>
                     
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                      Active
+                    <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+                      ch.status === 'active'
+                        ? 'text-emerald-700 bg-emerald-50 border-emerald-200/60'
+                        : 'text-amber-700 bg-amber-50 border-amber-200'
+                    }`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${ch.status === 'active' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+                      {ch.status === 'active' ? 'Active' : ch.status}
                     </span>
                   </div>
+
+                  {ch.meta?.lastError && (
+                    <div className="mb-2.5 p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 break-words">
+                      {ch.meta.lastError}
+                    </div>
+                  )}
 
                   <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-slate-500">Provider:</span>
-                      <span className="font-semibold text-slate-800">Uplika MCP</span>
+                      <span className="font-semibold text-slate-800">{ch.meta?.provider === 'uplika' ? 'Uplika MCP' : 'Meta Graph API'}</span>
                     </div>
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-slate-500">Account ID:</span>
@@ -484,7 +655,16 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   <span className="text-[11px] text-slate-400">
                     Connected {new Date(ch.created_at).toLocaleDateString()}
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => handleTestAccount(ch)}
+                      disabled={testingAccountId === ch.id}
+                      className="flex items-center gap-1 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50"
+                      title="Test Instagram connection"
+                    >
+                      {testingAccountId === ch.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                      <span className="text-[11px] font-semibold">Test</span>
+                    </button>
                     <button
                       onClick={() => handleOpenEdit(ch)}
                       className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
@@ -499,7 +679,6 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                       title="Disconnect account"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span className="text-[11px] font-medium">Disconnect</span>
                     </button>
                   </div>
                 </div>
@@ -509,84 +688,198 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         </div>
       )}
 
-      {/* Section 3: Telegram Accounts */}
-      {tgChannels.length > 0 && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
+      {/* Section 3: Telegram Bots & Multi-Destinations (Channels / Groups) */}
+      {(tgChannels.length > 0 || tgDestinations.length > 0) && (
+        <div className="space-y-5">
+          <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-sky-500"></span>
-              <h3 className="font-bold text-slate-800 text-sm tracking-tight">Telegram Bots ({tgChannels.length})</h3>
+              <h3 className="font-bold text-slate-800 text-sm tracking-tight">
+                Telegram Bots ({tgChannels.length}) & Destinations ({tgDestinations.length})
+              </h3>
+              <HowToConnectButton onClick={() => setActiveGuideId('telegram')} />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setTelegramModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition"
+              >
+                <Plus className="w-3 h-3" /> Add Telegram Bot
+              </button>
+              {tgChannels.length > 0 && (
+                <button
+                  onClick={() => {
+                    setEditingDest(null);
+                    setDestForm({ label: '', chatId: '', destType: 'channel', botChannelId: tgChannels[0]?.id || '' });
+                    setDestModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition"
+                >
+                  <Plus className="w-3 h-3" /> Add Channel / Group
+                </button>
+              )}
             </div>
           </div>
 
+          {/* Connected Telegram Bots */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {tgChannels.map((ch) => (
-              <div 
-                key={ch.id} 
-                className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col justify-between hover:border-slate-300 transition-all"
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-3 mb-3">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center border border-sky-100 shadow-2xs">
-                        <Bot className="w-5 h-5" />
+            {tgChannels.map((ch) => {
+              const botDestsCount = tgDestinations.filter(d => d.bot_channel_id === ch.id).length;
+              return (
+                <div 
+                  key={ch.id} 
+                  className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col justify-between hover:border-slate-300 transition-all"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center border border-sky-100 shadow-2xs shrink-0">
+                          <Bot className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h4 className="font-bold text-slate-900 text-sm truncate">{ch.display_name}</h4>
+                          <p className="text-xs text-sky-600 font-mono font-medium truncate">{ch.username || '@bot'}</p>
+                        </div>
                       </div>
-                      <div>
-                        <h4 className="font-bold text-slate-900 text-sm">{ch.display_name}</h4>
-                        <p className="text-xs text-sky-600 font-mono font-medium">{ch.username || '@bot'}</p>
-                      </div>
-                    </div>
-                    
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                      Polling Active
-                    </span>
-                  </div>
-
-                  <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-slate-500">Channel / Chat ID:</span>
-                      <span className="font-mono text-slate-800 font-semibold">{ch.platform_id || 'Not configured'}</span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-slate-500">Auto-Reply:</span>
-                      <span className={`font-semibold ${ch.meta?.autoReplyEnabled !== false ? 'text-emerald-700' : 'text-slate-400'}`}>
-                        {ch.meta?.autoReplyEnabled !== false ? 'Enabled' : 'Disabled'}
+                      
+                      <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+                        ch.status === 'active'
+                          ? 'text-emerald-700 bg-emerald-50 border-emerald-200/60'
+                          : 'text-amber-700 bg-amber-50 border-amber-200'
+                      }`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${ch.status === 'active' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+                        {ch.status === 'active' ? 'Polling Active' : ch.status}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-slate-500">Capabilities:</span>
-                      <span className="text-sky-700 font-medium">Broadcasts, Channel Publishing, AI Replies</span>
+
+                    {ch.meta?.lastError && (
+                      <div className="mb-2.5 p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 break-words">
+                        {ch.meta.lastError}
+                      </div>
+                    )}
+
+                    <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-500">Assigned Destinations:</span>
+                        <span className="font-bold text-slate-800">{botDestsCount} channel/group(s)</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-500">AI Auto-Reply:</span>
+                        <span className={`font-semibold ${ch.meta?.aiConfig?.autoReplyEnabled !== false && ch.meta?.autoReplyEnabled !== false ? 'text-emerald-700' : 'text-slate-400'}`}>
+                          {ch.meta?.aiConfig?.autoReplyEnabled !== false && ch.meta?.autoReplyEnabled !== false ? 'Enabled' : 'Disabled'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-500">Bot ID:</span>
+                        <span className="font-mono text-slate-700">{ch.meta?.botId || ch.platform_id}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs">
+                    <span className="text-[11px] text-slate-400">
+                      Connected {new Date(ch.created_at).toLocaleDateString()}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => handleTestAccount(ch)}
+                        disabled={testingAccountId === ch.id}
+                        className="flex items-center gap-1 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50"
+                        title="Test Telegram Bot token"
+                      >
+                        {testingAccountId === ch.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                        <span className="text-[11px] font-semibold">Test</span>
+                      </button>
+                      <button
+                        onClick={() => handleOpenEdit(ch)}
+                        className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
+                        title="Edit Telegram Bot Label & Settings"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span className="text-[11px] font-semibold">Edit</span>
+                      </button>
+                      <button
+                        onClick={() => handleDelete(ch.id, ch.display_name)}
+                        className="flex items-center gap-1 text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors"
+                        title="Disconnect bot"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>
-
-                <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs">
-                  <span className="text-[11px] text-slate-400">
-                    Connected {new Date(ch.created_at).toLocaleDateString()}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => handleOpenEdit(ch)}
-                      className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
-                      title="Edit Telegram Bot Configuration"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span className="text-[11px] font-semibold">Edit</span>
-                    </button>
-                    <button
-                      onClick={() => handleDelete(ch.id, ch.display_name)}
-                      className="flex items-center gap-1 text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors"
-                      title="Disconnect bot"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span className="text-[11px] font-medium">Disconnect</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
+
+          {/* Registered Telegram Channels & Groups */}
+          {tgDestinations.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="text-xs font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 text-sky-600" /> Registered Channels & Groups
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {tgDestinations.map(dest => (
+                  <div key={dest.id} className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col justify-between gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h5 className="font-bold text-slate-900 text-xs truncate">{dest.label}</h5>
+                          <div className="text-[11px] font-mono text-slate-500 truncate">{dest.chat_id}</div>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                          dest.status === 'active' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
+                        }`}>
+                          {dest.dest_type}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Sent by: <span className="font-semibold text-sky-700">{dest.bot_name || dest.bot_username || dest.bot_channel_id}</span>
+                      </div>
+                      {dest.last_error && (
+                        <div className="p-1.5 bg-rose-50 border border-rose-200 rounded text-[10px] text-rose-700 break-words">
+                          {dest.last_error}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-1.5 pt-2 border-t border-slate-100">
+                      <button
+                        onClick={() => handleTestDestination(dest)}
+                        disabled={testingAccountId === `dest_${dest.id}`}
+                        className="px-2 py-1 text-[11px] font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 rounded-lg flex items-center gap-1"
+                      >
+                        {testingAccountId === `dest_${dest.id}` ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                        Test Ping
+                      </button>
+                      <button
+                        onClick={() => {
+                          setEditingDest(dest);
+                          setDestForm({
+                            label: dest.label,
+                            chatId: dest.chat_id,
+                            destType: dest.dest_type || 'channel',
+                            botChannelId: dest.bot_channel_id
+                          });
+                          setDestModalOpen(true);
+                        }}
+                        className="px-2 py-1 text-[11px] font-semibold bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200 rounded-lg"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        onClick={() => handleDeleteDestination(dest)}
+                        className="p-1 text-slate-400 hover:text-rose-600 rounded-lg"
+                        title="Remove destination"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -596,6 +889,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
             <h3 className="font-bold text-slate-800 text-sm tracking-tight">WhatsApp Integration</h3>
+            <HowToConnectButton onClick={() => setActiveGuideId('whatsapp')} />
           </div>
         </div>
 
@@ -955,7 +1249,10 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   <Sparkles className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-800 text-base">Connect Instagram via Uplika / MCP</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-slate-800 text-base">Connect Instagram via Uplika / MCP</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('instagram_uplika')} />
+                  </div>
                   <p className="text-[11px] text-slate-400">No Meta Developer account or Facebook verification required.</p>
                 </div>
               </div>
@@ -982,17 +1279,43 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Instagram Handle / Username <span className="font-normal text-slate-400">(Optional)</span>
-                </label>
-                <input
-                  type="text"
-                  value={uplikaUsername}
-                  onChange={(e) => setUplikaUsername(e.target.value)}
-                  placeholder="e.g. @sneharmony"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none font-mono"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Custom Account Label <span className="font-normal text-slate-400">(Optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={uplikaLabel}
+                    onChange={(e) => setUplikaLabel(e.target.value)}
+                    placeholder="e.g. Instagram Main"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Handle / Username <span className="font-normal text-slate-400">(Optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={uplikaUsername}
+                    onChange={(e) => setUplikaUsername(e.target.value)}
+                    placeholder="e.g. @sneharmony"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 bg-indigo-50/60 border border-indigo-100 rounded-xl flex items-center justify-between gap-2">
+                <div className="text-[11px] text-indigo-900">
+                  <strong>Using Meta Graph API?</strong> Connect multiple IG Business/Creator Pages via Facebook OAuth instead.
+                </div>
+                <a
+                  href={`${getApiBase()}/auth/instagram`}
+                  className="px-3 py-1.5 bg-white border border-indigo-200 text-indigo-700 rounded-lg text-[11px] font-semibold hover:bg-indigo-50 shrink-0 flex items-center gap-1"
+                >
+                  Meta OAuth <ExternalLink className="w-3 h-3" />
+                </a>
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2">
@@ -1027,8 +1350,11 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   <Bot className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-800 text-base">Connect Telegram Bot</h3>
-                  <p className="text-[11px] text-slate-400">100% free bot via @BotFather in 30 seconds.</p>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-slate-800 text-base">Connect Telegram Bot</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('telegram')} />
+                  </div>
+                  <p className="text-[11px] text-slate-400">Connect multiple independent bots via @BotFather.</p>
                 </div>
               </div>
               <button
@@ -1039,15 +1365,20 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
               </button>
             </div>
 
-            <div className="p-3 rounded-xl bg-sky-50 text-xs text-sky-900 space-y-1">
-              <strong>Quick instructions:</strong>
-              <p className="text-[11px] text-slate-600">
-                1. Open Telegram and search <strong>@BotFather</strong>. Send <code>/newbot</code>.<br />
-                2. Copy the bot HTTP API token and paste it below.
-              </p>
-            </div>
-
             <form onSubmit={handleConnectTelegram} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Custom Bot Label <span className="font-normal text-slate-400">(Optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={telegramBotLabel}
+                  onChange={(e) => setTelegramBotLabel(e.target.value)}
+                  placeholder="e.g. Support Bot or Announcements Bot"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none"
+                />
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Telegram Bot API Token <span className="text-rose-500">*</span>
@@ -1062,17 +1393,31 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Target Channel or Group Username/ID <span className="font-normal text-slate-400">(Optional for posting)</span>
-                </label>
-                <input
-                  type="text"
-                  value={telegramChannel}
-                  onChange={(e) => setTelegramChannel(e.target.value)}
-                  placeholder="e.g. -1001234567890 or @mychannel"
-                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none font-mono"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Initial Channel/Group Name <span className="font-normal text-slate-400">(Optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={telegramDestLabel}
+                    onChange={(e) => setTelegramDestLabel(e.target.value)}
+                    placeholder="e.g. Tech Updates"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Channel/Group ID or @username <span className="font-normal text-slate-400">(Optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={telegramChannel}
+                    onChange={(e) => setTelegramChannel(e.target.value)}
+                    placeholder="e.g. -1001234567890"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none font-mono"
+                  />
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2">
@@ -1097,6 +1442,95 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         </div>
       )}
 
+      {/* MODAL 2B: ADD / EDIT TELEGRAM CHANNEL OR GROUP DESTINATION */}
+      {destModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/30 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="font-bold text-slate-800 text-base">
+                {editingDest ? 'Edit Telegram Destination' : 'Add Telegram Channel or Group'}
+              </h3>
+              <button onClick={() => setDestModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">✕</button>
+            </div>
+
+            <form onSubmit={handleSaveDestination} className="space-y-3 text-xs">
+              <div>
+                <label className="font-semibold text-slate-700 block mb-1">Custom Name / Label *</label>
+                <input
+                  type="text"
+                  required
+                  value={destForm.label}
+                  onChange={e => setDestForm(f => ({ ...f, label: e.target.value }))}
+                  placeholder="e.g. Tech Updates, Announcements, Community Group"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                />
+              </div>
+
+              {!editingDest && (
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">Channel/Group Chat ID or @username *</label>
+                  <input
+                    type="text"
+                    required
+                    value={destForm.chatId}
+                    onChange={e => setDestForm(f => ({ ...f, chatId: e.target.value }))}
+                    placeholder="-1001234567890 or @channelname"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">Destination Type</label>
+                  <select
+                    value={destForm.destType}
+                    onChange={e => setDestForm(f => ({ ...f, destType: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                  >
+                    <option value="channel">Channel</option>
+                    <option value="group">Group</option>
+                    <option value="supergroup">Supergroup</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">Sending Bot *</label>
+                  <select
+                    value={destForm.botChannelId}
+                    onChange={e => setDestForm(f => ({ ...f, botChannelId: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                  >
+                    {tgChannels.map(b => (
+                      <option key={b.id} value={b.id}>
+                        {b.display_name} ({b.username})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDestModalOpen(false)}
+                  className="px-4 py-2 border border-slate-200 rounded-xl font-semibold text-slate-600"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDest}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold flex items-center gap-1.5"
+                >
+                  {savingDest && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {editingDest ? 'Save Changes' : 'Verify & Register'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* MODAL 3: CONNECT YOUTUBE */}
       {connectingPlatform === 'youtube' && (
         <div className="fixed inset-0 z-50 bg-slate-900/30 backdrop-blur-xs flex items-center justify-center p-4">
@@ -1107,6 +1541,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   YT
                 </div>
                 <h3 className="font-bold text-slate-800 text-base">Connect YouTube Channel</h3>
+                <HowToConnectButton onClick={() => setActiveGuideId('youtube')} />
               </div>
               <button
                 onClick={() => setConnectingPlatform(null)}
@@ -1144,7 +1579,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 Check Settings First
               </button>
               <a
-                href="/api/auth/youtube"
+                href={`${getApiBase()}/auth/youtube`}
                 className="px-5 py-2 text-xs font-semibold text-white rounded-xl shadow-xs flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700"
               >
                 <span>Authorize & Connect</span>
@@ -1154,6 +1589,15 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Integration Setup Guide Drawer */}
+      <SetupGuideDrawer
+        guideId={activeGuideId}
+        onClose={() => setActiveGuideId(null)}
+        onTestComplete={(gId, res) => {
+          if (res.success && gId) onRefresh();
+        }}
+      />
     </div>
   );
 };

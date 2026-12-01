@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
-const XLSX = require('xlsx');
 const { db, getSetting, setSetting, logActivity } = require('../db');
+const { readSpreadsheetMatrix, writeObjectsToXlsxBuffer } = require('./spreadsheet');
 
 // Clean and normalize phone numbers into E.164 (strictly validate length)
 function formatPhoneNumber(phone) {
@@ -73,21 +73,13 @@ function detectHeaderRowIndex(rawMatrix) {
 /**
  * Intelligent Sheet Inspector & Parser with User Column Mapping and Strict Validation
  */
-function inspectAndParseSheet(filePath, customMapping = null, customHeaderIndex = null) {
+async function inspectAndParseSheet(filePath, customMapping = null, customHeaderIndex = null) {
   const normalizedPath = path.isAbsolute(filePath) ? path.normalize(filePath) : path.join(process.cwd(), filePath);
   if (!fs.existsSync(normalizedPath)) {
     throw new Error(`File not found: ${normalizedPath}`);
   }
 
-  const workbook = XLSX.readFile(normalizedPath, { cellDates: true });
-  const sheetName = workbook.SheetNames[0];
-  if (!sheetName) {
-    throw new Error('Excel sheet contains no pages.');
-  }
-
-  const worksheet = workbook.Sheets[sheetName];
-  // Read as raw 2D array of rows
-  const rawMatrix = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+  const { sheetName, rawMatrix } = await readSpreadsheetMatrix(normalizedPath);
 
   if (!rawMatrix || rawMatrix.length === 0) {
     throw new Error('The uploaded Excel sheet contains no rows.');
@@ -679,7 +671,7 @@ function scheduleLeadFollowUp(leadId, followUpDate, notes) {
 }
 
 // Generate Exportable Excel File buffer with updated statuses & follow-ups
-function exportCampaignToExcelBuffer(campaignId) {
+async function exportCampaignToExcelBuffer(campaignId) {
   const campaign = db.prepare('SELECT * FROM calling_campaigns WHERE id = ?').get(campaignId);
   const leads = db.prepare('SELECT * FROM calling_leads WHERE campaign_id = ? ORDER BY id ASC').all(campaignId);
 
@@ -700,11 +692,11 @@ function exportCampaignToExcelBuffer(campaignId) {
     'Call Transcript Summary': (l.call_transcript || '').slice(0, 300)
   }));
 
-  const worksheet = XLSX.utils.json_to_sheet(exportRows);
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Call_Results_&_FollowUps');
-
-  return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+  return await writeObjectsToXlsxBuffer(
+    exportRows,
+    'Call_Results_&_FollowUps',
+    ['No.', 'Lead Name', 'Phone Number', 'Email', 'Interest', 'Call Status', 'Call Duration (sec)', 'Call Attempts', 'Last Called At', 'Follow-Up Date', 'Follow-Up Notes', 'Follow-Up Status', 'Lead Notes', 'Call Transcript Summary']
+  );
 }
 
 module.exports = {

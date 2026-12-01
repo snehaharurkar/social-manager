@@ -10,6 +10,8 @@ import { CallingAgentView } from './components/CallingAgentView';
 import { SettingsView } from './components/SettingsView';
 import { CrmView } from './components/CrmView';
 import { AutomationsView } from './components/AutomationsView';
+import { TelegramView } from './components/TelegramView';
+import { EmailView } from './components/email/EmailView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ActivityLogView } from './components/ActivityLogView';
 import { NotificationsView } from './components/NotificationsView';
@@ -20,6 +22,7 @@ import { CheckCircle2, AlertCircle } from 'lucide-react';
 
 export const App: React.FC = () => {
   const [currentTab, setCurrentTab] = useState('overview');
+  const [emailSubTab, setEmailSubTab] = useState<'inbox' | 'campaigns' | 'contacts' | 'automations' | 'calendar' | 'analytics' | 'settings'>('inbox');
   const [loading, setLoading] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -34,6 +37,7 @@ export const App: React.FC = () => {
   });
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [publishingTargets, setPublishingTargets] = useState<Channel[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [posts, setPosts] = useState<ScheduledPost[]>([]);
   const [comments, setComments] = useState<CommentItem[]>([]);
@@ -49,9 +53,10 @@ export const App: React.FC = () => {
   // Load initial data
   const refreshAllData = async () => {
     try {
-      const [statsData, channelsData, rulesData, postsData, commentsData, notifsData] = await Promise.all([
+      const [statsData, channelsData, targetsData, rulesData, postsData, commentsData, notifsData] = await Promise.all([
         api.getStats().catch(() => ({ stats: { activeChannels: 0, activeRules: 0, totalReplies: 0, pendingScheduled: 0, totalComments: 0 }, recentLogs: [] })),
         api.getChannels().catch(() => []),
+        api.getPublishingTargets().catch(() => []),
         api.getRules().catch(() => []),
         api.getPosts().catch(() => []),
         api.getComments('all').catch(() => []),
@@ -63,6 +68,7 @@ export const App: React.FC = () => {
         setLogs(statsData.recentLogs);
       }
       setChannels(channelsData);
+      setPublishingTargets(targetsData.length > 0 ? targetsData : channelsData);
       setRules(rulesData);
       setPosts(postsData);
       setComments(commentsData);
@@ -79,6 +85,10 @@ export const App: React.FC = () => {
 
     // Check URL params for OAuth results
     const params = new URLSearchParams(window.location.search);
+    const requestedEmailTab = params.get('emailTab');
+    if (requestedEmailTab && ['inbox', 'campaigns', 'contacts', 'automations', 'calendar', 'analytics', 'settings'].includes(requestedEmailTab)) {
+      setEmailSubTab(requestedEmailTab as any);
+    }
     if (params.get('connected')) {
       const platform = params.get('connected') || 'channel';
       const name = params.get('name') || '';
@@ -86,14 +96,27 @@ export const App: React.FC = () => {
         type: 'ok',
         text: `Successfully connected ${platform.toUpperCase()} ${name ? `(${name})` : ''}!`
       });
-      setCurrentTab('channels');
+      if (platform === 'gmail' || platform === 'outlook') {
+        setEmailSubTab('settings');
+        setCurrentTab('email');
+      } else {
+        setCurrentTab('channels');
+      }
       window.history.replaceState({}, document.title, window.location.pathname);
     } else if (params.get('error')) {
       setNotification({
         type: 'err',
         text: `Connection failed: ${params.get('error')}`
       });
-      setCurrentTab('channels');
+      if (params.get('tab') === 'email') {
+        setEmailSubTab((requestedEmailTab as any) || 'settings');
+        setCurrentTab('email');
+      } else {
+        setCurrentTab('channels');
+      }
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (params.get('tab') === 'email') {
+      setCurrentTab('email');
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
@@ -117,7 +140,11 @@ export const App: React.FC = () => {
       case 'crm':
         return { title: 'Leads & CRM Pipeline', subtitle: 'Cross-platform captured leads, scoring, stages, and export' };
       case 'automations':
-        return { title: 'AI Automations Builder', subtitle: 'Visual triggers, conditions, prebuilt templates, and sandbox simulation' };
+        return { title: 'AI Automations & Center', subtitle: 'Centralized automations, Telegram alerts, schedules, and rule builder' };
+      case 'telegram':
+        return { title: 'Telegram AI Bot & Hub', subtitle: 'AI auto-replies, inbox, interactive message & poll builder, and scheduled queue' };
+      case 'email':
+        return { title: 'Email Automation & Marketing', subtitle: 'Multi-account Gmail, Outlook & SMTP/IMAP inbox, AI assistant, campaigns, sequences, and workflows' };
       case 'calling':
         return { title: 'AI Calling Agent', subtitle: 'AI Voice Calling, automated campaigns, and verified lead management' };
       case 'analytics':
@@ -222,7 +249,7 @@ export const App: React.FC = () => {
               {(currentTab === 'content-publishing' || currentTab === 'scheduler' || currentTab === 'content-studio') && (
                 <ContentPublishingView
                   posts={posts}
-                  channels={channels}
+                  channels={publishingTargets.length > 0 ? publishingTargets : channels}
                   onRefresh={refreshAllData}
                   showCreateModal={showCreatePostModal}
                   onCloseCreateModal={() => setShowCreatePostModal(false)}
@@ -250,6 +277,14 @@ export const App: React.FC = () => {
                   showCreateModal={showCreateRuleModal}
                   onCloseCreateModal={() => setShowCreateRuleModal(false)}
                 />
+              )}
+
+              {currentTab === 'telegram' && (
+                <TelegramView />
+              )}
+
+              {currentTab === 'email' && (
+                <EmailView initialTab={emailSubTab} />
               )}
 
               {currentTab === 'calling' && (

@@ -2,17 +2,152 @@ const express = require('express');
 const router = express.Router();
 const path = require('path');
 const fs = require('fs');
-const { db, logActivity, createNotification } = require('../db');
+const { db, getSetting, logActivity, createNotification } = require('../db');
+const { ensureExtendedSchema } = require('../services/schemaUpgrades');
+const { resolvePublishingTarget } = require('../services/targetResolver');
 const { publishInstagramPost } = require('../services/instagram');
 const { uploadYouTubeVideo, refreshYouTubeAccessToken } = require('../services/youtube');
 const { publishPostViaUplika } = require('../services/uplika');
 const { publishToTelegram } = require('../services/telegram');
+
+ensureExtendedSchema();
+
+const PLATFORM_LIMITS = {
+  youtube: { titleMax: 100, contentMax: 5000, requiresMedia: 'video' },
+  instagram: { titleMax: 0, contentMax: 2200, maxHashtags: 30, requiresMedia: 'media' },
+  telegram: { titleMax: 200, contentMax: 4096, mediaCaptionMax: 1024, requiresMedia: 'none' }
+};
+
+function normalizeHashtags(raw) {
+  if (!raw) return [];
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw)
+        .split(/[\s,]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+  return items.map(tag => (tag.startsWith('#') ? tag : `#${tag.replace(/^#+/, '')}`));
+}
+
+function composeFinalText(content, hashtags, linkUrl) {
+  let out = String(content || '').trim();
+  const cleanLink = linkUrl ? String(linkUrl).trim() : '';
+  if (cleanLink && !out.includes(cleanLink)) {
+    out = out ? `${out}\n\n${cleanLink}` : cleanLink;
+  }
+  const tags = normalizeHashtags(hashtags);
+  if (tags.length > 0) {
+    const missingTags = tags.filter(t => !out.toLowerCase().includes(t.toLowerCase()));
+    if (missingTags.length > 0) {
+      out = out ? `${out}\n\n${missingTags.join(' ')}` : missingTags.join(' ');
+    }
+  }
+  return out.trim();
+}
+
+function resolveChannelPayload(ch, body) {
+  const overrides = body.platform_overrides || body.channel_overrides || {};
+  const override = overrides[String(ch.id)] || overrides[ch.platform] || {};
+
+  const title = override.title !== undefined ? override.title : body.title;
+  const content = override.content !== undefined ? override.content : body.content;
+  const media_url = override.media_url !== undefined ? override.media_url : body.media_url;
+  const media_type = override.media_type !== undefined ? override.media_type : body.media_type;
+  const privacy_status = override.privacy_status !== undefined ? override.privacy_status : body.privacy_status;
+  const hashtags = override.hashtags !== undefined ? override.hashtags : body.hashtags;
+  const link_url = override.link_url !== undefined ? override.link_url : body.link_url;
+  const scheduled_at = override.scheduled_at !== undefined ? override.scheduled_at : body.scheduled_at;
+  const platform_meta = override.platform_meta !== undefined ? override.platform_meta : body.platform_meta;
+
+  const inferredMediaType =
+    media_type ||
+    (media_url
+      ? ch.platform === 'youtube' || /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(String(media_url))
+        ? 'video'
+        : 'image'
+      : 'text');
+
+  return {
+    title: title ? String(title).trim() : (ch.platform === 'youtube' ? 'Untitled Video' : null),
+    content: content ? String(content).trim() : '',
+    media_url: media_url ? String(media_url).trim() : null,
+    media_type: inferredMediaType,
+    privacy_status: privacy_status || 'public',
+    hashtags: hashtags ? String(hashtags).trim() : null,
+    link_url: link_url ? String(link_url).trim() : null,
+    scheduled_at: scheduled_at || body.scheduled_at || null,
+    platform_meta_json: platform_meta ? JSON.stringify(platform_meta) : null
+  };
+}
+
+function validateChannelPayload(ch, payload, isDraft = false) {
+  const errors = [];
+  const label = `${ch.platform.toUpperCase()} (${ch.display_name})`;
+  if (!payload.content && !payload.title && !payload.media_url) {
+    errors.push(`${label}: Post content, title, or media is required.`);
+    return errors;
+  }
+  if (isDraft) return errors;
+
+  const fullCaption = composeFinalText(payload.content, payload.hashtags, payload.link_url);
+  if (ch.platform === 'youtube') {
+    if (!payload.media_url || payload.media_type !== 'video') {
+      errors.push(`${label} requires an uploaded video file.`);
+    }
+    if (!payload.title) {
+      errors.push(`${label} requires a video title.`);
+    } else if (payload.title.length > PLATFORM_LIMITS.youtube.titleMax) {
+      errors.push(`${label} title exceeds ${PLATFORM_LIMITS.youtube.titleMax} characters (${payload.title.length}).`);
+    }
+    if (fullCaption.length > PLATFORM_LIMITS.youtube.contentMax) {
+      errors.push(`${label} description exceeds ${PLATFORM_LIMITS.youtube.contentMax} characters (${fullCaption.length}).`);
+    }
+  } else if (ch.platform === 'instagram') {
+    if (!payload.media_url) {
+      errors.push(`${label} requires an image or video file.`);
+    }
+    if (fullCaption.length > PLATFORM_LIMITS.instagram.contentMax) {
+      errors.push(`${label} caption exceeds ${PLATFORM_LIMITS.instagram.contentMax} characters (${fullCaption.length}).`);
+    }
+    const tagCount = normalizeHashtags(payload.hashtags || fullCaption.match(/#[\w]+/g)).length;
+    if (tagCount > PLATFORM_LIMITS.instagram.maxHashtags) {
+      errors.push(`${label} supports at most ${PLATFORM_LIMITS.instagram.maxHashtags} hashtags (${tagCount} used).`);
+    }
+  } else if (ch.platform === 'telegram') {
+    const targetChatId = ch.platform_id || getSetting('TELEGRAM_CHANNEL_ID');
+    if (!targetChatId) {
+      errors.push(`${label} is missing a target channel ID. Verify your channel in Telegram Bot settings.`);
+    }
+    const maxLen = payload.media_url ? PLATFORM_LIMITS.telegram.mediaCaptionMax : PLATFORM_LIMITS.telegram.contentMax;
+    const totalLen = (payload.title ? payload.title.length + 2 : 0) + fullCaption.length;
+    if (totalLen > maxLen) {
+      errors.push(`${label} ${payload.media_url ? 'media caption' : 'message'} exceeds ${maxLen} characters (${totalLen}).`);
+    }
+  }
+  return errors;
+}
+
+function emitPostNotificationEvent(eventType, payload) {
+  try {
+    const { triggerNotificationEvent } = require('../services/notificationsEngine');
+    triggerNotificationEvent(eventType, payload).catch((err) => {
+      console.error(`[NotificationsEngine] ${eventType} error:`, err.message);
+    });
+  } catch {
+    // Notifications engine optional until initialized
+  }
+}
 
 /**
  * Helper: Publish a single post record to its designated channel
  */
 async function publishSinglePost(post, channel) {
   let publishedUrl = null;
+  let metaObj = {};
+  try { metaObj = JSON.parse(post.platform_meta_json || '{}'); } catch {}
+
+  const composedCaption = composeFinalText(post.content, post.hashtags, post.link_url);
+  const parsedTags = normalizeHashtags(post.hashtags).map(t => t.replace(/^#/, ''));
 
   if (channel.platform === 'instagram') {
     let meta = {};
@@ -20,15 +155,16 @@ async function publishSinglePost(post, channel) {
 
     if (meta.provider === 'uplika') {
       const result = await publishPostViaUplika(channel.access_token, {
-        caption: post.content,
-        mediaUrl: post.media_url
+        caption: composedCaption,
+        mediaUrl: post.media_url,
+        connectionId: meta.connectionId
       });
       publishedUrl = result.postUrl;
     } else {
       if (!post.media_url) {
         throw new Error('Instagram posts require an image or video URL.');
       }
-      await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, post.content);
+      await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
     }
   } else if (channel.platform === 'youtube') {
     if (!post.media_url) {
@@ -53,18 +189,21 @@ async function publishSinglePost(post, channel) {
     }
 
     const uploadResult = await uploadYouTubeVideo(accessToken, filePath, {
-      title: post.title || 'New Video Upload',
-      description: post.content || '',
-      privacyStatus: post.privacy_status || 'public'
+      title: (post.title || 'New Video Upload').slice(0, 100),
+      description: composedCaption.slice(0, 5000),
+      privacyStatus: post.privacy_status || 'public',
+      tags: parsedTags
     });
 
     publishedUrl = uploadResult.videoUrl;
   } else if (channel.platform === 'telegram') {
     const result = await publishToTelegram(channel.platform_id, {
       title: post.title,
-      content: post.content,
+      content: composeFinalText(post.content, post.hashtags, post.link_url),
       mediaUrl: post.media_url,
-      mediaType: post.media_type
+      mediaType: post.media_type,
+      disableLinkPreview: Boolean(metaObj.disableLinkPreview),
+      replyMarkup: metaObj.replyMarkup || null
     }, channel.access_token);
     publishedUrl = result.postUrl;
   }
@@ -80,17 +219,24 @@ async function publishSinglePost(post, channel) {
     channel.platform, 
     'post_published', 
     'success', 
-    `Published "${post.title || post.content.slice(0, 30)}"${publishedUrl ? ` [${publishedUrl}]` : ''} on ${channel.display_name}`
+    `Published "${post.title || (post.content || '').slice(0, 30)}"${publishedUrl ? ` [${publishedUrl}]` : ''} on ${channel.display_name}`
   );
 
   createNotification(
     `Post Published to ${channel.platform.toUpperCase()}`,
-    `"${post.title || post.content.slice(0, 40)}..." was successfully published on ${channel.display_name}.`,
+    `"${post.title || (post.content || '').slice(0, 40)}..." was successfully published on ${channel.display_name}.`,
     'publishing',
     'success',
     'scheduler',
     post.id
   );
+
+  emitPostNotificationEvent('post_published', {
+    platform: channel.platform.toUpperCase(),
+    channel: channel.display_name,
+    title: post.title || (post.content || '').slice(0, 60),
+    url: publishedUrl || 'Published'
+  });
 
   return { success: true, publishedUrl };
 }
@@ -100,9 +246,12 @@ router.get('/', (req, res) => {
   try {
     const { batch_id } = req.query;
     let query = `
-      SELECT p.*, c.display_name as channel_name, c.avatar_url as channel_avatar
+      SELECT p.*,
+             COALESCE(NULLIF(c.custom_label, ''), c.display_name, td.label, td.title) as channel_name,
+             c.avatar_url as channel_avatar
       FROM scheduled_posts p
       LEFT JOIN channels c ON p.channel_id = c.id
+      LEFT JOIN telegram_destinations td ON p.channel_id = ('tg_dest_' || td.id)
     `;
     const params = [];
 
@@ -120,55 +269,61 @@ router.get('/', (req, res) => {
   }
 });
 
-// 2. Schedule a single post (existing endpoint preserved)
+// 2. Schedule or draft a single post
 router.post('/', (req, res) => {
   try {
-    const { platform, channel_id, title, content, media_url, scheduled_at, privacy_status, media_type, is_draft } = req.body;
+    const {
+      platform,
+      channel_id,
+      title,
+      content,
+      media_url,
+      scheduled_at,
+      privacy_status,
+      media_type,
+      hashtags,
+      link_url,
+      platform_meta,
+      is_draft
+    } = req.body;
 
-    if (!channel_id || !content || (!scheduled_at && !is_draft)) {
+    if (!channel_id || (!content && !media_url && !is_draft) || (!scheduled_at && !is_draft)) {
       return res.status(400).json({
         success: false,
         error: 'Channel, content, and scheduled date/time (or draft flag) are required.'
       });
     }
 
-    const channel = db.prepare('SELECT platform, display_name FROM channels WHERE id = ?').get(channel_id);
+    const channel = resolvePublishingTarget(channel_id);
     if (!channel) {
-      return res.status(404).json({ success: false, error: 'Selected channel not found' });
+      return res.status(404).json({ success: false, error: 'Selected channel or destination not found' });
     }
 
     const targetPlatform = platform || channel.platform;
-
-    // Validate Instagram media requirement
-    if (targetPlatform === 'instagram' && !media_url && !is_draft) {
-      return res.status(400).json({
-        success: false,
-        error: 'Instagram posts require an image file or URL (media_url).'
-      });
-    }
-
-    // Validate YouTube video requirement
-    if (targetPlatform === 'youtube' && !media_url && !is_draft) {
-      return res.status(400).json({
-        success: false,
-        error: 'YouTube posts require an uploaded video file.'
-      });
+    const payload = resolveChannelPayload(channel, req.body);
+    const validationErrors = validateChannelPayload({ ...channel, platform: targetPlatform }, payload, Boolean(is_draft));
+    if (validationErrors.length > 0) {
+      return res.status(400).json({ success: false, error: validationErrors[0], details: validationErrors });
     }
 
     const stmt = db.prepare(`
       INSERT INTO scheduled_posts (
-        platform, channel_id, title, content, media_url, privacy_status, media_type, scheduled_at, status, is_draft
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(?), ?, ?)
+        platform, channel_id, title, content, media_url, privacy_status, media_type,
+        hashtags, link_url, platform_meta_json, scheduled_at, status, is_draft
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime(?), ?, ?)
     `);
 
     const result = stmt.run(
       targetPlatform,
       channel_id,
-      title ? title.trim() : (targetPlatform === 'youtube' ? 'Untitled Video' : null),
-      content.trim(),
-      media_url ? media_url.trim() : null,
-      privacy_status || 'public',
-      media_type || (targetPlatform === 'youtube' ? 'video' : 'image'),
+      payload.title,
+      payload.content,
+      payload.media_url,
+      payload.privacy_status,
+      media_type || payload.media_type,
+      hashtags ? String(hashtags).trim() : null,
+      link_url ? String(link_url).trim() : null,
+      platform_meta ? JSON.stringify(platform_meta) : null,
       scheduled_at || new Date().toISOString(),
       is_draft ? 'draft' : 'pending',
       is_draft ? 1 : 0
@@ -193,17 +348,95 @@ router.post('/', (req, res) => {
   }
 });
 
-// 3. MULTI-PLATFORM PUBLISHING — Upload once, publish/schedule to multiple platforms
+// 2b. Update an existing draft, pending, or failed post
+router.put('/:id', (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = db.prepare('SELECT * FROM scheduled_posts WHERE id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Post not found' });
+    }
+
+    const channel = resolvePublishingTarget(existing.channel_id);
+    const {
+      title,
+      content,
+      media_url,
+      media_type,
+      privacy_status,
+      hashtags,
+      link_url,
+      platform_meta,
+      scheduled_at,
+      status,
+      is_draft
+    } = req.body;
+
+    const nextDraft = is_draft !== undefined ? (is_draft ? 1 : 0) : existing.is_draft;
+    const nextStatus = status || (nextDraft ? 'draft' : (existing.status === 'draft' ? 'pending' : existing.status));
+
+    const updatedPayload = {
+      title: title !== undefined ? (title ? String(title).trim() : null) : existing.title,
+      content: content !== undefined ? String(content || '').trim() : existing.content,
+      media_url: media_url !== undefined ? (media_url ? String(media_url).trim() : null) : existing.media_url,
+      media_type: media_type !== undefined ? media_type : existing.media_type,
+      privacy_status: privacy_status !== undefined ? privacy_status : existing.privacy_status,
+      hashtags: hashtags !== undefined ? (hashtags ? String(hashtags).trim() : null) : existing.hashtags,
+      link_url: link_url !== undefined ? (link_url ? String(link_url).trim() : null) : existing.link_url,
+      platform_meta_json: platform_meta !== undefined ? (platform_meta ? JSON.stringify(platform_meta) : null) : existing.platform_meta_json,
+      scheduled_at: scheduled_at !== undefined ? scheduled_at : existing.scheduled_at
+    };
+
+    if (channel && nextStatus !== 'draft') {
+      const errs = validateChannelPayload(channel, updatedPayload, false);
+      if (errs.length > 0) {
+        return res.status(400).json({ success: false, error: errs[0], details: errs });
+      }
+    }
+
+    db.prepare(`
+      UPDATE scheduled_posts
+      SET title = ?,
+          content = ?,
+          media_url = ?,
+          media_type = ?,
+          privacy_status = ?,
+          hashtags = ?,
+          link_url = ?,
+          platform_meta_json = ?,
+          scheduled_at = datetime(?),
+          status = ?,
+          is_draft = ?,
+          error_message = NULL
+      WHERE id = ?
+    `).run(
+      updatedPayload.title,
+      updatedPayload.content,
+      updatedPayload.media_url,
+      updatedPayload.media_type,
+      updatedPayload.privacy_status,
+      updatedPayload.hashtags,
+      updatedPayload.link_url,
+      updatedPayload.platform_meta_json,
+      updatedPayload.scheduled_at,
+      nextStatus,
+      nextDraft,
+      id
+    );
+
+    const post = db.prepare('SELECT * FROM scheduled_posts WHERE id = ?').get(id);
+    res.json({ success: true, post });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. MULTI-PLATFORM PUBLISHING — Upload once or customize per platform tab, publish/schedule/draft
 router.post('/multi', async (req, res) => {
   try {
-    const { 
-      channel_ids, 
-      title, 
-      content, 
-      media_url, 
-      media_type, 
-      scheduled_at, 
-      privacy_status, 
+    const {
+      channel_ids,
+      scheduled_at,
       action = 'schedule', // 'publish_now' | 'schedule'
       is_draft = false
     } = req.body;
@@ -212,15 +445,10 @@ router.post('/multi', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Please select at least one connected channel to publish.' });
     }
 
-    if (!content || !content.trim()) {
-      return res.status(400).json({ success: false, error: 'Post caption or description is required.' });
-    }
-
     if (action === 'schedule' && !scheduled_at && !is_draft) {
       return res.status(400).json({ success: false, error: 'A scheduled date and time is required to schedule posts.' });
     }
 
-    // Sanitize and fetch all selected channels matching by id, platform_id, or username
     const cleanIds = channel_ids
       .map(id => String(id || '').trim())
       .filter(id => id && id !== 'null' && id !== 'undefined' && id !== 'NaN');
@@ -229,70 +457,66 @@ router.post('/multi', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Please select at least one valid connected channel to publish.' });
     }
 
-    const placeholders = cleanIds.map(() => '?').join(',');
-    const channels = db.prepare(`
-      SELECT * FROM channels 
-      WHERE id IN (${placeholders}) 
-         OR platform_id IN (${placeholders})
-         OR username IN (${placeholders})
-    `).all(...cleanIds, ...cleanIds, ...cleanIds);
+    const channels = [];
+    const seenTargetIds = new Set();
+    for (const cid of cleanIds) {
+      const target = resolvePublishingTarget(cid);
+      if (target && !seenTargetIds.has(String(target.id))) {
+        seenTargetIds.add(String(target.id));
+        channels.push(target);
+      }
+    }
 
     if (channels.length === 0) {
-      return res.status(404).json({ 
-        success: false, 
-        error: `None of the selected channels (${cleanIds.join(', ')}) were found in the connected accounts database.` 
+      return res.status(404).json({
+        success: false,
+        error: `None of the selected accounts (${cleanIds.join(', ')}) were found in the connected accounts database.`
       });
     }
 
-    // Pre-validate media requirements per platform
+    const resolvedItems = channels.map((ch) => ({
+      channel: ch,
+      payload: resolveChannelPayload(ch, req.body)
+    }));
+
     const validationErrors = [];
-    for (const ch of channels) {
-      if (ch.platform === 'youtube' && (!media_url || media_type !== 'video')) {
-        validationErrors.push(`YouTube channel "${ch.display_name}" requires an uploaded video file.`);
-      }
-      if (ch.platform === 'instagram' && !media_url) {
-        validationErrors.push(`Instagram channel "${ch.display_name}" requires an image or video file.`);
-      }
-      if (ch.platform === 'telegram') {
-        const targetChatId = ch.platform_id || getSetting('TELEGRAM_CHANNEL_ID');
-        if (!targetChatId) {
-          validationErrors.push(`Telegram account "${ch.display_name}" is missing a target channel ID. Please verify your channel in Telegram & Leads settings.`);
-        }
-      }
+    for (const item of resolvedItems) {
+      validationErrors.push(...validateChannelPayload(item.channel, item.payload, Boolean(is_draft)));
     }
 
     if (validationErrors.length > 0 && !is_draft) {
       return res.status(400).json({
         success: false,
-        error: 'Media validation failed for some selected platforms',
+        error: validationErrors[0] || 'Validation failed for some selected platforms',
         details: validationErrors
       });
     }
 
-    // Generate shared batch ID
     const batchId = 'batch_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
 
-    // Create a scheduled_posts row for each channel
     const insertStmt = db.prepare(`
       INSERT INTO scheduled_posts (
-        platform, channel_id, title, content, media_url, privacy_status, media_type, scheduled_at, status, is_draft, batch_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(?), ?, ?, ?)
+        platform, channel_id, title, content, media_url, privacy_status, media_type,
+        hashtags, link_url, platform_meta_json, scheduled_at, status, is_draft, batch_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime(?), ?, ?, ?)
     `);
 
     const createdPosts = [];
-    for (const ch of channels) {
-      const postTitle = title ? title.trim() : (ch.platform === 'youtube' ? 'Untitled Video' : null);
-      const postScheduledAt = scheduled_at || new Date().toISOString();
+    for (const { channel: ch, payload } of resolvedItems) {
+      const postScheduledAt = payload.scheduled_at || scheduled_at || new Date().toISOString();
       const initialStatus = is_draft ? 'draft' : (action === 'publish_now' ? 'publishing' : 'pending');
 
       const result = insertStmt.run(
         ch.platform,
         ch.id,
-        postTitle,
-        content.trim(),
-        media_url ? media_url.trim() : null,
-        privacy_status || 'public',
-        media_type || (media_url ? (ch.platform === 'youtube' ? 'video' : 'image') : 'text'),
+        payload.title,
+        payload.content,
+        payload.media_url,
+        payload.privacy_status,
+        payload.media_type,
+        payload.hashtags,
+        payload.link_url,
+        payload.platform_meta_json,
         postScheduledAt,
         initialStatus,
         is_draft ? 1 : 0,
@@ -304,7 +528,6 @@ router.post('/multi', async (req, res) => {
       createdPosts.push({ post: postRow, channel: ch });
     }
 
-    // If action is schedule or draft, return immediately
     if (action === 'schedule' || is_draft) {
       createNotification(
         `Multi-Platform Post ${is_draft ? 'Drafted' : 'Scheduled'}`,
@@ -324,12 +547,12 @@ router.post('/multi', async (req, res) => {
           id: p.post.id,
           platform: p.channel.platform,
           channel_name: p.channel.display_name,
+          channel_id: p.channel.id,
           status: p.post.status
         }))
       });
     }
 
-    // Action is publish_now: Dispatch to each platform independently
     const results = await Promise.allSettled(
       createdPosts.map(async ({ post, channel }) => {
         try {
@@ -343,7 +566,6 @@ router.post('/multi', async (req, res) => {
             published_url: resPub.publishedUrl
           };
         } catch (err) {
-          // Record failure in DB without affecting other platforms
           db.prepare(`
             UPDATE scheduled_posts 
             SET status = 'failed', error_message = ? 
@@ -354,12 +576,19 @@ router.post('/multi', async (req, res) => {
 
           createNotification(
             `Publishing Failed on ${channel.platform.toUpperCase()}`,
-            `"${post.title || post.content.slice(0, 30)}": ${err.message}`,
+            `"${post.title || (post.content || '').slice(0, 30)}": ${err.message}`,
             'publishing',
             'error',
             'scheduler',
             post.id
           );
+
+          emitPostNotificationEvent('post_failed', {
+            platform: channel.platform.toUpperCase(),
+            channel: channel.display_name,
+            title: post.title || (post.content || '').slice(0, 60),
+            error: err.message
+          });
 
           return {
             id: post.id,
@@ -408,9 +637,8 @@ router.post('/retry-batch/:batchId', async (req, res) => {
   try {
     const { batchId } = req.params;
     const failedPosts = db.prepare(`
-      SELECT p.*, c.platform, c.display_name 
+      SELECT p.*
       FROM scheduled_posts p
-      JOIN channels c ON p.channel_id = c.id
       WHERE p.batch_id = ? AND p.status = 'failed'
     `).all(batchId);
 
@@ -420,7 +648,17 @@ router.post('/retry-batch/:batchId', async (req, res) => {
 
     const retryResults = [];
     for (const post of failedPosts) {
-      const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(post.channel_id);
+      const channel = resolvePublishingTarget(post.channel_id);
+      if (!channel) {
+        retryResults.push({
+          id: post.id,
+          platform: post.platform,
+          channel_name: post.channel_id,
+          status: 'failed',
+          error: 'Target account or destination no longer exists.'
+        });
+        continue;
+      }
       try {
         db.prepare('UPDATE scheduled_posts SET retry_count = COALESCE(retry_count, 0) + 1 WHERE id = ?').run(post.id);
         const pubRes = await publishSinglePost(post, channel);
@@ -433,6 +671,12 @@ router.post('/retry-batch/:batchId', async (req, res) => {
         });
       } catch (err) {
         db.prepare("UPDATE scheduled_posts SET status = 'failed', error_message = ? WHERE id = ?").run(err.message, post.id);
+        emitPostNotificationEvent('post_failed', {
+          platform: channel.platform.toUpperCase(),
+          channel: channel.display_name,
+          title: post.title || (post.content || '').slice(0, 60),
+          error: err.message
+        });
         retryResults.push({
           id: post.id,
           platform: channel.platform,
@@ -466,9 +710,9 @@ router.post('/:id/publish-now', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Post not found' });
     }
 
-    const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(post.channel_id);
+    const channel = resolvePublishingTarget(post.channel_id);
     if (!channel) {
-      return res.status(404).json({ success: false, error: 'Channel not found' });
+      return res.status(404).json({ success: false, error: 'Channel or destination not found' });
     }
 
     try {
@@ -478,12 +722,18 @@ router.post('/:id/publish-now', async (req, res) => {
       db.prepare("UPDATE scheduled_posts SET status = 'failed', error_message = ? WHERE id = ?").run(err.message, id);
       createNotification(
         `Publishing Failed on ${channel.platform.toUpperCase()}`,
-        `"${post.title || post.content.slice(0, 30)}": ${err.message}`,
+        `"${post.title || (post.content || '').slice(0, 30)}": ${err.message}`,
         'publishing',
         'error',
         'scheduler',
         id
       );
+      emitPostNotificationEvent('post_failed', {
+        platform: channel.platform.toUpperCase(),
+        channel: channel.display_name,
+        title: post.title || (post.content || '').slice(0, 60),
+        error: err.message
+      });
       res.status(500).json({ success: false, error: err.message });
     }
   } catch (err) {

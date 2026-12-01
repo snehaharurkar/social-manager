@@ -3,6 +3,12 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const { Database, db, getSetting, setSetting, getAllSettings, logActivity } = require('../db');
+const { verifyTelegramBot, verifyTelegramChannel } = require('../services/telegram');
+const { getUplikaInstagramAccount } = require('../services/uplika');
+const { refreshYouTubeAccessToken } = require('../services/youtube');
+const baileys = require('../services/baileys');
+const providerManager = require('../services/calling/providerManager');
+const { resolveBackendOrigin, resolveGmailRedirectUri } = require('../services/emailProviders');
 
 const dataDir = path.join(__dirname, '..', '..', 'data');
 const backupsDir = path.join(dataDir, 'backups');
@@ -21,6 +27,8 @@ router.get('/', (req, res) => {
       META_APP_SECRET: raw.META_APP_SECRET ? '••••••••••••••••' : '',
       GEMINI_API_KEY: raw.GEMINI_API_KEY ? '••••••••••••••••' : '',
       OPENAI_API_KEY: raw.OPENAI_API_KEY ? '••••••••••••••••' : '',
+      UPLIKA_API_KEY: raw.UPLIKA_API_KEY ? '••••••••••••••••' : '',
+      UPLIKA_MCP_URL: raw.UPLIKA_MCP_URL || 'https://api.uplika.com/mcp',
       AI_BASE_URL: raw.AI_BASE_URL || 'https://api.openai.com/v1',
       AI_MODEL: raw.AI_MODEL || 'gpt-4o-mini',
       CLIENT_APP_URL: raw.CLIENT_APP_URL || 'http://localhost:3000'
@@ -170,6 +178,259 @@ router.post('/backup/verify', (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4. Dynamic Integration Callback / Redirect / Webhook URLs
+router.get('/integration-urls', (req, res) => {
+  try {
+    const baseOrigin = resolveBackendOrigin(req);
+
+    res.json({
+      success: true,
+      baseOrigin,
+      youtubeRedirectUri: `${baseOrigin}/api/auth/youtube/callback`,
+      instagramRedirectUri: `${baseOrigin}/api/auth/instagram/callback`,
+      gmailRedirectUri: resolveGmailRedirectUri(req),
+      outlookRedirectUri: `${baseOrigin}/api/auth/outlook/callback`,
+      instagramWebhookUrl: `${baseOrigin}/api/instagram/webhook`,
+      whatsappWebhookUrl: `${baseOrigin}/api/whatsapp/webhook`,
+      vapiWebhookUrl: `${baseOrigin}/api/calling/webhook/vapi`,
+      retellWebhookUrl: `${baseOrigin}/api/calling/webhook/retell`,
+      omnidimensionWebhookUrl: `${baseOrigin}/api/calling/webhook/omnidimension`
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 5. Real Live Integration Connection Tester (Never fakes success)
+router.post('/test-integration', async (req, res) => {
+  const { integration } = req.body || {};
+  const id = String(integration || '').toLowerCase().trim();
+
+  try {
+    switch (id) {
+      case 'backend': {
+        const row = db.prepare('SELECT 1 as ok').get();
+        return res.json({
+          success: Boolean(row?.ok),
+          message: `Backend SQLite & Express API reachable (${Math.round(process.uptime())}s uptime).`
+        });
+      }
+
+      case 'youtube': {
+        const clientId = getSetting('GOOGLE_CLIENT_ID');
+        const clientSecret = getSetting('GOOGLE_CLIENT_SECRET');
+        if (!clientId || !clientSecret) {
+          return res.json({
+            success: false,
+            message: 'Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in Settings.'
+          });
+        }
+        const ytChannel = db.prepare("SELECT * FROM channels WHERE platform = 'youtube' ORDER BY updated_at DESC LIMIT 1").get();
+        if (!ytChannel) {
+          return res.json({
+            success: false,
+            message: 'Google OAuth Client ID & Secret are saved, but no YouTube channel has completed OAuth yet. Go to Connected Accounts -> Connect YouTube.'
+          });
+        }
+
+        let accessToken = ytChannel.access_token;
+        if (ytChannel.refresh_token && ytChannel.token_expires_at && Date.now() > ytChannel.token_expires_at - 60000) {
+          const refreshed = await refreshYouTubeAccessToken(ytChannel.refresh_token);
+          accessToken = refreshed.accessToken;
+          db.prepare('UPDATE channels SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .run(refreshed.accessToken, refreshed.expiresAt, ytChannel.id);
+        }
+
+        const ytRes = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        const ytJson = await ytRes.json().catch(() => ({}));
+        if (!ytRes.ok) {
+          return res.json({
+            success: false,
+            message: `YouTube API returned HTTP ${ytRes.status}: ${ytJson.error?.message || 'OAuth token invalid or expired. Please reconnect YouTube.'}`
+          });
+        }
+        const title = ytJson.items?.[0]?.snippet?.title || ytChannel.display_name;
+        return res.json({
+          success: true,
+          message: `Verified live connection to YouTube channel "${title}".`
+        });
+      }
+
+      case 'instagram_meta': {
+        const appId = getSetting('META_APP_ID');
+        const appSecret = getSetting('META_APP_SECRET');
+        if (!appId || !appSecret) {
+          return res.json({
+            success: false,
+            message: 'Missing META_APP_ID or META_APP_SECRET in Settings.'
+          });
+        }
+        const tokenRes = await fetch(
+          `https://graph.facebook.com/v21.0/oauth/access_token?` +
+            new URLSearchParams({
+              client_id: appId,
+              client_secret: appSecret,
+              grant_type: 'client_credentials'
+            })
+        );
+        const tokenJson = await tokenRes.json().catch(() => ({}));
+        if (!tokenRes.ok || !tokenJson.access_token) {
+          return res.json({
+            success: false,
+            message: `Meta Graph API rejected credentials (${tokenRes.status}): ${tokenJson.error?.message || 'Invalid App ID or App Secret'}`
+          });
+        }
+        return res.json({
+          success: true,
+          message: 'Meta App ID & App Secret verified against Meta Graph API (v21.0).'
+        });
+      }
+
+      case 'instagram_uplika': {
+        const apiKey = getSetting('UPLIKA_API_KEY');
+        if (!apiKey) {
+          return res.json({
+            success: false,
+            message: 'Missing UPLIKA_API_KEY. Paste your Uplika API key in Settings or Connected Accounts.'
+          });
+        }
+        const account = await getUplikaInstagramAccount(apiKey);
+        return res.json({
+          success: true,
+          message: `Verified Uplika connection for @${account.handle} (${account.displayName}).`
+        });
+      }
+
+      case 'telegram': {
+        const botToken = getSetting('TELEGRAM_BOT_TOKEN');
+        if (!botToken) {
+          return res.json({
+            success: false,
+            message: 'Missing TELEGRAM_BOT_TOKEN. Add your @BotFather token first.'
+          });
+        }
+        const bot = await verifyTelegramBot(botToken);
+        const channelId = getSetting('TELEGRAM_CHANNEL_ID');
+        if (channelId) {
+          const ch = await verifyTelegramChannel(channelId, botToken);
+          return res.json({
+            success: true,
+            message: `Bot @${bot.username} verified & connected to "${ch.title || channelId}" (${ch.canPost ? 'Can Post' : ch.status}).`
+          });
+        }
+        return res.json({
+          success: true,
+          message: `Bot @${bot.username} verified via Telegram getMe. Add a Target Channel ID to verify posting rights.`
+        });
+      }
+
+      case 'whatsapp': {
+        const waWeb = baileys.getStatus();
+        const phoneId = getSetting('WHATSAPP_PHONE_NUMBER_ID');
+        const accessToken = getSetting('WHATSAPP_ACCESS_TOKEN');
+
+        if (phoneId && accessToken) {
+          const waRes = await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(phoneId)}?fields=display_phone_number,verified_name`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          });
+          const waJson = await waRes.json().catch(() => ({}));
+          if (waRes.ok) {
+            return res.json({
+              success: true,
+              message: `WhatsApp Cloud API verified: ${waJson.verified_name || 'Business'} (${waJson.display_phone_number || phoneId}).`
+            });
+          }
+          if (waWeb.status === 'connected') {
+            return res.json({
+              success: true,
+              message: `WhatsApp Web QR active (${waWeb.user?.id || 'Linked'}), though Cloud API returned HTTP ${waRes.status}: ${waJson.error?.message || 'Check token'}.`
+            });
+          }
+          return res.json({
+            success: false,
+            message: `WhatsApp Cloud API error (${waRes.status}): ${waJson.error?.message || 'Invalid Phone Number ID or Access Token'}`
+          });
+        }
+
+        if (waWeb.status === 'connected') {
+          return res.json({
+            success: true,
+            message: `WhatsApp Web session connected (${waWeb.user?.name || waWeb.user?.id || 'Active'}).`
+          });
+        }
+
+        return res.json({
+          success: false,
+          message: 'WhatsApp is not connected yet. Either pair via QR Code in WhatsApp -> Connect, or enter Cloud API Phone Number ID & Token.'
+        });
+      }
+
+      case 'gemini': {
+        const geminiKey = getSetting('GEMINI_API_KEY');
+        if (!geminiKey) {
+          return res.json({
+            success: false,
+            message: 'Missing GEMINI_API_KEY in Settings.'
+          });
+        }
+        const gRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`);
+        const gJson = await gRes.json().catch(() => ({}));
+        if (!gRes.ok) {
+          return res.json({
+            success: false,
+            message: `Gemini API rejected key (${gRes.status}): ${gJson.error?.message || 'Invalid API key'}`
+          });
+        }
+        const count = Array.isArray(gJson.models) ? gJson.models.length : 0;
+        return res.json({
+          success: true,
+          message: `Verified Google Gemini API key (${count} models accessible).`
+        });
+      }
+
+      case 'openai': {
+        const openAiKey = getSetting('OPENAI_API_KEY');
+        const baseUrl = (getSetting('AI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '');
+        if (!openAiKey) {
+          return res.json({
+            success: false,
+            message: 'Missing OPENAI_API_KEY in Settings.'
+          });
+        }
+        const oRes = await fetch(`${baseUrl}/models`, {
+          headers: { Authorization: `Bearer ${openAiKey}` }
+        });
+        const oJson = await oRes.json().catch(() => ({}));
+        if (!oRes.ok) {
+          return res.json({
+            success: false,
+            message: `AI endpoint (${baseUrl}) returned HTTP ${oRes.status}: ${oJson.error?.message || 'Authentication failed'}`
+          });
+        }
+        const count = Array.isArray(oJson.data) ? oJson.data.length : 0;
+        return res.json({
+          success: true,
+          message: `Verified OpenAI/Groq endpoint at ${baseUrl} (${count} models available).`
+        });
+      }
+
+      case 'vapi':
+      case 'retell':
+      case 'omnidimension': {
+        const result = await providerManager.testProvider(id);
+        return res.json(result);
+      }
+
+      default:
+        return res.status(400).json({ success: false, error: `Unknown integration: ${id}` });
+    }
+  } catch (err) {
+    return res.json({ success: false, message: `Connection test failed: ${err.message}` });
   }
 });
 

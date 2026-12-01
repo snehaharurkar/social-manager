@@ -3,7 +3,6 @@ const router = express.Router();
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
-const XLSX = require('xlsx');
 const { db, getSetting, setSetting, logActivity, createNotification } = require('../db');
 const {
   formatPhoneNumber,
@@ -26,6 +25,7 @@ const {
   inspectSpreadsheet,
   importLeadsToCampaign
 } = require('../services/sheetImporter');
+const { writeObjectsToXlsxBuffer } = require('../services/spreadsheet');
 
 // Ensure uploads directory exists
 const uploadsDir = path.join(__dirname, '../../uploads');
@@ -427,7 +427,7 @@ router.post('/upload-sheet', upload.single('sheet'), async (req, res) => {
       return res.status(400).json({ success: false, error: 'No file uploaded.' });
     }
 
-    const inspection = inspectSpreadsheet(req.file.path);
+    const inspection = await inspectSpreadsheet(req.file.path);
     res.json({
       success: true,
       filePath: req.file.path,
@@ -441,14 +441,14 @@ router.post('/upload-sheet', upload.single('sheet'), async (req, res) => {
 });
 
 // Re-apply custom mapping on an uploaded spreadsheet
-router.post('/apply-mapping', (req, res) => {
+router.post('/apply-mapping', async (req, res) => {
   try {
     const { filePath, mapping } = req.body;
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(400).json({ success: false, error: 'Spreadsheet file session has expired. Please re-upload.' });
     }
 
-    const inspection = inspectSpreadsheet(filePath, mapping);
+    const inspection = await inspectSpreadsheet(filePath, mapping);
     res.json({ success: true, ...inspection });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -558,7 +558,7 @@ router.delete('/campaigns/:id', (req, res) => {
 });
 
 // Export campaign leads to Excel buffer
-router.get('/campaigns/:id/export', (req, res) => {
+router.get('/campaigns/:id/export', async (req, res) => {
   try {
     const campaignId = Number(req.params.id);
     const campaign = db.prepare('SELECT * FROM calling_campaigns WHERE id = ?').get(campaignId);
@@ -578,10 +578,11 @@ router.get('/campaigns/:id/export', (req, res) => {
       'Notes': l.notes || ''
     }));
 
-    const ws = XLSX.utils.json_to_sheet(exportRows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Campaign Leads');
-    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const buffer = await writeObjectsToXlsxBuffer(
+      exportRows,
+      'Campaign Leads',
+      ['No.', 'Name', 'Phone', 'Email', 'Company', 'Call Status', 'Last Outcome', 'Duration (sec)', 'Follow-up Date', 'Follow-up Notes', 'Notes']
+    );
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="campaign_${campaignId}_leads.xlsx"`);

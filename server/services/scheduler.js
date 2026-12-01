@@ -2,6 +2,7 @@ const cron = require('node-cron');
 const path = require('path');
 const fs = require('fs');
 const { db, logActivity, createNotification } = require('../db');
+const { resolvePublishingTarget } = require('./targetResolver');
 const { getChannelComments, replyToYouTubeComment, refreshYouTubeAccessToken, uploadYouTubeVideo } = require('./youtube');
 const { getInstagramMedia, getInstagramComments, replyToInstagramComment, publishInstagramPost } = require('./instagram');
 const { publishPostViaUplika } = require('./uplika');
@@ -165,15 +166,20 @@ async function processScheduledPosts() {
   `).all();
 
   for (const post of pendingPosts) {
-    const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(post.channel_id);
+    const channel = resolvePublishingTarget(post.channel_id);
 
     if (!channel) {
-      db.prepare("UPDATE scheduled_posts SET status = 'failed', error_message = 'Channel not found' WHERE id = ?").run(post.id);
+      db.prepare("UPDATE scheduled_posts SET status = 'failed', error_message = 'Target account or destination not found' WHERE id = ?").run(post.id);
       continue;
     }
 
     try {
       let publishedUrl = null;
+      const composedCaption = [
+        post.content || '',
+        post.link_url && !(post.content || '').includes(post.link_url) ? post.link_url : '',
+        post.hashtags && !(post.content || '').includes(post.hashtags) ? post.hashtags : ''
+      ].filter(Boolean).join('\n\n').trim();
 
       if (channel.platform === 'instagram') {
         let meta = {};
@@ -181,15 +187,16 @@ async function processScheduledPosts() {
 
         if (meta.provider === 'uplika') {
           const result = await publishPostViaUplika(channel.access_token, {
-            caption: post.content,
-            mediaUrl: post.media_url
+            caption: composedCaption,
+            mediaUrl: post.media_url,
+            connectionId: meta.connectionId
           });
           publishedUrl = result.postUrl;
         } else {
           if (!post.media_url) {
             throw new Error('Instagram posts require an image URL (media_url)');
           }
-          await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, post.content);
+          await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
         }
       } else if (channel.platform === 'youtube') {
         if (!post.media_url) {
@@ -221,11 +228,18 @@ async function processScheduledPosts() {
 
         publishedUrl = uploadResult.videoUrl;
       } else if (channel.platform === 'telegram') {
+        let metaObj = {};
+        try { metaObj = JSON.parse(post.platform_meta_json || '{}'); } catch {}
+        let tgContent = post.content || '';
+        if (post.link_url && !tgContent.includes(post.link_url)) tgContent = `${tgContent}\n\n${post.link_url}`.trim();
+        if (post.hashtags && !tgContent.includes(post.hashtags)) tgContent = `${tgContent}\n\n${post.hashtags}`.trim();
         const result = await publishToTelegram(channel.platform_id, {
           title: post.title,
-          content: post.content,
+          content: tgContent,
           mediaUrl: post.media_url,
-          mediaType: post.media_type
+          mediaType: post.media_type,
+          disableLinkPreview: Boolean(metaObj.disableLinkPreview),
+          replyMarkup: metaObj.replyMarkup || null
         }, channel.access_token);
         publishedUrl = result.postUrl;
       }
@@ -240,17 +254,27 @@ async function processScheduledPosts() {
         channel.platform, 
         'scheduled_publish', 
         'success', 
-        `Published scheduled post "${post.title || post.content.slice(0, 30)}"${publishedUrl ? ` [${publishedUrl}]` : ''} to ${channel.display_name}`
+        `Published scheduled post "${post.title || (post.content || '').slice(0, 30)}"${publishedUrl ? ` [${publishedUrl}]` : ''} to ${channel.display_name}`
       );
 
       createNotification(
         `Post Published to ${channel.platform.toUpperCase()}`,
-        `"${post.title || post.content.slice(0, 40)}..." was published on ${channel.display_name}.`,
+        `"${post.title || (post.content || '').slice(0, 40)}..." was published on ${channel.display_name}.`,
         'publishing',
         'success',
         'scheduler',
         post.id
       );
+
+      try {
+        const { triggerNotificationEvent } = require('./notificationsEngine');
+        triggerNotificationEvent('post_published', {
+          platform: channel.platform.toUpperCase(),
+          channel: channel.display_name,
+          title: post.title || (post.content || '').slice(0, 60),
+          url: publishedUrl || 'Published'
+        }).catch(() => {});
+      } catch {}
     } catch (err) {
       console.error(`[Scheduled Publish Failed]:`, err.message);
       db.prepare(`
@@ -263,12 +287,22 @@ async function processScheduledPosts() {
 
       createNotification(
         `Publishing Failed on ${channel.platform.toUpperCase()}`,
-        `Could not publish "${post.title || post.content.slice(0, 40)}...": ${err.message}`,
+        `Could not publish "${post.title || (post.content || '').slice(0, 40)}...": ${err.message}`,
         'publishing',
         'error',
         'scheduler',
         post.id
       );
+
+      try {
+        const { triggerNotificationEvent } = require('./notificationsEngine');
+        triggerNotificationEvent('post_failed', {
+          platform: channel.platform.toUpperCase(),
+          channel: channel.display_name,
+          title: post.title || (post.content || '').slice(0, 60),
+          error: err.message
+        }).catch(() => {});
+      } catch {}
     }
   }
 }
@@ -282,6 +316,34 @@ async function runFullSync() {
   // 1. Process scheduled posts
   await processScheduledPosts();
 
+  // 1b. Process scheduled Telegram messages & polls
+  try {
+    const { processScheduledTelegramMessages } = require('./telegram');
+    await processScheduledTelegramMessages();
+  } catch (err) {
+    console.error('[Scheduler] Scheduled Telegram error:', err.message);
+  }
+
+  // 1c. Process Email Marketing: Scheduled Emails, Campaigns, Sequences, Native Automations & Follow-Ups
+  try {
+    const { processDueScheduledEmails, syncAllActiveEmailAccounts } = require('./emailService');
+    const { processDueEmailCampaigns } = require('./emailCampaigns');
+    const { processDueAutomationRuns, processDueSequenceEnrollments, processSmartFollowUpRules } = require('./emailAutomationEngine');
+
+    await processDueScheduledEmails();
+    await processDueEmailCampaigns();
+    await processDueAutomationRuns();
+    await processDueSequenceEnrollments();
+    await processSmartFollowUpRules();
+
+    schedulerTickCount++;
+    if (schedulerTickCount % 5 === 0) {
+      await syncAllActiveEmailAccounts();
+    }
+  } catch (err) {
+    console.error('[Scheduler] Email automation tick error:', err.message);
+  }
+
   // 2. Poll channels for new comments
   const channels = db.prepare("SELECT * FROM channels WHERE status = 'active'").all();
   for (const ch of channels) {
@@ -293,6 +355,7 @@ async function runFullSync() {
 
 // Start cron job running every 60 seconds
 let isRunning = false;
+let schedulerTickCount = 0;
 function startScheduler() {
   cron.schedule('* * * * *', async () => {
     if (isRunning) return;

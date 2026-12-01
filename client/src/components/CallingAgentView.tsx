@@ -49,7 +49,13 @@ import type {
   CallingProviderId
 } from '../types';
 import { api, getApiBase, safeJson } from '../api';
-import * as XLSX from 'xlsx';
+import {
+  parseSpreadsheetFile,
+  buildSheetPreview,
+  type RawSpreadsheetData
+} from '../utils/spreadsheet';
+import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
+import type { IntegrationGuideId } from '../data/integrationGuides';
 
 const DEFAULT_PROVIDERS: ProviderStatusCard[] = [
   {
@@ -137,6 +143,7 @@ export const CallingAgentView: React.FC = () => {
   const [providerConfigForm, setProviderConfigForm] = useState<any>({});
   const [callProvider, setCallProvider] = useState<CallingProviderId>('vapi');
   const [newCampaignProvider, setNewCampaignProvider] = useState<CallingProviderId>('vapi');
+  const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
 
   // Settings Tab State
   const [settings, setSettings] = useState<any>({});
@@ -161,6 +168,7 @@ export const CallingAgentView: React.FC = () => {
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadStep, setUploadStep] = useState<'upload' | 'mapping' | 'confirm'>('upload');
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [rawSheetData, setRawSheetData] = useState<RawSpreadsheetData | null>(null);
   const [parsedPreview, setParsedPreview] = useState<any | null>(null);
   const [customMapping, setCustomMapping] = useState<any>({});
   const [newCampaignTitle, setNewCampaignTitle] = useState('');
@@ -582,162 +590,28 @@ export const CallingAgentView: React.FC = () => {
 
     setUploadingFile(true);
     try {
-      // 1. Direct high-speed client-side spreadsheet inspection using XLSX
-      const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
-      const sheetName = workbook.SheetNames[0] || 'Sheet1';
-      const worksheet = workbook.Sheets[sheetName];
-      const rawMatrix: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+      const raw = await parseSpreadsheetFile(file);
+      const previewData = buildSheetPreview(raw);
 
-      if (!rawMatrix || rawMatrix.length === 0) {
-        throw new Error('The selected spreadsheet contains no data.');
-      }
-
-      // Locate header row
-      let headerIndex = 0;
-      for (let i = 0; i < Math.min(rawMatrix.length, 10); i++) {
-        const row = rawMatrix[i];
-        if (Array.isArray(row) && row.filter(c => String(c || '').trim() !== '').length >= 2) {
-          headerIndex = i;
-          break;
-        }
-      }
-
-      const headerRow = rawMatrix[headerIndex] || [];
-      const detectedColumns: string[] = [];
-      const colIndexMap: Record<string, number> = {};
-
-      headerRow.forEach((col, idx) => {
-        const str = String(col || '').trim();
-        const cleanName = str || `Column_${idx + 1}`;
-        detectedColumns.push(cleanName);
-        colIndexMap[cleanName] = idx;
-      });
-
-      const findBestCol = (candidates: string[]) => {
-        for (const cand of candidates) {
-          const match = detectedColumns.find(c => {
-            const clean = c.toLowerCase().replace(/[_\s-]+/g, '');
-            return clean === cand || clean.includes(cand);
-          });
-          if (match) return match;
-        }
-        return '';
-      };
-
-      const suggestedMapping = {
-        nameCol: findBestCol(['name', 'fullname', 'contactname', 'leadname', 'student', 'candidate', 'client', 'customer']),
-        phoneCol: findBestCol(['phone', 'phonenumber', 'mobile', 'mobilenumber', 'contact', 'contactnumber', 'cell', 'whatsapp', 'tel']),
-        emailCol: findBestCol(['email', 'mail', 'emailaddress', 'emailid']),
-        interestCol: findBestCol(['interest', 'course', 'service', 'subject', 'program', 'topic', 'inquiry', 'query', 'product']),
-        notesCol: findBestCol(['notes', 'remark', 'remarks', 'comment', 'description', 'message']),
-        consentCol: findBestCol(['consent', 'permission', 'optin', 'agree', 'allowcall', 'status'])
-      };
-
-      // Top sample rows
-      const sampleRows: any[] = [];
-      const maxSample = Math.min(rawMatrix.length, headerIndex + 6);
-      for (let i = headerIndex + 1; i < maxSample; i++) {
-        const rawR = rawMatrix[i];
-        if (Array.isArray(rawR) && rawR.some(c => String(c || '').trim() !== '')) {
-          const rowObj: Record<string, string> = {};
-          detectedColumns.forEach((col, idx) => {
-            rowObj[col] = rawR[idx] !== undefined ? String(rawR[idx]).trim() : '';
-          });
-          sampleRows.push(rowObj);
-        }
-      }
-
-      // Validate and parse leads
-      const dataRows = rawMatrix.slice(headerIndex + 1);
-      const parsedRows: any[] = [];
-      let validCallableCount = 0;
-      let invalidPhoneCount = 0;
-      let duplicateCount = 0;
-      const seenPhones = new Set<string>();
-
-      const phoneColIdx = suggestedMapping.phoneCol ? colIndexMap[suggestedMapping.phoneCol] : -1;
-      const nameColIdx = suggestedMapping.nameCol ? colIndexMap[suggestedMapping.nameCol] : -1;
-      const emailColIdx = suggestedMapping.emailCol ? colIndexMap[suggestedMapping.emailCol] : -1;
-      const interestColIdx = suggestedMapping.interestCol ? colIndexMap[suggestedMapping.interestCol] : -1;
-      const notesColIdx = suggestedMapping.notesCol ? colIndexMap[suggestedMapping.notesCol] : -1;
-
-      dataRows.forEach((rawR, rIdx) => {
-        if (!Array.isArray(rawR) || !rawR.some(c => String(c || '').trim() !== '')) return;
-        const rawPhone = phoneColIdx >= 0 ? String(rawR[phoneColIdx] || '').trim() : '';
-        const rawName = nameColIdx >= 0 ? String(rawR[nameColIdx] || '').trim() : `Contact #${rIdx + 1}`;
-        const rawEmail = emailColIdx >= 0 ? String(rawR[emailColIdx] || '').trim() : '';
-        const rawInterest = interestColIdx >= 0 ? String(rawR[interestColIdx] || '').trim() : '';
-        const rawNotes = notesColIdx >= 0 ? String(rawR[notesColIdx] || '').trim() : '';
-
-        // Clean phone digits
-        const digits = rawPhone.replace(/\D/g, '');
-        let formattedPhone = rawPhone;
-        let isCallable = false;
-        let exclusionReason: string | null = null;
-
-        if (digits.length >= 10) {
-          isCallable = true;
-          formattedPhone = digits.startsWith('91') && digits.length === 12
-            ? `+${digits}`
-            : digits.length === 10 ? `+91${digits}` : `+${digits}`;
-        } else {
-          exclusionReason = 'Invalid or missing phone number';
-          invalidPhoneCount++;
-        }
-
-        const isDup = isCallable && seenPhones.has(formattedPhone);
-        if (isCallable && !isDup) {
-          seenPhones.add(formattedPhone);
-          validCallableCount++;
-        } else if (isDup) {
-          isCallable = false;
-          exclusionReason = 'Duplicate phone number in spreadsheet';
-          duplicateCount++;
-        }
-
-        parsedRows.push({
-          rowNumber: rIdx + headerIndex + 2,
-          name: rawName || 'Unnamed Contact',
-          phone: formattedPhone,
-          rawPhone,
-          email: rawEmail,
-          interest: rawInterest,
-          notes: rawNotes,
-          is_callable: isCallable,
-          exclusion_reason: exclusionReason
-        });
-      });
-
-      const previewData: ParsedSheetPreview = {
-        success: true,
-        fileName: file.name,
-        storedFileName: file.name,
-        filePath: file.name,
-        sheetName,
-        totalRows: dataRows.length,
-        validCallableLeads: validCallableCount,
-        excludedLeadsCount: invalidPhoneCount + duplicateCount,
-        missingPhoneCount: invalidPhoneCount,
-        missingConsentCount: 0,
-        duplicateCount,
-        skippedRowsCount: 0,
-        detectedColumns,
-        headerRowIndex: headerIndex,
-        suggestedMapping,
-        sampleRows,
-        parsedRows,
-        validLeads: parsedRows as any
-      };
-
+      setRawSheetData(raw);
       setParsedPreview(previewData);
-      setCustomMapping(suggestedMapping);
+      setCustomMapping(previewData.suggestedMapping);
       setNewCampaignTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ') + ' Campaign');
       setUploadStep('mapping');
     } catch (err: any) {
       alert(`Failed to parse spreadsheet: ${err.message}`);
     } finally {
       setUploadingFile(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleMappingChange = (field: string, value: string) => {
+    const nextMapping = { ...customMapping, [field]: value };
+    setCustomMapping(nextMapping);
+    if (rawSheetData) {
+      const updated = buildSheetPreview(rawSheetData, nextMapping);
+      setParsedPreview(updated);
     }
   };
 
@@ -1358,7 +1232,7 @@ export const CallingAgentView: React.FC = () => {
 
                     <div className="flex items-center gap-1.5">
                       <a
-                        href={`/api/calling/campaigns/${c.id}/export`}
+                        href={`${getApiBase()}/calling/campaigns/${c.id}/export`}
                         className="p-1 text-slate-400 hover:text-indigo-600 rounded-lg hover:bg-slate-100"
                         title="Export Leads to Excel"
                       >
@@ -1650,7 +1524,14 @@ export const CallingAgentView: React.FC = () => {
                             {p.id === 'retell' ? 'RT' : p.id === 'omnidimension' ? 'OD' : 'VP'}
                           </div>
                           <div>
-                            <h5 className="font-bold text-slate-800 text-sm">{p.name}</h5>
+                            <div className="flex items-center gap-1.5">
+                              <h5 className="font-bold text-slate-800 text-sm">{p.name}</h5>
+                              <HowToConnectButton
+                                label="Guide"
+                                className="px-1.5 py-0 text-[10px]"
+                                onClick={() => setActiveGuideId(p.id as IntegrationGuideId)}
+                              />
+                            </div>
                             <span className="text-[10px] text-slate-400 capitalize">{p.id} engine</span>
                           </div>
                         </div>
@@ -1783,7 +1664,10 @@ export const CallingAgentView: React.FC = () => {
               {selectedConfigProviderTab === 'vapi' && (
                 <div className="bg-slate-50/70 p-4 rounded-xl border border-slate-200/80 space-y-3 text-xs">
                   <div className="flex items-center justify-between pb-1 border-b border-slate-200/60">
-                    <span className="font-bold text-slate-700">Vapi Telephony Credentials</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-700">Vapi Telephony Credentials</span>
+                      <HowToConnectButton onClick={() => setActiveGuideId('vapi')} />
+                    </div>
                     <span className="text-[11px] text-slate-400">Used for Vapi native voice & telephony routing</span>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1830,7 +1714,10 @@ export const CallingAgentView: React.FC = () => {
               {selectedConfigProviderTab === 'retell' && (
                 <div className="bg-slate-50/70 p-4 rounded-xl border border-slate-200/80 space-y-3 text-xs">
                   <div className="flex items-center justify-between pb-1 border-b border-slate-200/60">
-                    <span className="font-bold text-slate-700">Retell AI Telephony Credentials</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-700">Retell AI Telephony Credentials</span>
+                      <HowToConnectButton onClick={() => setActiveGuideId('retell')} />
+                    </div>
                     <span className="text-[11px] text-slate-400">Used for Retell AI outbound voice engine</span>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1877,7 +1764,10 @@ export const CallingAgentView: React.FC = () => {
               {selectedConfigProviderTab === 'omnidimension' && (
                 <div className="bg-slate-50/70 p-4 rounded-xl border border-slate-200/80 space-y-3 text-xs">
                   <div className="flex items-center justify-between pb-1 border-b border-slate-200/60">
-                    <span className="font-bold text-slate-700">OmniDimension Telephony Credentials</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-700">OmniDimension Telephony Credentials</span>
+                      <HowToConnectButton onClick={() => setActiveGuideId('omnidimension')} />
+                    </div>
                     <span className="text-[11px] text-slate-400">Used for OmniDimension conversational voice engine</span>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -2340,9 +2230,10 @@ export const CallingAgentView: React.FC = () => {
                       <label className="block text-[11px] font-semibold text-slate-600 mb-1">Phone Number Column *</label>
                       <select
                         value={customMapping.phoneCol || ''}
-                        onChange={(e) => setCustomMapping({ ...customMapping, phoneCol: e.target.value })}
+                        onChange={(e) => handleMappingChange('phoneCol', e.target.value)}
                         className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
                       >
+                        <option value="">-- Select Column --</option>
                         {parsedPreview.detectedColumns?.map((col: string) => (
                           <option key={col} value={col}>{col}</option>
                         ))}
@@ -2353,9 +2244,10 @@ export const CallingAgentView: React.FC = () => {
                       <label className="block text-[11px] font-semibold text-slate-600 mb-1">Contact Name Column</label>
                       <select
                         value={customMapping.nameCol || ''}
-                        onChange={(e) => setCustomMapping({ ...customMapping, nameCol: e.target.value })}
+                        onChange={(e) => handleMappingChange('nameCol', e.target.value)}
                         className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"
                       >
+                        <option value="">-- Select Column --</option>
                         {parsedPreview.detectedColumns?.map((col: string) => (
                           <option key={col} value={col}>{col}</option>
                         ))}
@@ -2363,6 +2255,44 @@ export const CallingAgentView: React.FC = () => {
                     </div>
                   </div>
                 </div>
+
+                {/* Data Preview Table */}
+                {parsedPreview.parsedRows && parsedPreview.parsedRows.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span className="font-semibold text-slate-700">Data Preview (first {Math.min(3, parsedPreview.parsedRows.length)} rows)</span>
+                      {parsedPreview.duplicateCount > 0 && (
+                        <span>Duplicates skipped: {parsedPreview.duplicateCount}</span>
+                      )}
+                    </div>
+                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-50 text-slate-500">
+                          <tr>
+                            <th className="px-2.5 py-1.5 font-semibold">Name</th>
+                            <th className="px-2.5 py-1.5 font-semibold">Phone</th>
+                            <th className="px-2.5 py-1.5 font-semibold">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {parsedPreview.parsedRows.slice(0, 3).map((row: any, i: number) => (
+                            <tr key={i}>
+                              <td className="px-2.5 py-1.5 text-slate-700 truncate max-w-[140px]">{row.name}</td>
+                              <td className="px-2.5 py-1.5 font-mono text-slate-700">{row.phone_number}</td>
+                              <td className="px-2.5 py-1.5">
+                                {row.is_callable ? (
+                                  <span className="text-emerald-600 font-semibold">Valid</span>
+                                ) : (
+                                  <span className="text-rose-600" title={row.exclusion_reason || 'Excluded'}>{row.exclusion_reason || 'Invalid'}</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3 pt-2">
                   <div>
@@ -2650,6 +2580,15 @@ export const CallingAgentView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Integration Setup Guide Drawer */}
+      <SetupGuideDrawer
+        guideId={activeGuideId}
+        onClose={() => setActiveGuideId(null)}
+        onTestComplete={(gId, res) => {
+          setProviderTestResult((prev) => ({ ...prev, [gId]: res }));
+        }}
+      />
     </div>
   );
 };

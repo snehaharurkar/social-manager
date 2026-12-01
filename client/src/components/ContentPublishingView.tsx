@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Share2, 
   Plus, 
@@ -9,31 +9,20 @@ import {
   AlertCircle, 
   Image as ImageIcon,
   Tv2,
-  UploadCloud,
-  FileVideo,
   ExternalLink,
-  Globe,
-  Lock,
-  EyeOff,
   X,
-  Loader2,
   Calendar,
   RotateCw,
   FileText,
-  Sparkles,
-  Smartphone,
   Check,
-  AlertTriangle,
   Layers,
-  Heart,
-  MessageCircle,
-  Bookmark,
-  CheckCheck,
   Search,
-  Filter
+  Filter,
+  Edit3
 } from 'lucide-react';
 import type { ScheduledPost, Channel, MultiPublishResult } from '../types';
 import { api } from '../api';
+import { MultiPlatformComposerModal } from './MultiPlatformComposerModal';
 
 interface ContentPublishingViewProps {
   posts: ScheduledPost[];
@@ -55,163 +44,25 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
   const [platformFilter, setPlatformFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Post Creator Modal State
+  // Post Creator / Editor Modal State
   const [createModalOpen, setCreateModalOpen] = useState(showCreateModal);
-  const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState(false);
-
-  // Multi-Platform Composer Form State
-  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>(
-    channels.length > 0 ? channels.map(c => String(c.id)) : []
-  );
-
-  useEffect(() => {
-    if (channels.length > 0 && selectedChannelIds.length === 0) {
-      setSelectedChannelIds(channels.map(c => String(c.id)));
-    }
-  }, [channels]);
+  const [editingPost, setEditingPost] = useState<ScheduledPost | null>(null);
 
   useEffect(() => {
     if (showCreateModal) {
+      setEditingPost(null);
       setCreateModalOpen(true);
     }
   }, [showCreateModal]);
-
-  const [title, setTitle] = useState('');
-  const [content, setContent] = useState('');
-  const [mediaUrl, setMediaUrl] = useState('');
-  const [scheduledAt, setScheduledAt] = useState('');
-  const [privacyStatus, setPrivacyStatus] = useState<'public' | 'unlisted' | 'private'>('public');
-  const [previewPlatform, setPreviewPlatform] = useState<'youtube' | 'instagram' | 'telegram'>('youtube');
-  const [uploadedFileInfo, setUploadedFileInfo] = useState<{
-    originalName: string;
-    size: number;
-    url: string;
-    mediaType: 'video' | 'image';
-  } | null>(null);
 
   // Multi-Publish Results Modal State
   const [publishResult, setPublishResult] = useState<MultiPublishResult | null>(null);
   const [retryingPostId, setRetryingPostId] = useState<number | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
   const handleCloseModal = () => {
     setCreateModalOpen(false);
+    setEditingPost(null);
     if (onCloseCreateModal) onCloseCreateModal();
-    setTitle('');
-    setContent('');
-    setMediaUrl('');
-    setScheduledAt('');
-    setUploadedFileInfo(null);
-    setPrivacyStatus('public');
-  };
-
-  const toggleChannel = (id: string) => {
-    setSelectedChannelIds(prev => 
-      prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
-    );
-  };
-
-  const setQuickTime = (hoursFromNow: number) => {
-    const target = new Date(Date.now() + hoursFromNow * 3600 * 1000);
-    const localIso = new Date(target.getTime() - target.getTimezoneOffset() * 60000)
-      .toISOString()
-      .slice(0, 16);
-    setScheduledAt(localIso);
-  };
-
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setUploading(true);
-    try {
-      const res = await api.uploadMedia(file);
-      setUploadedFileInfo({
-        originalName: res.originalName,
-        size: res.size,
-        url: res.url,
-        mediaType: res.mediaType
-      });
-      setMediaUrl(res.url);
-
-      if (!title) {
-        const cleanName = res.originalName.replace(/\.[^/.]+$/, '').replace(/[_-]/g, ' ');
-        setTitle(cleanName.charAt(0).toUpperCase() + cleanName.slice(1));
-      }
-    } catch (err: any) {
-      alert(`Upload failed: ${err.message}`);
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  // Channel selections & validation
-  const selectedChannels = channels.filter(c => selectedChannelIds.includes(String(c.id)));
-  const hasYouTube = selectedChannels.some(c => c.platform === 'youtube');
-  const hasInstagram = selectedChannels.some(c => c.platform === 'instagram');
-  const hasTelegram = selectedChannels.some(c => c.platform === 'telegram');
-
-  const isVideo = uploadedFileInfo?.mediaType === 'video' || (mediaUrl && /\.(mp4|mov|avi|mkv|webm)$/i.test(mediaUrl));
-  const isImage = uploadedFileInfo?.mediaType === 'image' || (mediaUrl && /\.(jpg|jpeg|png|webp|gif)$/i.test(mediaUrl));
-
-  const youtubeValidationWarning = hasYouTube && !isVideo ? 'YouTube requires a video file. Image or text cannot be uploaded.' : null;
-  const instagramValidationWarning = hasInstagram && !mediaUrl ? 'Instagram requires an image or video asset. Text-only posts are not supported.' : null;
-
-  const handleMultiPublish = async (action: 'publish_now' | 'schedule', asDraft = false) => {
-    if (selectedChannelIds.length === 0) {
-      alert('Please select at least one target social media account.');
-      return;
-    }
-
-    if (!content.trim() && !title.trim()) {
-      alert('Please provide a title or caption.');
-      return;
-    }
-
-    if (!asDraft && hasYouTube && !isVideo) {
-      alert('YouTube requires a video file upload. Please upload a video file or uncheck YouTube.');
-      return;
-    }
-
-    if (!asDraft && hasInstagram && !mediaUrl) {
-      alert('Instagram requires a photo or video. Text-only posts are not supported by the Instagram API.');
-      return;
-    }
-
-    if (!asDraft && action === 'schedule' && !scheduledAt) {
-      alert('Please select a scheduled date and time.');
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const result = await api.multiPublishPosts({
-        channel_ids: selectedChannelIds,
-        title: title.trim() || undefined,
-        content: content.trim(),
-        media_url: mediaUrl.trim() || undefined,
-        media_type: uploadedFileInfo?.mediaType || (hasYouTube ? 'video' : (isImage ? 'image' : 'text')),
-        scheduled_at: asDraft ? new Date().toISOString() : (scheduledAt || new Date().toISOString()),
-        privacy_status: privacyStatus,
-        action: asDraft ? 'schedule' : action,
-        is_draft: asDraft
-      });
-
-      if (action === 'publish_now') {
-        setPublishResult(result);
-        onRefresh();
-      } else {
-        alert(asDraft ? 'Post saved as draft!' : `Successfully scheduled across ${selectedChannelIds.length} social account(s)!`);
-        handleCloseModal();
-        onRefresh();
-      }
-    } catch (err: any) {
-      alert(`Publishing failed: ${err.message}`);
-    } finally {
-      setSaving(false);
-    }
   };
 
   const handleDeletePost = async (id: number) => {
@@ -523,6 +374,29 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
 
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
+                          {post.status !== 'published' && (
+                            <button
+                              onClick={() => {
+                                setEditingPost(post);
+                                setCreateModalOpen(true);
+                              }}
+                              className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
+                              title="Edit post"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
+                          {(post.is_draft === 1 || post.status === 'pending') && (
+                            <button
+                              onClick={() => handleRetryPost(post)}
+                              disabled={retryingPostId === post.id}
+                              className="px-2 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition"
+                            >
+                              {retryingPostId === post.id ? 'Publishing...' : 'Publish'}
+                            </button>
+                          )}
+
                           {post.status === 'failed' && (
                             <button
                               onClick={() => handleRetryPost(post)}
@@ -563,277 +437,14 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
         )
       )}
 
-      {/* MULTI-PLATFORM PUBLISHING COMPOSER MODAL */}
-      {createModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl border border-slate-200 space-y-5 max-h-[92vh] overflow-y-auto">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                  <Share2 className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">Multi-Platform Publishing Studio</h3>
-                  <p className="text-[11px] text-slate-500">Publish immediately or schedule across your connected channels</p>
-                </div>
-              </div>
-              <button
-                onClick={handleCloseModal}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Target Channels Selection */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-2">
-                Select Connected Platforms ({selectedChannelIds.length} selected)
-              </label>
-              {channels.length === 0 ? (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800">
-                  No social channels connected yet. Go to Connected Accounts to add YouTube, Instagram, or Telegram.
-                </div>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {channels.map((ch) => {
-                    const isSelected = selectedChannelIds.includes(String(ch.id));
-                    return (
-                      <button
-                        key={ch.id}
-                        type="button"
-                        onClick={() => toggleChannel(String(ch.id))}
-                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition border ${
-                          isSelected
-                            ? 'bg-indigo-50 border-indigo-300 text-indigo-800 shadow-2xs'
-                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        <span className={`w-2 h-2 rounded-full ${isSelected ? 'bg-indigo-600' : 'bg-slate-300'}`} />
-                        <span className="capitalize">{ch.platform}:</span>
-                        <span>{ch.display_name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {/* Main Form & Live Previews Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* Left Column: Title, Caption, Media Upload */}
-              <div className="space-y-4 text-xs">
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Post Title (YouTube / Broadcast)</label>
-                  <input
-                    type="text"
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Enter engaging title..."
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-semibold text-slate-700">Caption & Description</label>
-                    <span className="text-[10px] text-slate-400 font-mono">{content.length} characters</span>
-                  </div>
-                  <textarea
-                    rows={4}
-                    value={content}
-                    onChange={(e) => setContent(e.target.value)}
-                    placeholder="Write caption, hashtags, and description..."
-                    className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed font-sans"
-                  />
-                </div>
-
-                {/* Media Upload Area */}
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Upload Media (Video / Photo)</label>
-                  <input
-                    type="file"
-                    ref={fileInputRef}
-                    accept="video/*,image/*"
-                    onChange={handleFileUpload}
-                    className="hidden"
-                  />
-                  <div
-                    onClick={() => fileInputRef.current?.click()}
-                    className="border-2 border-dashed border-slate-200 rounded-xl p-4 text-center cursor-pointer hover:border-indigo-400 transition bg-slate-50/50"
-                  >
-                    {uploading ? (
-                      <div className="flex items-center justify-center gap-2 text-indigo-600">
-                        <Loader2 className="w-5 h-5 animate-spin" />
-                        <span>Uploading file to local media store...</span>
-                      </div>
-                    ) : uploadedFileInfo ? (
-                      <div className="flex items-center justify-between text-left">
-                        <div className="flex items-center gap-2">
-                          {uploadedFileInfo.mediaType === 'video' ? <FileVideo className="w-5 h-5 text-indigo-600" /> : <ImageIcon className="w-5 h-5 text-indigo-600" />}
-                          <div>
-                            <div className="font-semibold text-slate-800">{uploadedFileInfo.originalName}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">{(uploadedFileInfo.size / (1024 * 1024)).toFixed(2)} MB • {uploadedFileInfo.mediaType}</div>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setUploadedFileInfo(null);
-                            setMediaUrl('');
-                          }}
-                          className="text-rose-600 font-bold px-2 py-1 hover:bg-rose-50 rounded"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="space-y-1">
-                        <UploadCloud className="w-6 h-6 text-slate-400 mx-auto" />
-                        <div className="font-medium text-indigo-600">Click to upload video (.mp4) or photo (.png, .jpg)</div>
-                        <div className="text-[10px] text-slate-400">Max size: 500 MB</div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Validation Warnings */}
-                {youtubeValidationWarning && (
-                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-800 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <span>{youtubeValidationWarning}</span>
-                  </div>
-                )}
-                {instagramValidationWarning && (
-                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-800 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <span>{instagramValidationWarning}</span>
-                  </div>
-                )}
-              </div>
-
-              {/* Right Column: Platform Preview & Scheduling Config */}
-              <div className="space-y-4">
-                {/* Platform Preview Selector */}
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-700">Live Platform Preview:</span>
-                  <div className="flex items-center gap-1">
-                    {(['youtube', 'instagram', 'telegram'] as const).map(p => (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => setPreviewPlatform(p)}
-                        className={`px-2.5 py-1 rounded-lg font-semibold capitalize text-[11px] transition ${
-                          previewPlatform === p 
-                            ? 'bg-slate-900 text-white' 
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {p}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Device Mockup Preview */}
-                <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50 min-h-[220px] flex flex-col justify-between text-xs">
-                  <div>
-                    <div className="flex items-center gap-2 mb-3">
-                      <div className="w-7 h-7 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center text-xs">
-                        SM
-                      </div>
-                      <div>
-                        <div className="font-bold text-slate-900 leading-tight">SocialManager Brand</div>
-                        <div className="text-[10px] text-slate-400 capitalize">{previewPlatform} Preview</div>
-                      </div>
-                    </div>
-
-                    {mediaUrl ? (
-                      isVideo ? (
-                        <video src={mediaUrl} controls className="w-full max-h-40 rounded-xl object-cover bg-black mb-2" />
-                      ) : (
-                        <img src={mediaUrl} alt="Preview" className="w-full max-h-40 rounded-xl object-cover mb-2" />
-                      )
-                    ) : (
-                      <div className="w-full h-24 bg-slate-200/70 rounded-xl flex items-center justify-center text-slate-400 text-[11px] mb-2">
-                        No media attached (Text post)
-                      </div>
-                    )}
-
-                    <div className="text-slate-800 font-medium leading-relaxed">
-                      {title && <div className="font-bold mb-0.5">{title}</div>}
-                      <div className="text-slate-600 text-[11px] line-clamp-3">{content || 'Caption text will appear here...'}</div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Schedule Time & Quick Presets */}
-                <div className="space-y-2 text-xs">
-                  <label className="block font-semibold text-slate-700">Schedule Date & Time</label>
-                  <input
-                    type="datetime-local"
-                    value={scheduledAt}
-                    onChange={(e) => setScheduledAt(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none"
-                  />
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-                    <span>Quick presets:</span>
-                    <button type="button" onClick={() => setQuickTime(1)} className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded-md font-medium">+1 hour</button>
-                    <button type="button" onClick={() => setQuickTime(3)} className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded-md font-medium">+3 hours</button>
-                    <button type="button" onClick={() => setQuickTime(24)} className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded-md font-medium">Tomorrow</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Modal Actions */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
-              <button
-                type="button"
-                onClick={() => handleMultiPublish('schedule', true)}
-                disabled={saving}
-                className="text-slate-600 hover:text-slate-900 font-medium"
-              >
-                Save as Draft
-              </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleCloseModal}
-                  className="px-3.5 py-1.5 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl font-medium"
-                >
-                  Cancel
-                </button>
-
-                {scheduledAt && (
-                  <button
-                    type="button"
-                    onClick={() => handleMultiPublish('schedule', false)}
-                    disabled={saving}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl transition shadow-2xs"
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>Schedule Release</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => handleMultiPublish('publish_now', false)}
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition shadow-xs"
-                >
-                  {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                  <span>Publish to Selected Now</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* PLATFORM-SPECIFIC MULTI-PLATFORM COMPOSER MODAL */}
+      <MultiPlatformComposerModal
+        open={createModalOpen}
+        onClose={handleCloseModal}
+        channels={channels}
+        editingPost={editingPost}
+        onRefresh={onRefresh}
+      />
 
       {/* MULTI-PUBLISH RESULTS CONFIRMATION MODAL */}
       {publishResult && (
@@ -860,9 +471,9 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
                 <div key={idx} className="py-2 flex items-center justify-between">
                   <div>
                     <span className="font-semibold text-slate-800 capitalize">{res.platform}: </span>
-                    <span className="text-slate-500">{res.displayName}</span>
+                    <span className="text-slate-500">{res.channel_name || res.displayName}</span>
                   </div>
-                  {res.status === 'success' ? (
+                  {res.status === 'published' || res.status === 'success' ? (
                     <span className="text-emerald-700 font-semibold flex items-center gap-1">
                       <Check className="w-3 h-3" /> Delivered
                     </span>

@@ -4,13 +4,12 @@ const { getSetting, logActivity } = require('../db');
 
 const UPLIKA_API_BASE = 'https://api.uplika.com';
 
-// Fetch the active Instagram connection candidate from Uplika
-async function getUplikaInstagramAccount(apiKey) {
+// Fetch ALL Instagram connection candidates from Uplika workspace
+async function getUplikaInstagramAccounts(apiKey) {
   if (!apiKey) {
     throw new Error('Uplika API Key is required');
   }
 
-  // Trigger a dry check to get candidates
   const res = await fetch(`${UPLIKA_API_BASE}/v1/posts`, {
     method: 'POST',
     headers: {
@@ -25,19 +24,26 @@ async function getUplikaInstagramAccount(apiKey) {
 
   const data = await res.json().catch(() => ({}));
   const candidates = data.error?.candidates || data.candidates || [];
-  const igAccount = candidates.find(c => (c.platform || '').toLowerCase() === 'instagram') || candidates[0];
+  const igAccounts = candidates.filter(c => (c.platform || '').toLowerCase() === 'instagram');
+  const list = igAccounts.length > 0 ? igAccounts : candidates;
 
-  if (!igAccount) {
+  if (!list || list.length === 0) {
     throw new Error(data.error?.message || 'No connected Instagram account found in your Uplika workspace.');
   }
 
-  return {
+  return list.map(igAccount => ({
     connectionId: igAccount.id,
     handle: igAccount.handle || igAccount.username || 'instagram_user',
     displayName: igAccount.displayName || igAccount.handle || 'Instagram Account',
     avatarUrl: igAccount.avatarUrl || 'https://images.unsplash.com/photo-1611262588024-d12430b98920?w=120&auto=format&fit=crop&q=80',
     status: igAccount.status || 'active'
-  };
+  }));
+}
+
+// Fetch the primary Instagram connection candidate from Uplika
+async function getUplikaInstagramAccount(apiKey) {
+  const accounts = await getUplikaInstagramAccounts(apiKey);
+  return accounts[0];
 }
 
 // Upload a local file to Uplika Media Storage
@@ -120,14 +126,15 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
   };
 }
 
-// Publish post to Instagram via Uplika
-async function publishPostViaUplika(apiKey, { caption, mediaUrl }) {
+// Publish post to a specific Instagram account via Uplika
+async function publishPostViaUplika(apiKey, { caption, mediaUrl, connectionId }) {
   if (!apiKey) {
     throw new Error('Uplika API Key is not configured for this channel.');
   }
 
-  // 1. Get active Instagram connection from Uplika
-  const account = await getUplikaInstagramAccount(apiKey);
+  // 1. Resolve target Uplika connection (exact connectionId if stored, or fallback to workspace list)
+  const accounts = await getUplikaInstagramAccounts(apiKey);
+  const account = (connectionId && accounts.find(a => String(a.connectionId) === String(connectionId))) || accounts[0];
 
   // 2. Resolve media file if attached
   let mediaIds = [];
@@ -209,6 +216,7 @@ async function replyCommentViaUplika(apiKey, commentId, replyText) {
 
 module.exports = {
   getUplikaInstagramAccount,
+  getUplikaInstagramAccounts,
   uploadMediaToUplika,
   publishPostViaUplika,
   replyCommentViaUplika
