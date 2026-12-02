@@ -1,4 +1,4 @@
-const { db } = require('../db');
+const { db, decryptChannelRow } = require('../db');
 const { ensureExtendedSchema } = require('./schemaUpgrades');
 
 ensureExtendedSchema();
@@ -18,9 +18,9 @@ function resolvePublishingTarget(targetId) {
     const dest = db.prepare('SELECT * FROM telegram_destinations WHERE id = ?').get(destId);
     if (!dest) return null;
 
-    const bot = dest.bot_channel_id
+    const bot = decryptChannelRow(dest.bot_channel_id
       ? db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(dest.bot_channel_id)
-      : db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1").get();
+      : db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1").get());
 
     return {
       id: `tg_dest_${dest.id}`,
@@ -48,11 +48,11 @@ function resolvePublishingTarget(targetId) {
     };
   }
 
-  const ch = db.prepare(`
+  const ch = decryptChannelRow(db.prepare(`
     SELECT * FROM channels
     WHERE id = ? OR platform_id = ? OR username = ?
     LIMIT 1
-  `).get(raw, raw, raw);
+  `).get(raw, raw, raw));
 
   if (!ch) return null;
   return {

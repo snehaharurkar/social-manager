@@ -17,6 +17,7 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { ActivityLogView } from './components/ActivityLogView';
 import { NotificationsView } from './components/NotificationsView';
 import { CopilotDrawer } from './components/CopilotDrawer';
+import { AuthGateModal } from './components/AuthGateModal';
 import { api } from './api';
 import type { DashboardStats, ActivityLog, Channel, Rule, ScheduledPost, CommentItem } from './types';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
@@ -50,6 +51,8 @@ export const App: React.FC = () => {
 
   // Toast / Notification banner from OAuth redirect
   const [notification, setNotification] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
 
   // Load initial data
   const refreshAllData = async () => {
@@ -82,7 +85,34 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    refreshAllData();
+    let active = true;
+    let sessionReady = false;
+    const checkSessionAndBoot = async () => {
+      try {
+        const session = await api.getAuthSession();
+        if (!active) return;
+        if (session.authRequired && !session.authenticated) {
+          setNeedsAdminSetup(Boolean(session.needsSetup));
+          setAuthModalOpen(true);
+          setLoading(false);
+          return;
+        }
+        sessionReady = true;
+        setAuthModalOpen(false);
+        await refreshAllData();
+      } catch {
+        sessionReady = true;
+        await refreshAllData();
+      }
+    };
+
+    checkSessionAndBoot();
+
+    const onAuthRequired = () => {
+      sessionReady = false;
+      setAuthModalOpen(true);
+    };
+    window.addEventListener('sm:auth-required', onAuthRequired);
 
     // Check URL params for OAuth results
     const params = new URLSearchParams(window.location.search);
@@ -121,9 +151,17 @@ export const App: React.FC = () => {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    // Auto-refresh stats every 30 seconds
-    const interval = setInterval(refreshAllData, 30000);
-    return () => clearInterval(interval);
+    // Auto-refresh stats every 30 seconds when authenticated
+    const interval = setInterval(() => {
+      if (sessionReady) {
+        refreshAllData();
+      }
+    }, 30000);
+    return () => {
+      active = false;
+      window.removeEventListener('sm:auth-required', onAuthRequired);
+      clearInterval(interval);
+    };
   }, []);
 
   const unrepliedCount = comments.filter(c => c.replied === 0).length;
@@ -339,6 +377,17 @@ export const App: React.FC = () => {
         onNavigate={(tab) => {
           setCurrentTab(tab);
           setCopilotOpen(false);
+        }}
+      />
+
+      {/* Minimal Phase 0 Session Auth Gate (shown only when authentication is required) */}
+      <AuthGateModal
+        open={authModalOpen}
+        needsSetup={needsAdminSetup}
+        onAuthenticated={() => {
+          setAuthModalOpen(false);
+          setNeedsAdminSetup(false);
+          refreshAllData();
         }}
       />
     </div>

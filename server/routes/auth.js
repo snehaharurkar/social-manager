@@ -1,11 +1,26 @@
 const express = require('express');
 const crypto = require('node:crypto');
 const router = express.Router();
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const { db, getSetting, logActivity, encryptChannelToken } = require('../db');
 const { getYouTubeAuthUrl, exchangeYouTubeCode, getYouTubeChannelsInfo } = require('../services/youtube');
 const { getInstagramAuthUrl, exchangeInstagramCode } = require('../services/instagram');
 const { ensureEmailSchema } = require('../services/emailSchema');
-const { encryptSecret } = require('../services/cryptoVault');
+const { encryptSecret, hasMasterKey } = require('../services/cryptoVault');
+const { isOriginAllowed, createRateLimiter } = require('../middleware/security');
+const {
+  VALID_ROLES,
+  MAX_FAILED_LOGIN_ATTEMPTS,
+  LOCKOUT_MS,
+  ensureAuthSchema,
+  hashPassword,
+  verifyPassword,
+  setSessionCookie,
+  clearSessionCookie,
+  createUserSession,
+  requireAuth,
+  requireRole,
+  isAuthRequired
+} = require('../middleware/auth');
 const {
   getGmailAuthUrl,
   exchangeGmailCode,
@@ -17,14 +32,32 @@ const {
 const { logEmailAudit, syncEmailAccount } = require('../services/emailService');
 
 ensureEmailSchema();
+ensureAuthSchema();
+
+const authAttemptLimiter = createRateLimiter({
+  name: 'auth_attempts',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: () => Number(process.env.RATE_LIMIT_AUTH_MAX || 25)
+});
+
+let runtimeEphemeralOAuthSecret = null;
 
 function getOAuthStateSecret() {
-  let secret = (process.env.OAUTH_STATE_SECRET || getSetting('OAUTH_STATE_SECRET') || '').trim();
-  if (!secret) {
-    secret = crypto.randomBytes(32).toString('hex');
-    setSetting('OAUTH_STATE_SECRET', secret);
+  const configured = (process.env.OAUTH_STATE_SECRET || '').trim();
+  if (configured) return configured;
+
+  if (hasMasterKey()) {
+    const rawKey = (process.env.SOCIALMANAGER_MASTER_KEY || process.env.EMAIL_ENCRYPTION_KEY || '').trim();
+    return crypto.hkdfSync('sha256', Buffer.from(rawKey, 'utf8'), Buffer.from('oauth-state-salt', 'utf8'), Buffer.from('socialmanager-oauth-state-v1', 'utf8'), 32).toString('hex');
   }
-  return secret;
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('OAUTH_STATE_SECRET must be configured in production.');
+  }
+  if (!runtimeEphemeralOAuthSecret) {
+    runtimeEphemeralOAuthSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return runtimeEphemeralOAuthSecret;
 }
 
 function resolveSafeReturnOrigin(req) {
@@ -38,20 +71,168 @@ function resolveSafeReturnOrigin(req) {
   const fallback = (process.env.CLIENT_APP_URL || getSetting('CLIENT_APP_URL') || `${resolveBackendOrigin(req)}`).replace(/\/+$/, '');
 
   if (candidate && /^https?:\/\/[^/]+$/i.test(candidate)) {
-    try {
-      const host = new URL(candidate).hostname.toLowerCase();
-      if (
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host.endsWith('.netlify.app') ||
-        candidate.toLowerCase() === fallback.toLowerCase()
-      ) {
-        return candidate;
-      }
-    } catch {}
+    if (isOriginAllowed(candidate) || candidate.toLowerCase() === fallback.toLowerCase()) {
+      return candidate;
+    }
   }
   return fallback;
 }
+
+// ============================================================================
+// AUTHENTICATION & SESSION MANAGEMENT (Phase 0 Security Foundation)
+// ============================================================================
+router.get('/session', (req, res) => {
+  ensureAuthSchema();
+  const userCount = db.prepare('SELECT COUNT(*) as c FROM auth_users').get().c;
+  res.json({
+    success: true,
+    authenticated: Boolean(req.user),
+    authRequired: isAuthRequired(),
+    needsSetup: userCount === 0,
+    user: req.user || null
+  });
+});
+
+router.post('/setup', authAttemptLimiter, (req, res) => {
+  try {
+    ensureAuthSchema();
+    const userCount = db.prepare('SELECT COUNT(*) as c FROM auth_users').get().c;
+    if (userCount > 0) {
+      return res.status(403).json({ success: false, error: 'Initial administrator account already exists. Please sign in.' });
+    }
+
+    const username = String(req.body?.username || 'admin').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const displayName = String(req.body?.displayName || 'Workspace Administrator').trim();
+
+    if (!/^[a-z0-9_.-]{3,40}$/.test(username)) {
+      return res.status(400).json({ success: false, error: 'Username must be 3-40 alphanumeric/dot/dash/underscore characters.' });
+    }
+    if (password.length < 10) {
+      return res.status(400).json({ success: false, error: 'Password must be at least 10 characters.' });
+    }
+
+    const userId = `usr_${crypto.randomBytes(8).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO auth_users (id, username, display_name, role, workspace_id, password_hash, status)
+      VALUES (?, ?, ?, 'admin', 'ws_default', ?, 'active')
+    `).run(userId, username, displayName, hashPassword(password));
+
+    const user = db.prepare('SELECT id, username, display_name, role, workspace_id FROM auth_users WHERE id = ?').get(userId);
+    const { token } = createUserSession(user, req);
+    setSessionCookie(res, token, req);
+
+    res.status(201).json({
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.display_name,
+        role: user.role,
+        workspaceId: user.workspace_id
+      }
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/login', authAttemptLimiter, (req, res) => {
+  try {
+    ensureAuthSchema();
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+
+    if (!username || !password) {
+      return res.status(400).json({ success: false, error: 'Username and password are required.' });
+    }
+
+    const user = db.prepare('SELECT * FROM auth_users WHERE username = ?').get(username);
+    if (!user || user.status !== 'active') {
+      return res.status(401).json({ success: false, error: 'Invalid credentials.' });
+    }
+
+    if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+      return res.status(423).json({ success: false, error: 'Account temporarily locked due to repeated failed attempts. Try again later.' });
+    }
+
+    if (!verifyPassword(password, user.password_hash)) {
+      const nextAttempts = (user.failed_attempts || 0) + 1;
+      const lockedUntil = nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS
+        ? new Date(Date.now() + LOCKOUT_MS).toISOString()
+        : null;
+      db.prepare('UPDATE auth_users SET failed_attempts = ?, locked_until = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        .run(nextAttempts, lockedUntil, user.id);
+      return res.status(401).json({ success: false, error: 'Invalid credentials.' });
+    }
+
+    db.prepare('UPDATE auth_users SET failed_attempts = 0, locked_until = NULL, last_login_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(user.id);
+
+    const { token } = createUserSession(user, req);
+    setSessionCookie(res, token, req);
+
+    res.json({
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.display_name,
+        role: user.role,
+        workspaceId: user.workspace_id
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/logout', (req, res) => {
+  if (req.user?.sessionId) {
+    try {
+      db.prepare('UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?').run(req.user.sessionId);
+    } catch {}
+  }
+  clearSessionCookie(res, req);
+  res.json({ success: true });
+});
+
+router.get('/users', requireAuth, requireRole('admin'), (req, res) => {
+  const users = db.prepare('SELECT id, username, display_name, role, workspace_id, status, last_login_at, created_at FROM auth_users ORDER BY created_at ASC').all();
+  res.json({ success: true, users });
+});
+
+router.post('/users', requireAuth, requireRole('admin'), (req, res) => {
+  try {
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const displayName = String(req.body?.displayName || username).trim();
+    const role = String(req.body?.role || 'operator').trim().toLowerCase();
+
+    if (!/^[a-z0-9_.-]{3,40}$/.test(username)) {
+      return res.status(400).json({ success: false, error: 'Invalid username format.' });
+    }
+    if (!VALID_ROLES.has(role)) {
+      return res.status(400).json({ success: false, error: 'Role must be admin, operator, or viewer.' });
+    }
+    if (password.length < 10) {
+      return res.status(400).json({ success: false, error: 'Password must be at least 10 characters.' });
+    }
+
+    const userId = `usr_${crypto.randomBytes(8).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO auth_users (id, username, display_name, role, workspace_id, password_hash, status)
+      VALUES (?, ?, ?, ?, 'ws_default', ?, 'active')
+    `).run(userId, username, displayName, role, hashPassword(password));
+
+    const created = db.prepare('SELECT id, username, display_name, role, workspace_id, status, created_at FROM auth_users WHERE id = ?').get(userId);
+    res.status(201).json({ success: true, user: created });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
 
 function createSignedOAuthState({ provider, redirectUri, returnOrigin, accountId = null }) {
   const now = Date.now();
@@ -76,7 +257,7 @@ function consumeSignedOAuthState(rawState, expectedProvider) {
     throw new Error('Missing or malformed OAuth state parameter.');
   }
   const [payloadB64, sigHex] = rawState.split('.');
-  if (!payloadB64 || !sigHex) {
+  if (!payloadB64 || !sigHex || !/^[0-9a-f]{64}$/i.test(sigHex)) {
     throw new Error('Malformed OAuth state signature.');
   }
 
@@ -114,33 +295,47 @@ function consumeSignedOAuthState(rawState, expectedProvider) {
   };
 }
 
-// YouTube OAuth entrypoint
+// YouTube OAuth entrypoint (CSRF-signed HMAC+nonce state)
 router.get('/youtube', (req, res) => {
+  const returnOrigin = resolveSafeReturnOrigin(req);
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/auth/youtube/callback`;
-    const url = getYouTubeAuthUrl(redirectUri, 'yt_auth');
+    const redirectUri = `${resolveBackendOrigin(req)}/api/auth/youtube/callback`;
+    const state = createSignedOAuthState({
+      provider: 'youtube_oauth',
+      redirectUri,
+      returnOrigin
+    });
+    const url = getYouTubeAuthUrl(redirectUri, state);
     res.redirect(url);
   } catch (err) {
-    res.status(400).send(`YouTube OAuth Error: ${err.message}. Please configure GOOGLE_CLIENT_ID in Settings.`);
+    res.status(400).json({ success: false, error: `YouTube OAuth Error: ${err.message}. Please configure GOOGLE_CLIENT_ID in Settings.` });
   }
 });
 
 // YouTube OAuth Callback
 router.get('/youtube/callback', async (req, res) => {
-  const { code, error } = req.query;
-  const clientAppUrl = getSetting('CLIENT_APP_URL') || 'http://localhost:5000';
+  const { code, error, state } = req.query;
+  let returnOrigin = resolveSafeReturnOrigin(req);
+
+  let stateData;
+  try {
+    stateData = consumeSignedOAuthState(String(state || ''), 'youtube_oauth');
+    if (stateData.returnOrigin) returnOrigin = stateData.returnOrigin;
+  } catch (stateErr) {
+    return res.status(403).json({ success: false, error: stateErr.message });
+  }
 
   if (error) {
-    return res.redirect(`${clientAppUrl}/?error=${encodeURIComponent(error)}`);
+    return res.redirect(`${returnOrigin}/?error=${encodeURIComponent(String(error))}`);
   }
 
   if (!code) {
-    return res.redirect(`${clientAppUrl}/?error=no_code_provided`);
+    return res.redirect(`${returnOrigin}/?error=no_code_provided`);
   }
 
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/auth/youtube/callback`;
-    const tokens = await exchangeYouTubeCode(code, redirectUri);
+    const redirectUri = stateData.redirectUri || `${resolveBackendOrigin(req)}/api/auth/youtube/callback`;
+    const tokens = await exchangeYouTubeCode(String(code), redirectUri);
     const ytChannels = await getYouTubeChannelsInfo(tokens.accessToken);
 
     const stmt = db.prepare(`
@@ -169,8 +364,8 @@ router.get('/youtube/callback', async (req, res) => {
         null,
         channelInfo.customUrl,
         channelInfo.avatarUrl,
-        tokens.accessToken,
-        tokens.refreshToken || null,
+        encryptChannelToken(tokens.accessToken),
+        tokens.refreshToken ? encryptChannelToken(tokens.refreshToken) : null,
         tokens.expiresAt,
         JSON.stringify(channelInfo)
       );
@@ -180,47 +375,63 @@ router.get('/youtube/callback', async (req, res) => {
     const connectedSummary = ytChannels.length > 1
       ? `${ytChannels.length} channels`
       : ytChannels[0].title;
-    res.redirect(`${clientAppUrl}/channels?connected=youtube&count=${ytChannels.length}&name=${encodeURIComponent(connectedSummary)}`);
+    res.redirect(`${returnOrigin}/channels?connected=youtube&count=${ytChannels.length}&name=${encodeURIComponent(connectedSummary)}`);
   } catch (err) {
-    console.error('[YouTube OAuth Callback Error]:', err);
-    res.redirect(`${clientAppUrl}/channels?error=${encodeURIComponent(err.message)}`);
+    console.error('[YouTube OAuth Callback Error]:', err.message);
+    res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent(err.message)}`);
   }
 });
 
-// Instagram OAuth entrypoint
+// Instagram OAuth entrypoint (CSRF-signed HMAC+nonce state)
 router.get('/instagram', (req, res) => {
+  const returnOrigin = resolveSafeReturnOrigin(req);
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/auth/instagram/callback`;
-    const url = getInstagramAuthUrl(redirectUri, 'ig_auth');
+    const redirectUri = `${resolveBackendOrigin(req)}/api/auth/instagram/callback`;
+    const state = createSignedOAuthState({
+      provider: 'instagram_oauth',
+      redirectUri,
+      returnOrigin
+    });
+    const url = getInstagramAuthUrl(redirectUri, state);
     res.redirect(url);
   } catch (err) {
-    res.status(400).send(`Instagram OAuth Error: ${err.message}. Please configure META_APP_ID in Settings.`);
+    res.status(400).json({ success: false, error: `Instagram OAuth Error: ${err.message}. Please configure META_APP_ID in Settings.` });
   }
 });
 
 // Instagram OAuth Callback
 router.get('/instagram/callback', async (req, res) => {
-  const { code, error, error_description } = req.query;
-  const clientAppUrl = getSetting('CLIENT_APP_URL') || 'http://localhost:5000';
+  const { code, error, error_description, state } = req.query;
+  let returnOrigin = resolveSafeReturnOrigin(req);
+
+  let stateData;
+  try {
+    stateData = consumeSignedOAuthState(String(state || ''), 'instagram_oauth');
+    if (stateData.returnOrigin) returnOrigin = stateData.returnOrigin;
+  } catch (stateErr) {
+    return res.status(403).json({ success: false, error: stateErr.message });
+  }
 
   if (error) {
-    return res.redirect(`${clientAppUrl}/channels?error=${encodeURIComponent(error_description || error)}`);
+    return res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent(String(error_description || error))}`);
   }
 
   if (!code) {
-    return res.redirect(`${clientAppUrl}/channels?error=no_code_provided`);
+    return res.redirect(`${returnOrigin}/channels?error=no_code_provided`);
   }
 
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/auth/instagram/callback`;
-    const { accessToken, expiresAt, accounts } = await exchangeInstagramCode(code, redirectUri);
+    const redirectUri = stateData.redirectUri || `${resolveBackendOrigin(req)}/api/auth/instagram/callback`;
+    const { accessToken, expiresAt, accounts } = await exchangeInstagramCode(String(code), redirectUri);
 
     if (accounts.length === 0) {
-      return res.redirect(`${clientAppUrl}/channels?error=${encodeURIComponent('No Instagram Business/Creator account found linked to your Facebook account')}`);
+      return res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent('No Instagram Business/Creator account found linked to your Facebook account')}`);
     }
 
     for (const acc of accounts) {
       const channelId = `ig_${acc.igUserId}`;
+      const cleanAccMeta = { ...acc };
+      delete cleanAccMeta.pageAccessToken;
       db.prepare(`
         INSERT INTO channels (
           id, platform, platform_id, display_name, custom_label, username, avatar_url,
@@ -242,18 +453,18 @@ router.get('/instagram/callback', async (req, res) => {
         null,
         `@${acc.username}`,
         acc.avatarUrl,
-        acc.pageAccessToken || accessToken,
+        encryptChannelToken(acc.pageAccessToken || accessToken),
         expiresAt,
-        JSON.stringify(acc)
+        JSON.stringify(cleanAccMeta)
       );
 
       logActivity('instagram', 'channel_connect', 'success', `Connected Instagram account @${acc.username}`);
     }
 
-    res.redirect(`${clientAppUrl}/channels?connected=instagram&count=${accounts.length}`);
+    res.redirect(`${returnOrigin}/channels?connected=instagram&count=${accounts.length}`);
   } catch (err) {
-    console.error('[Instagram OAuth Callback Error]:', err);
-    res.redirect(`${clientAppUrl}/channels?error=${encodeURIComponent(err.message)}`);
+    console.error('[Instagram OAuth Callback Error]:', err.message);
+    res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent(err.message)}`);
   }
 });
 
@@ -283,17 +494,13 @@ router.get('/gmail/callback', async (req, res) => {
   const { code, error, error_description, state } = req.query;
   let returnOrigin = resolveSafeReturnOrigin(req);
 
-  // Consume & verify signed CSRF state first whenever present so returnOrigin & exact redirectUri match
+  // Consume & verify signed CSRF state strictly before processing callback
   let stateData = null;
-  if (state) {
-    try {
-      stateData = consumeSignedOAuthState(String(state), 'gmail_oauth');
-      if (stateData.returnOrigin) returnOrigin = stateData.returnOrigin;
-    } catch (stateErr) {
-      return res.redirect(`${returnOrigin}/?tab=email&emailTab=settings&error=${encodeURIComponent(stateErr.message)}`);
-    }
-  } else if (!error) {
-    return res.redirect(`${returnOrigin}/?tab=email&emailTab=settings&error=${encodeURIComponent('Missing OAuth CSRF state parameter.')}`);
+  try {
+    stateData = consumeSignedOAuthState(String(state || ''), 'gmail_oauth');
+    if (stateData.returnOrigin) returnOrigin = stateData.returnOrigin;
+  } catch (stateErr) {
+    return res.status(403).json({ success: false, error: stateErr.message });
   }
 
   if (error) {
@@ -371,27 +578,42 @@ router.get('/gmail/callback', async (req, res) => {
 });
 
 // ============================================================================
-// MICROSOFT / OUTLOOK OAUTH ENTRYPOINT & MULTI-ACCOUNT CALLBACK
+// MICROSOFT / OUTLOOK OAUTH ENTRYPOINT & MULTI-ACCOUNT CALLBACK (CSRF-SIGNED STATE)
 // ============================================================================
 router.get('/outlook', (req, res) => {
+  const returnOrigin = resolveSafeReturnOrigin(req);
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/auth/outlook/callback`;
-    const url = getMicrosoftAuthUrl(redirectUri, 'ms_auth');
+    const redirectUri = `${resolveBackendOrigin(req)}/api/auth/outlook/callback`;
+    const state = createSignedOAuthState({
+      provider: 'outlook_oauth',
+      redirectUri,
+      returnOrigin
+    });
+    const url = getMicrosoftAuthUrl(redirectUri, state);
     res.redirect(url);
   } catch (err) {
-    res.status(400).send(`Outlook OAuth Error: ${err.message}`);
+    res.status(400).json({ success: false, error: `Outlook OAuth Error: ${err.message}` });
   }
 });
 
 router.get('/outlook/callback', async (req, res) => {
-  const { code, error, error_description } = req.query;
-  const clientAppUrl = getSetting('CLIENT_APP_URL') || 'http://localhost:5000';
-  if (error) return res.redirect(`${clientAppUrl}/?error=${encodeURIComponent(error_description || error)}`);
-  if (!code) return res.redirect(`${clientAppUrl}/?error=no_code_provided`);
+  const { code, error, error_description, state } = req.query;
+  let returnOrigin = resolveSafeReturnOrigin(req);
+
+  let stateData;
+  try {
+    stateData = consumeSignedOAuthState(String(state || ''), 'outlook_oauth');
+    if (stateData.returnOrigin) returnOrigin = stateData.returnOrigin;
+  } catch (stateErr) {
+    return res.status(403).json({ success: false, error: stateErr.message });
+  }
+
+  if (error) return res.redirect(`${returnOrigin}/?error=${encodeURIComponent(String(error_description || error))}`);
+  if (!code) return res.redirect(`${returnOrigin}/?error=no_code_provided`);
 
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/auth/outlook/callback`;
-    const tokens = await exchangeMicrosoftCode(code, redirectUri);
+    const redirectUri = stateData.redirectUri || `${resolveBackendOrigin(req)}/api/auth/outlook/callback`;
+    const tokens = await exchangeMicrosoftCode(String(code), redirectUri);
     const accountId = `em_outlook_${crypto.createHash('md5').update(tokens.email).digest('hex').slice(0, 12)}`;
     const existingCount = db.prepare('SELECT COUNT(*) as c FROM email_accounts').get().c;
 
@@ -426,10 +648,10 @@ router.get('/outlook/callback', async (req, res) => {
 
     logActivity('email', 'outlook_connect', 'success', `Connected Outlook account ${tokens.email}`);
     logEmailAudit(accountId, 'user', 'oauth_connected', 'email_account', accountId, `Connected Outlook (${tokens.email})`, 'success');
-    res.redirect(`${clientAppUrl}/?connected=outlook&name=${encodeURIComponent(tokens.email)}`);
+    res.redirect(`${returnOrigin}/?connected=outlook&name=${encodeURIComponent(tokens.email)}`);
   } catch (err) {
-    console.error('[Outlook OAuth Callback Error]:', err);
-    res.redirect(`${clientAppUrl}/?error=${encodeURIComponent(err.message)}`);
+    console.error('[Outlook OAuth Callback Error]:', err.message);
+    res.redirect(`${returnOrigin}/?error=${encodeURIComponent(err.message)}`);
   }
 });
 

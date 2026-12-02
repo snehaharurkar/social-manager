@@ -1,6 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { db, getSetting, setSetting, logActivity } = require('../db');
+const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/cryptoVault');
+const { verifyMetaHmacSignature, registerWebhookEvent, computeBodyHash } = require('../middleware/webhookSecurity');
 const { ensureWhatsAppSchema } = require('../services/whatsappSchema');
 const {
   formatPhoneNumber,
@@ -141,11 +143,39 @@ router.get('/webhook', (req, res) => {
 router.post('/webhook', async (req, res) => {
   try {
     const body = req.body;
+    const entries = Array.isArray(body?.entry) ? body.entry : [];
+
+    // Gather candidate App Secrets across matched accounts & global settings
+    const secretSet = new Set(
+      [
+        getSetting('META_APP_SECRET'),
+        getSetting('WHATSAPP_APP_SECRET'),
+        process.env.META_APP_SECRET,
+        process.env.WHATSAPP_APP_SECRET
+      ].filter(Boolean)
+    );
+    for (const entry of entries) {
+      for (const ch of (Array.isArray(entry.changes) ? entry.changes : [])) {
+        const pid = ch?.value?.metadata?.phone_number_id || '';
+        const acct = pid ? resolveWhatsAppAccount(null, pid) : null;
+        if (acct?.appSecret) secretSet.add(acct.appSecret);
+      }
+    }
+
+    const sigCheck = verifyMetaHmacSignature(req, Array.from(secretSet));
+    if (!sigCheck.valid) {
+      console.warn('[WhatsApp Webhook Signature Rejected]:', sigCheck.reason);
+      return res.status(sigCheck.status || 401).json({ success: false, error: sigCheck.reason });
+    }
+
     if (body?.object !== 'whatsapp_business_account') {
       return res.sendStatus(404);
     }
 
-    const entries = Array.isArray(body.entry) ? body.entry : [];
+    // Replay check when payload carries explicit message/status IDs or raw body hash
+    let anyFresh = false;
+    let totalEvents = 0;
+
     for (const entry of entries) {
       const changes = Array.isArray(entry.changes) ? entry.changes : [];
       for (const ch of changes) {
@@ -153,19 +183,13 @@ router.post('/webhook', async (req, res) => {
         const phoneNumberId = value.metadata?.phone_number_id || '';
         const matchedAccount = resolveWhatsAppAccount(null, phoneNumberId);
 
-        // Verify Meta X-Hub-Signature-256 whenever App Secret is configured for this account
-        if (matchedAccount?.appSecret && req.rawBody) {
-          const sig = req.headers['x-hub-signature-256'];
-          const sigCheck = verifyWebhookSignature(req.rawBody, sig, matchedAccount);
-          if (sigCheck.checked && !sigCheck.valid) {
-            console.warn('[WhatsApp Webhook Signature Rejected]:', sigCheck.reason);
-            return res.status(401).json({ error: sigCheck.reason });
-          }
-        }
-
         // Delivery / Read / Failed status updates
         const statuses = Array.isArray(value.statuses) ? value.statuses : [];
         for (const st of statuses) {
+          totalEvents++;
+          const stKey = st.id ? `wa_st_${st.id}_${st.status || ''}` : `wa_st_${computeBodyHash(null, st)}`;
+          if (!registerWebhookEvent('whatsapp_status', stKey)) continue;
+          anyFresh = true;
           handleWhatsAppStatusWebhook(st, matchedAccount);
         }
 
@@ -177,6 +201,10 @@ router.post('/webhook', async (req, res) => {
 
         const messages = Array.isArray(value.messages) ? value.messages : [];
         for (const msg of messages) {
+          totalEvents++;
+          const msgKey = msg.id ? `wa_msg_${msg.id}` : `wa_msg_${computeBodyHash(null, msg)}`;
+          if (!registerWebhookEvent('whatsapp_msg', msgKey)) continue;
+          anyFresh = true;
           const from = msg.from;
           const senderName = contactsMap.get(from) || '';
           let text = '';
@@ -224,6 +252,18 @@ router.post('/webhook', async (req, res) => {
           });
         }
       }
+    }
+
+    if (totalEvents === 0) {
+      const rawOk = registerWebhookEvent('whatsapp_body', computeBodyHash(req.rawBody, body));
+      if (!rawOk) {
+        return res.status(200).json({ received: true, duplicate: true });
+      }
+      anyFresh = true;
+    }
+
+    if (!anyFresh) {
+      return res.status(200).json({ received: true, duplicate: true });
     }
 
     res.status(200).send('EVENT_RECEIVED');
@@ -743,7 +783,7 @@ router.post('/settings', (req, res) => {
   try {
     const settings = req.body || {};
     for (const [key, val] of Object.entries(settings)) {
-      if (key === 'WHATSAPP_ACCESS_TOKEN' && String(val || '').includes('••••')) continue;
+      if (PROTECTED_SYSTEM_SETTINGS.has(key) || isMaskedPlaceholder(val)) continue;
       setSetting(key, val);
     }
     logActivity('whatsapp', 'settings_update', 'success', 'Updated WhatsApp global settings');

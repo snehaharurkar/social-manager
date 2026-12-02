@@ -76,6 +76,52 @@ export async function safeJson(res: Response, defaultErrMsg: string = 'Request f
   }
 }
 
+let fetchInterceptorInstalled = false;
+export function installAuthFetchInterceptor() {
+  if (fetchInterceptorInstalled || typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  fetchInterceptorInstalled = true;
+  const origFetch = window.fetch.bind(window);
+
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+    const apiBase = getApiBase();
+    const isApiCall = urlStr.startsWith('/api/') || urlStr.startsWith(apiBase);
+
+    if (!isApiCall) {
+      return origFetch(input, init);
+    }
+
+    const nextInit: RequestInit = {
+      ...init,
+      credentials: init?.credentials || 'include'
+    };
+
+    const storedToken = localStorage.getItem('sm_auth_token');
+    if (storedToken) {
+      const headers = new Headers(nextInit.headers || (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${storedToken}`);
+      }
+      nextInit.headers = headers;
+    }
+
+    const response = await origFetch(input, nextInit);
+    if (
+      response.status === 401 &&
+      !urlStr.includes('/auth/login') &&
+      !urlStr.includes('/auth/setup') &&
+      !urlStr.includes('/auth/session')
+    ) {
+      window.dispatchEvent(new CustomEvent('sm:auth-required'));
+    }
+    return response;
+  };
+}
+
+if (typeof window !== 'undefined') {
+  installAuthFetchInterceptor();
+}
+
 export const api = {
   // Stats & Dashboard
   async getStats(): Promise<{ stats: DashboardStats; recentLogs: ActivityLog[] }> {
@@ -2428,5 +2474,35 @@ export const api = {
     const res = await fetch(`${getApiBase()}/whatsapp/analytics?accountId=${encodeURIComponent(accountId)}&days=${days}`);
     const data = await safeJson(res, 'Failed to fetch WhatsApp analytics');
     return data.analytics;
+  },
+
+  // Phase 0 Session & Authentication
+  async getAuthSession(): Promise<{ authenticated: boolean; authRequired: boolean; needsSetup: boolean; user: any }> {
+    const res = await fetch(`${getApiBase()}/auth/session`);
+    return await safeJson(res, 'Failed to verify session');
+  },
+  async setupAdmin(payload: { username: string; password: string; displayName?: string }): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to initialize admin');
+    if (data?.token) localStorage.setItem('sm_auth_token', data.token);
+    return data;
+  },
+  async login(payload: { username: string; password: string }): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Sign in failed');
+    if (data?.token) localStorage.setItem('sm_auth_token', data.token);
+    return data;
+  },
+  async logout(): Promise<void> {
+    localStorage.removeItem('sm_auth_token');
+    await fetch(`${getApiBase()}/auth/logout`, { method: 'POST' }).catch(() => {});
   }
 };

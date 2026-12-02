@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { db, logActivity } = require('../db');
+const { db, logActivity, decryptChannelRow } = require('../db');
 const { replyToYouTubeComment } = require('../services/youtube');
 const { replyToInstagramComment } = require('../services/instagram');
 
@@ -47,7 +47,7 @@ router.post('/:id/reply', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Comment not found' });
     }
 
-    const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(comment.channel_id);
+    const channel = decryptChannelRow(db.prepare('SELECT * FROM channels WHERE id = ?').get(comment.channel_id));
     if (!channel) {
       return res.status(404).json({ success: false, error: 'Channel not found' });
     }

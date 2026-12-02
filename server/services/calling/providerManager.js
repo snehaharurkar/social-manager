@@ -2,6 +2,7 @@ const VapiProvider = require('./vapiProvider');
 const RetellProvider = require('./retellProvider');
 const OmniDimensionProvider = require('./omniDimensionProvider');
 const { db, getSetting, setSetting, logActivity } = require('../../db');
+const { isMaskedPlaceholder } = require('../cryptoVault');
 const { formatPhoneNumber, isNumberSuppressed } = require('../vapi');
 
 class ProviderManager {
@@ -122,15 +123,15 @@ class ProviderManager {
     }
 
     if (id === 'vapi') {
-      if (config.apiKey !== undefined) setSetting('VAPI_API_KEY', config.apiKey);
+      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) setSetting('VAPI_API_KEY', config.apiKey);
       if (config.assistantId !== undefined) setSetting('VAPI_ASSISTANT_ID', config.assistantId);
       if (config.phoneNumberId !== undefined) setSetting('VAPI_PHONE_NUMBER_ID', config.phoneNumberId);
     } else if (id === 'retell') {
-      if (config.apiKey !== undefined) setSetting('RETELL_API_KEY', config.apiKey);
+      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) setSetting('RETELL_API_KEY', config.apiKey);
       if (config.agentId !== undefined) setSetting('RETELL_AGENT_ID', config.agentId);
       if (config.phoneNumber !== undefined) setSetting('RETELL_PHONE_NUMBER', config.phoneNumber);
     } else if (id === 'omnidimension') {
-      if (config.apiKey !== undefined) setSetting('OMNIDIMENSION_API_KEY', config.apiKey);
+      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) setSetting('OMNIDIMENSION_API_KEY', config.apiKey);
       if (config.agentId !== undefined) setSetting('OMNIDIMENSION_AGENT_ID', config.agentId);
       if (config.phoneNumber !== undefined) setSetting('OMNIDIMENSION_PHONE_NUMBER', config.phoneNumber);
       if (config.baseUrl !== undefined) setSetting('OMNIDIMENSION_BASE_URL', config.baseUrl);

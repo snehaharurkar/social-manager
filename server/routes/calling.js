@@ -4,6 +4,8 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { db, getSetting, setSetting, logActivity, createNotification } = require('../db');
+const { maskSecret, isMaskedPlaceholder } = require('../services/cryptoVault');
+const { verifyCallingWebhookRequest } = require('../middleware/webhookSecurity');
 const {
   formatPhoneNumber,
   isNumberSuppressed,
@@ -764,13 +766,16 @@ router.get('/settings', (req, res) => {
       ACTIVE_CALLING_PROVIDER: providerManager.getActiveProviderId(),
       CALLING_MODE: getSetting('CALLING_MODE') || 'live',
       CALLING_PROVIDER: getSetting('CALLING_PROVIDER') || 'vapi',
-      VAPI_API_KEY: getSetting('VAPI_API_KEY') || '',
+      VAPI_API_KEY: maskSecret(getSetting('VAPI_API_KEY')),
+      hasVapiApiKey: Boolean(getSetting('VAPI_API_KEY')),
       VAPI_PHONE_NUMBER_ID: getSetting('VAPI_PHONE_NUMBER_ID') || '',
       VAPI_ASSISTANT_ID: getSetting('VAPI_ASSISTANT_ID') || '',
-      RETELL_API_KEY: getSetting('RETELL_API_KEY') || '',
+      RETELL_API_KEY: maskSecret(getSetting('RETELL_API_KEY')),
+      hasRetellApiKey: Boolean(getSetting('RETELL_API_KEY')),
       RETELL_AGENT_ID: getSetting('RETELL_AGENT_ID') || '',
       RETELL_PHONE_NUMBER: getSetting('RETELL_PHONE_NUMBER') || '',
-      OMNIDIMENSION_API_KEY: getSetting('OMNIDIMENSION_API_KEY') || '',
+      OMNIDIMENSION_API_KEY: maskSecret(getSetting('OMNIDIMENSION_API_KEY')),
+      hasOmniDimensionApiKey: Boolean(getSetting('OMNIDIMENSION_API_KEY')),
       OMNIDIMENSION_AGENT_ID: getSetting('OMNIDIMENSION_AGENT_ID') || '',
       OMNIDIMENSION_PHONE_NUMBER: getSetting('OMNIDIMENSION_PHONE_NUMBER') || '',
       OMNIDIMENSION_BASE_URL: getSetting('OMNIDIMENSION_BASE_URL') || 'https://omnidim.io/api/v1',
@@ -796,7 +801,8 @@ router.get('/settings', (req, res) => {
       CALLING_TIMEZONE: getSetting('CALLING_TIMEZONE') || 'Asia/Kolkata',
       CALLING_RECORDING_ENABLED: getSetting('CALLING_RECORDING_ENABLED') || '1',
       TWILIO_ACCOUNT_SID: getSetting('TWILIO_ACCOUNT_SID') || '',
-      TWILIO_AUTH_TOKEN: getSetting('TWILIO_AUTH_TOKEN') || '',
+      TWILIO_AUTH_TOKEN: maskSecret(getSetting('TWILIO_AUTH_TOKEN')),
+      hasTwilioAuthToken: Boolean(getSetting('TWILIO_AUTH_TOKEN')),
       TWILIO_PHONE_NUMBER: getSetting('TWILIO_PHONE_NUMBER') || ''
     };
 
@@ -808,8 +814,9 @@ router.get('/settings', (req, res) => {
 
 router.post('/settings', (req, res) => {
   try {
-    const newSettings = req.body;
+    const newSettings = req.body || {};
     for (const [k, v] of Object.entries(newSettings)) {
+      if (isMaskedPlaceholder(v) || k.startsWith('has')) continue;
       if (typeof v === 'string' || typeof v === 'number') {
         setSetting(k, String(v));
       }
@@ -827,7 +834,14 @@ router.post('/settings', (req, res) => {
 // ----------------------------------------------------
 const handleProviderWebhook = (providerId) => async (req, res) => {
   try {
-    console.log(`[${providerId.toUpperCase()} Webhook Received] Payload keys:`, Object.keys(req.body || {}));
+    const verification = verifyCallingWebhookRequest(req, providerId);
+    if (!verification.valid) {
+      return res.status(verification.status || 401).json({ success: false, error: verification.reason });
+    }
+    if (verification.isDuplicate) {
+      return res.status(200).json({ received: true, duplicate: true });
+    }
+    console.log(`[${String(providerId).toUpperCase()} Webhook Received] Payload keys:`, Object.keys(req.body || {}));
     const result = await providerManager.processWebhook(providerId, req.body, req.headers);
     res.status(200).json(result);
   } catch (err) {

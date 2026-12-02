@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { db, getSetting, setSetting, logActivity, logAutomationExecution, createNotification } = require('../db');
+const { db, getSetting, setSetting, logActivity, logAutomationExecution, createNotification, decryptChannelRow } = require('../db');
 const { ensureExtendedSchema } = require('./schemaUpgrades');
 const { generateTelegramChatReply } = require('./ai');
 
@@ -16,18 +16,18 @@ function resolveBotChannelRow({ botChannelId = null, destinationId = null } = {}
     const cleanDestId = String(destinationId).replace(/^tg_dest_/, '');
     const dest = db.prepare('SELECT * FROM telegram_destinations WHERE id = ?').get(Number(cleanDestId));
     if (dest && dest.bot_channel_id) {
-      const bot = db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(dest.bot_channel_id);
+      const bot = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(dest.bot_channel_id));
       if (bot) return { bot, dest };
     }
     if (dest) return { bot: null, dest };
   }
 
   if (botChannelId) {
-    const bot = db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(String(botChannelId));
+    const bot = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(String(botChannelId)));
     if (bot) return { bot, dest: null };
   }
 
-  const fallbackBot = db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1").get();
+  const fallbackBot = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1").get());
   return { bot: fallbackBot || null, dest: null };
 }
 
@@ -943,7 +943,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
 
   const botKey = botChannelId ? String(botChannelId) : '';
   const botRow = botKey
-    ? db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(botKey)
+    ? decryptChannelRow(db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(botKey))
     : resolveBotChannelRow().bot;
   const effectiveBotKey = botKey || (botRow ? String(botRow.id) : '');
   const botToken = botRow?.access_token || null;
@@ -1321,7 +1321,7 @@ function startBotPolling(botRow) {
       try {
         let token = botRow.access_token;
         if (botKey !== 'legacy') {
-          const fresh = db.prepare("SELECT access_token, status FROM channels WHERE id = ? AND platform = 'telegram'").get(botKey);
+          const fresh = decryptChannelRow(db.prepare("SELECT access_token, status FROM channels WHERE id = ? AND platform = 'telegram'").get(botKey));
           if (!fresh || fresh.status !== 'active' || !fresh.access_token) {
             break;
           }
@@ -1375,7 +1375,7 @@ function stopBotPolling(botChannelId) {
 
 // Start independent polling loops for ALL active Telegram bots (or legacy token)
 async function startTelegramPolling() {
-  const tgBots = db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active'").all();
+  const tgBots = db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active'").all().map(decryptChannelRow);
   if (tgBots.length > 0) {
     for (const bot of tgBots) {
       startBotPolling(bot);

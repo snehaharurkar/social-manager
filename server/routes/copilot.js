@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db, getSetting } = require('../db');
 const { polishReplyWithAi } = require('../services/ai');
+const { detectPromptInjection, wrapUntrustedData, guardAiOutput } = require('../services/promptGuard');
 
 // POST /api/copilot/chat - Grounded AI Copilot assistant
 router.post('/chat', async (req, res) => {
@@ -9,6 +10,16 @@ router.post('/chat', async (req, res) => {
     const { prompt, history = [] } = req.body;
     if (!prompt || !prompt.trim()) {
       return res.status(400).json({ success: false, error: 'User prompt is required' });
+    }
+
+    const injectionCheck = detectPromptInjection(prompt);
+    if (injectionCheck.severity === 'high') {
+      return res.json({
+        success: true,
+        blocked: true,
+        securityAlert: injectionCheck.reasons,
+        reply: 'Security Policy: I detected a prompt-override or credential-exfiltration pattern and refused that request. Please ask a standard SocialManager operations question instead.'
+      });
     }
 
     const q = prompt.trim().toLowerCase();
@@ -47,7 +58,7 @@ If the user asks to perform an action, explain clearly what needs to be confirme
 
 ${systemContext}
 
-User Query: "${prompt}"`;
+${wrapUntrustedData('copilot_query', prompt)}`;
 
       try {
         reply = await polishReplyWithAi(prompt, '', copilotPrompt);
@@ -55,6 +66,8 @@ User Query: "${prompt}"`;
         console.warn('Copilot LLM generation error, falling back to deterministic answer:', err.message);
       }
     }
+
+    reply = guardAiOutput(reply);
 
     if (!reply) {
       // Deterministic reasoning engine

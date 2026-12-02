@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const { db, getSetting, setSetting, logActivity, encryptChannelToken, decryptChannelRow } = require('../db');
 const { runFullSync } = require('../services/scheduler');
 const { getUplikaInstagramAccounts } = require('../services/uplika');
 const { verifyTelegramBot, verifyTelegramChannel, startBotPolling, stopBotPolling } = require('../services/telegram');
@@ -33,6 +33,7 @@ router.get('/', (req, res) => {
     const formatted = channels.map(c => {
       let meta = {};
       try { meta = JSON.parse(c.metadata || '{}'); } catch {}
+      if (meta && meta.apiKey) delete meta.apiKey;
       return {
         ...c,
         display_name: c.custom_label || c.display_name,
@@ -63,6 +64,7 @@ router.get('/:id', (req, res) => {
 
     let meta = {};
     try { meta = JSON.parse(channel.metadata || '{}'); } catch {}
+    if (meta && meta.apiKey) delete meta.apiKey;
 
     res.json({
       success: true,
@@ -131,7 +133,7 @@ router.put('/:id', (req, res) => {
 
     let finalToken = channel.access_token;
     if (access_token && !access_token.includes('••••')) {
-      finalToken = access_token.trim();
+      finalToken = encryptChannelToken(access_token.trim());
     }
 
     db.prepare(`
@@ -188,10 +190,11 @@ router.put('/:id', (req, res) => {
 // Live test a specific connected account (never fakes success)
 router.post('/:id/test', async (req, res) => {
   const { id } = req.params;
-  const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
-  if (!channel) {
+  const rawChannel = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
+  if (!rawChannel) {
     return res.status(404).json({ success: false, error: 'Account not found' });
   }
+  const channel = decryptChannelRow(rawChannel);
 
   let meta = {};
   try { meta = JSON.parse(channel.metadata || '{}'); } catch {}
@@ -204,7 +207,7 @@ router.post('/:id/test', async (req, res) => {
         const refreshed = await refreshYouTubeAccessToken(channel.refresh_token);
         token = refreshed.accessToken;
         db.prepare('UPDATE channels SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(refreshed.accessToken, refreshed.expiresAt, id);
+          .run(encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, id);
       }
       const ytRes = await fetch(
         `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&id=${encodeURIComponent(channel.platform_id)}`,
@@ -317,7 +320,6 @@ router.post('/connect-uplika', async (req, res) => {
         provider: 'uplika',
         connectionId: verified.connectionId,
         mcpUrl: mcpUrl || 'https://api.uplika.com/mcp',
-        apiKey,
         verifiedAt: new Date().toISOString()
       });
 
@@ -343,7 +345,7 @@ router.post('/connect-uplika', async (req, res) => {
         idx === 0 && customLabel?.trim() ? customLabel.trim() : null,
         username,
         verified.avatarUrl,
-        apiKey,
+        encryptChannelToken(apiKey),
         metadata
       );
 
@@ -422,7 +424,7 @@ router.post('/connect-telegram', async (req, res) => {
       label,
       username,
       'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=120&auto=format&fit=crop&q=80',
-      cleanToken,
+      encryptChannelToken(cleanToken),
       metadata
     );
 
@@ -467,7 +469,7 @@ router.post('/connect-telegram', async (req, res) => {
       registeredDest = db.prepare('SELECT * FROM telegram_destinations WHERE bot_channel_id = ? AND chat_id = ?').get(channelRecordId, dChatId);
     }
 
-    const botRow = db.prepare('SELECT * FROM channels WHERE id = ?').get(channelRecordId);
+    const botRow = decryptChannelRow(db.prepare('SELECT * FROM channels WHERE id = ?').get(channelRecordId));
     startBotPolling(botRow);
 
     logActivity('telegram', 'channel_connect', 'success', `Connected Telegram Bot @${bot.username} (${displayName})`);

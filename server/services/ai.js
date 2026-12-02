@@ -1,4 +1,32 @@
 const { getSetting } = require('../db');
+const {
+  SECRET_SETTING_KEYS
+} = require('./cryptoVault');
+const {
+  sanitizeUntrustedInput,
+  detectPromptInjection,
+  wrapUntrustedData,
+  buildSystemInstructionBoundary,
+  guardAiOutput
+} = require('./promptGuard');
+
+function collectRuntimeSensitiveValues() {
+  const values = [];
+  for (const k of SECRET_SETTING_KEYS) {
+    try {
+      const v = getSetting(k);
+      if (v && String(v).trim().length >= 8) {
+        values.push(String(v).trim());
+      }
+    } catch {}
+  }
+  for (const envKey of ['SOCIALMANAGER_MASTER_KEY', 'AUTH_JWT_SECRET', 'OAUTH_STATE_SECRET']) {
+    if (process.env[envKey] && String(process.env[envKey]).trim().length >= 8) {
+      values.push(String(process.env[envKey]).trim());
+    }
+  }
+  return values;
+}
 
 /**
  * AI Response & Rephrasing Service
@@ -11,6 +39,13 @@ async function polishReplyWithAi(baseTemplate, incomingComment, customPrompt = '
   const aiBaseUrl = getSetting('AI_BASE_URL') || 'https://api.openai.com/v1';
   const aiModel = getSetting('AI_MODEL') || 'gpt-4o-mini';
 
+  const safeComment = wrapUntrustedData('incoming_comment', incomingComment, { maxLength: 1500 });
+  const injection = detectPromptInjection(incomingComment);
+  if (injection.severity === 'high') {
+    console.warn('[AI PromptGuard] High-severity injection attempt blocked in comment reply:', injection.reasons);
+    return guardAiOutput(baseTemplate, { sensitiveValues: collectRuntimeSensitiveValues() });
+  }
+
   // 1. Try Gemini first if key is present
   if (geminiKey) {
     try {
@@ -18,10 +53,10 @@ async function polishReplyWithAi(baseTemplate, incomingComment, customPrompt = '
         ? `Tone instruction: ${customPrompt}`
         : 'Tone: Warm, conversational, human, and authentic.';
 
-      const prompt = `You are an AI assistant managing comments for a creator.
-${systemInstruction}
-The viewer commented: "${incomingComment}"
-The base response message to deliver is: "${baseTemplate}"
+      const prompt = `${buildSystemInstructionBoundary(`You are an AI assistant managing comments for a creator.\n${systemInstruction}`)}
+The viewer commented:
+${safeComment}
+The base response message to deliver is: "${sanitizeUntrustedInput(baseTemplate, { maxLength: 1500 })}"
 
 Task: Rephrase this response naturally in response to their comment. Keep any links or important specifics intact. Return ONLY the final reply text to be sent directly to the user, with no quotation marks or meta commentary.`;
 
@@ -40,7 +75,7 @@ Task: Rephrase this response naturally in response to their comment. Keep any li
       const data = await res.json();
       const candidateText = data.candidates?.[0]?.content?.parts?.[0]?.text;
       if (candidateText && candidateText.trim()) {
-        return candidateText.trim();
+        return guardAiOutput(candidateText.trim(), { sensitiveValues: collectRuntimeSensitiveValues() });
       }
     } catch (err) {
       console.error('[AI] Gemini rephrasing error:', err.message);
@@ -61,11 +96,11 @@ Task: Rephrase this response naturally in response to their comment. Keep any li
           messages: [
             {
               role: 'system',
-              content: `You are an AI assistant helping a creator reply to comments. ${customPrompt || 'Keep it friendly, human, and concise.'} Output only the exact reply text.`
+              content: buildSystemInstructionBoundary(`You are an AI assistant helping a creator reply to comments. ${customPrompt || 'Keep it friendly, human, and concise.'} Output only the exact reply text.`)
             },
             {
               role: 'user',
-              content: `User comment: "${incomingComment}"\nTemplate to send: "${baseTemplate}"`
+              content: `${safeComment}\nTemplate to send: "${sanitizeUntrustedInput(baseTemplate, { maxLength: 1500 })}"`
             }
           ],
           temperature: 0.7,
@@ -76,7 +111,7 @@ Task: Rephrase this response naturally in response to their comment. Keep any li
       const data = await res.json();
       const content = data.choices?.[0]?.message?.content;
       if (content && content.trim()) {
-        return content.trim();
+        return guardAiOutput(content.trim(), { sensitiveValues: collectRuntimeSensitiveValues() });
       }
     } catch (err) {
       console.error('[AI] OpenAI/Groq rephrasing error:', err.message);
@@ -84,7 +119,7 @@ Task: Rephrase this response naturally in response to their comment. Keep any li
   }
 
   // Fallback: return base template unchanged if no AI key or if API call fails
-  return baseTemplate;
+  return guardAiOutput(baseTemplate, { sensitiveValues: collectRuntimeSensitiveValues() });
 }
 
 /**
@@ -123,6 +158,16 @@ async function generateAiCompletion({
   const aiBaseUrl = (getSetting('AI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/$/, '');
   const defaultOpenAiModel = getSetting('AI_MODEL') || 'gpt-4o-mini';
 
+  const boundedSystemPrompt = buildSystemInstructionBoundary(systemPrompt);
+  const safeUserMessage = String(userMessage || '').includes('<untrusted_data')
+    ? sanitizeUntrustedInput(userMessage, { maxLength: 6000 })
+    : wrapUntrustedData('user_message', userMessage, { maxLength: 4000 });
+
+  const injectionCheck = detectPromptInjection(userMessage);
+  if (injectionCheck.flagged) {
+    console.warn('[AI PromptGuard] Injection signal detected in completion input:', injectionCheck.reasons);
+  }
+
   const tryGemini = async () => {
     if (!geminiKey) return null;
     const modelName = (preferredProvider === 'gemini' || preferredProvider === 'auto') && preferredModel
@@ -139,7 +184,7 @@ async function generateAiCompletion({
     }
     contents.push({
       role: 'user',
-      parts: [{ text: String(userMessage) }]
+      parts: [{ text: safeUserMessage }]
     });
 
     const generationConfig = {
@@ -157,7 +202,7 @@ async function generateAiCompletion({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            systemInstruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
+            systemInstruction: boundedSystemPrompt ? { parts: [{ text: boundedSystemPrompt }] } : undefined,
             contents,
             generationConfig
           })
@@ -167,7 +212,7 @@ async function generateAiCompletion({
       const data = await res.json().catch(() => ({}));
       const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
       if (text && text.trim()) {
-        return { reply: text.trim(), provider: 'gemini', model: modelName };
+        return { reply: guardAiOutput(text.trim(), { sensitiveValues: collectRuntimeSensitiveValues() }), provider: 'gemini', model: modelName };
       }
       if (!res.ok) {
         console.error('[AI] Gemini completion HTTP error:', res.status, data.error?.message || '');
@@ -185,17 +230,19 @@ async function generateAiCompletion({
       : defaultOpenAiModel;
 
     const messages = [];
-    if (systemPrompt) {
-      messages.push({ role: 'system', content: systemPrompt });
+    if (boundedSystemPrompt) {
+      messages.push({ role: 'system', content: boundedSystemPrompt });
     }
     for (const msg of history) {
       if (!msg?.content) continue;
       messages.push({
         role: msg.role === 'assistant' ? 'assistant' : 'user',
-        content: String(msg.content)
+        content: msg.role === 'assistant'
+          ? sanitizeUntrustedInput(msg.content, { maxLength: 4000 })
+          : wrapUntrustedData('conversation_history', msg.content, { maxLength: 3000 })
       });
     }
-    messages.push({ role: 'user', content: String(userMessage) });
+    messages.push({ role: 'user', content: safeUserMessage });
 
     try {
       const res = await fetch(`${aiBaseUrl}/chat/completions`, {
@@ -215,7 +262,7 @@ async function generateAiCompletion({
       const data = await res.json().catch(() => ({}));
       const content = data.choices?.[0]?.message?.content;
       if (content && content.trim()) {
-        return { reply: content.trim(), provider: 'openai', model: modelName };
+        return { reply: guardAiOutput(content.trim(), { sensitiveValues: collectRuntimeSensitiveValues() }), provider: 'openai', model: modelName };
       }
       if (!res.ok) {
         console.error('[AI] OpenAI/Groq completion HTTP error:', res.status, data.error?.message || '');

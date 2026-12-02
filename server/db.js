@@ -13,14 +13,24 @@ try {
 }
 const path = require('node:path');
 const fs = require('node:fs');
+const {
+  SECRET_SETTING_KEYS,
+  isEncryptedPayload,
+  encryptSecret,
+  decryptSecret,
+  isMaskedPlaceholder,
+  sanitizeForLogs
+} = require('./services/cryptoVault');
 
 // Ensure data directory exists
 const dataDir = path.join(__dirname, '..', 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+const dbPath = process.env.SOCIALMANAGER_DB_PATH
+  ? path.resolve(process.env.SOCIALMANAGER_DB_PATH)
+  : path.join(dataDir, 'app.db');
+const dbParentDir = path.dirname(dbPath);
+if (!fs.existsSync(dbParentDir)) {
+  fs.mkdirSync(dbParentDir, { recursive: true });
 }
-
-const dbPath = path.join(dataDir, 'app.db');
 const db = new Database(dbPath);
 
 // Enable journal mode safely for both local and cloud environments
@@ -349,23 +359,34 @@ try {
   console.warn('Brand knowledge seed warning:', e.message);
 }
 
-// Helpers for Settings (Prefers process.env if set, otherwise checks database)
+// Helpers for Settings (Prefers process.env if set, otherwise checks database + decrypts enc_v2/enc_v1)
 function getSetting(key) {
   if (process.env[key] !== undefined && process.env[key] !== null && String(process.env[key]).trim() !== '') {
     return String(process.env[key]).trim();
   }
   const stmt = db.prepare('SELECT value FROM settings WHERE key = ?');
   const row = stmt.get(key);
-  return row ? row.value : null;
+  if (!row) return null;
+  if (isEncryptedPayload(row.value)) {
+    return decryptSecret(row.value);
+  }
+  return row.value;
 }
 
 function setSetting(key, value) {
+  if (isMaskedPlaceholder(value)) {
+    return;
+  }
+  let storedValue = value === undefined || value === null ? '' : String(value);
+  if (SECRET_SETTING_KEYS.has(key) && storedValue.trim() !== '') {
+    storedValue = encryptSecret(storedValue.trim());
+  }
   const stmt = db.prepare(`
     INSERT INTO settings (key, value, updated_at) 
     VALUES (?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
   `);
-  stmt.run(key, value);
+  stmt.run(key, storedValue);
 }
 
 function getAllSettings() {
@@ -373,9 +394,27 @@ function getAllSettings() {
   const rows = stmt.all();
   const result = {};
   for (const r of rows) {
-    result[r.key] = r.value;
+    result[r.key] = isEncryptedPayload(r.value) ? '••••••••••••••••' : r.value;
   }
   return result;
+}
+
+function encryptChannelToken(token) {
+  if (token === null || token === undefined || String(token).trim() === '') return null;
+  return encryptSecret(String(token).trim());
+}
+
+function decryptChannelRow(channel) {
+  if (!channel) return null;
+  return {
+    ...channel,
+    access_token: channel.access_token && isEncryptedPayload(channel.access_token)
+      ? decryptSecret(channel.access_token)
+      : channel.access_token,
+    refresh_token: channel.refresh_token && isEncryptedPayload(channel.refresh_token)
+      ? decryptSecret(channel.refresh_token)
+      : channel.refresh_token
+  };
 }
 
 // Seed default WhatsApp settings if missing
@@ -488,8 +527,10 @@ Rules:
     TWILIO_PHONE_NUMBER: ''
   };
 
+  const rawCheckStmt = db.prepare('SELECT value FROM settings WHERE key = ?');
   for (const [key, val] of Object.entries(defaults)) {
-    if (!getSetting(key)) {
+    const existingRow = rawCheckStmt.get(key);
+    if (!existingRow || existingRow.value === null || existingRow.value === '') {
       setSetting(key, val);
     }
   }
@@ -550,13 +591,14 @@ Rules:
   }
 })();
 
-// Log helper
+// Log helper (sanitized against accidental secret/token strings)
 function logActivity(platform, eventType, status, details) {
   const stmt = db.prepare(`
     INSERT INTO activity_logs (platform, event_type, status, details)
     VALUES (?, ?, ?, ?)
   `);
-  stmt.run(platform, eventType, status, typeof details === 'string' ? details : JSON.stringify(details));
+  const safeDetails = sanitizeForLogs(typeof details === 'string' ? details : JSON.stringify(details));
+  stmt.run(platform, eventType, status, safeDetails);
 }
 
 // Log automation execution helper
@@ -628,6 +670,8 @@ module.exports = {
   getSetting,
   setSetting,
   getAllSettings,
+  encryptChannelToken,
+  decryptChannelRow,
   logActivity,
   logAutomationExecution,
   createNotification

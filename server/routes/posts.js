@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const path = require('path');
 const fs = require('fs');
-const { db, getSetting, logActivity, createNotification } = require('../db');
+const { db, getSetting, logActivity, createNotification, encryptChannelToken, decryptChannelRow } = require('../db');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { resolvePublishingTarget } = require('../services/targetResolver');
 const { publishInstagramPost } = require('../services/instagram');
@@ -141,7 +141,9 @@ function emitPostNotificationEvent(eventType, payload) {
 /**
  * Helper: Publish a single post record to its designated channel
  */
-async function publishSinglePost(post, channel) {
+async function publishSinglePost(rawChannelPost, rawChannel) {
+  const post = rawChannelPost;
+  const channel = decryptChannelRow(rawChannel);
   let publishedUrl = null;
   let metaObj = {};
   try { metaObj = JSON.parse(post.platform_meta_json || '{}'); } catch {}
@@ -185,7 +187,7 @@ async function publishSinglePost(post, channel) {
       const refreshed = await refreshYouTubeAccessToken(channel.refresh_token);
       accessToken = refreshed.accessToken;
       db.prepare('UPDATE channels SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-        .run(refreshed.accessToken, refreshed.expiresAt, channel.id);
+        .run(encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, channel.id);
     }
 
     const uploadResult = await uploadYouTubeVideo(accessToken, filePath, {

@@ -1,5 +1,6 @@
 const { db, getSetting } = require('../db');
 const { generateAiCompletion, getAvailableAiProviders } = require('./ai');
+const { detectPromptInjection, wrapUntrustedData } = require('./promptGuard');
 
 function isHumanEscalationRequested(text, customKeywordsCsv = '') {
   if (!text) return false;
@@ -98,7 +99,17 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     };
   }
 
-  const kbContext = getKnowledgeContext(account?.id);
+  const injection = detectPromptInjection(incomingText);
+  if (injection.severity === 'high') {
+    return {
+      escalate: true,
+      reason: 'prompt_injection_blocked',
+      answer: null
+    };
+  }
+
+  const rawKbContext = getKnowledgeContext(account?.id);
+  const kbContext = rawKbContext ? wrapUntrustedData('whatsapp_kb', rawKbContext, { maxLength: 5000 }) : '';
   const lengthRule =
     aiConfig.responseLength === 'short'
       ? 'Keep your response ultra-short (1-2 sentences, under 220 characters).'

@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { db, getSetting, setSetting, logActivity } = require('../db');
 const { ensureEmailSchema } = require('../services/emailSchema');
 const { encryptSecret } = require('../services/cryptoVault');
+const { isWebhookStrictMode, registerWebhookEvent, computeBodyHash } = require('../middleware/webhookSecurity');
 const {
   sanitizeAccount,
   logEmailAudit,
@@ -769,12 +770,18 @@ router.post('/unsubscribe', (req, res) => {
 
 router.post('/webhooks/:source?', async (req, res) => {
   try {
-    const configuredSecret = (getSetting('WEBHOOK_SECRET') || '').trim();
+    const configuredSecret = (getSetting('WEBHOOK_SECRET') || process.env.WEBHOOK_SHARED_SECRET || '').trim();
+    const provided = String(req.get('x-webhook-secret') || req.query.secret || '').trim();
     if (configuredSecret) {
-      const provided = req.get('x-webhook-secret') || req.query.secret || '';
       if (provided !== configuredSecret) {
         return res.status(401).json({ success: false, error: 'Invalid webhook secret' });
       }
+    } else if (isWebhookStrictMode()) {
+      return res.status(401).json({ success: false, error: 'Email webhook secret is not configured.' });
+    }
+    const replayKey = `em_${req.params.source || 'generic'}_${req.body?.event_id || computeBodyHash(req.rawBody, req.body)}`;
+    if (!registerWebhookEvent('email_webhook', replayKey)) {
+      return res.json({ success: true, duplicate: true });
     }
     const { eventType = 'webhook_event', email, name, ...rest } = req.body || {};
     if (email) {

@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const fs = require('fs');
 const path = require('path');
-const { Database, db, getSetting, setSetting, getAllSettings, logActivity } = require('../db');
+const { Database, db, getSetting, setSetting, getAllSettings, logActivity, encryptChannelToken, decryptChannelRow } = require('../db');
+const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/cryptoVault');
 const { verifyTelegramBot, verifyTelegramChannel } = require('../services/telegram');
 const { getUplikaInstagramAccount } = require('../services/uplika');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
@@ -46,9 +47,10 @@ router.post('/', (req, res) => {
     const updates = req.body || {};
 
     for (const [key, val] of Object.entries(updates)) {
+      if (PROTECTED_SYSTEM_SETTINGS.has(key)) continue;
       if (val !== undefined && val !== null) {
         // Skip if value is masked placeholder
-        if (typeof val === 'string' && val.includes('••••')) {
+        if (isMaskedPlaceholder(val)) {
           continue;
         }
         setSetting(key, String(val).trim());
@@ -228,7 +230,7 @@ router.post('/test-integration', async (req, res) => {
             message: 'Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in Settings.'
           });
         }
-        const ytChannel = db.prepare("SELECT * FROM channels WHERE platform = 'youtube' ORDER BY updated_at DESC LIMIT 1").get();
+        const ytChannel = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE platform = 'youtube' ORDER BY updated_at DESC LIMIT 1").get());
         if (!ytChannel) {
           return res.json({
             success: false,
@@ -241,7 +243,7 @@ router.post('/test-integration', async (req, res) => {
           const refreshed = await refreshYouTubeAccessToken(ytChannel.refresh_token);
           accessToken = refreshed.accessToken;
           db.prepare('UPDATE channels SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-            .run(refreshed.accessToken, refreshed.expiresAt, ytChannel.id);
+            .run(encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, ytChannel.id);
         }
 
         const ytRes = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {

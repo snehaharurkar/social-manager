@@ -1,6 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { db, getSetting, setSetting, logActivity } = require('../db');
+const { maskSecret, isMaskedPlaceholder } = require('../services/cryptoVault');
+const { verifyTelegramWebhookRequest } = require('../middleware/webhookSecurity');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { getAvailableAiProviders } = require('../services/ai');
 const { 
@@ -1146,10 +1148,28 @@ router.post('/scheduled/:id/run-now', async (req, res) => {
   }
 });
 
-// Webhook endpoint (supports optional /:botId for multi-bot webhook URLs)
+// Webhook endpoint (supports optional /:botId for multi-bot webhook URLs — verified + deduplicated)
 router.post('/webhook/:botId?', async (req, res) => {
   try {
-    await processTelegramUpdate(req.body, req.params.botId || '');
+    const botId = req.params.botId || '';
+    let botSecret = '';
+    if (botId) {
+      const { bot } = resolveBotChannelRow({ botChannelId: botId });
+      try {
+        const meta = JSON.parse(bot?.metadata || '{}');
+        botSecret = meta?.webhookSecret || '';
+      } catch {}
+    }
+
+    const verification = verifyTelegramWebhookRequest(req, botSecret);
+    if (!verification.valid) {
+      return res.status(verification.status || 401).json({ ok: false, error: verification.reason });
+    }
+    if (verification.isDuplicate) {
+      return res.json({ ok: true, duplicate: true });
+    }
+
+    await processTelegramUpdate(req.body, botId);
     res.json({ ok: true });
   } catch (err) {
     console.error('[Telegram Webhook Error]:', err.message);
@@ -1163,7 +1183,8 @@ router.get('/settings', (req, res) => {
     res.json({
       success: true,
       settings: {
-        TELEGRAM_BOT_TOKEN: getSetting('TELEGRAM_BOT_TOKEN') || '',
+        TELEGRAM_BOT_TOKEN: maskSecret(getSetting('TELEGRAM_BOT_TOKEN')),
+        hasTelegramBotToken: Boolean(getSetting('TELEGRAM_BOT_TOKEN')),
         TELEGRAM_BOT_USERNAME: getSetting('TELEGRAM_BOT_USERNAME') || '',
         TELEGRAM_CHANNEL_ID: getSetting('TELEGRAM_CHANNEL_ID') || '',
         TELEGRAM_AUTO_REPLY_ENABLED: getSetting('TELEGRAM_AUTO_REPLY_ENABLED') || '1',
@@ -1218,7 +1239,7 @@ router.post('/settings', async (req, res) => {
     const prevToken = getSetting('TELEGRAM_BOT_TOKEN');
 
     for (const key of allowedKeys) {
-      if (req.body[key] !== undefined) {
+      if (req.body[key] !== undefined && !isMaskedPlaceholder(req.body[key])) {
         setSetting(key, req.body[key]);
       }
     }

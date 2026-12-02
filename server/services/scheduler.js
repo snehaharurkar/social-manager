@@ -1,7 +1,7 @@
 const cron = require('node-cron');
 const path = require('path');
 const fs = require('fs');
-const { db, logActivity, createNotification } = require('../db');
+const { db, logActivity, createNotification, encryptChannelToken, decryptChannelRow } = require('../db');
 const { resolvePublishingTarget } = require('./targetResolver');
 const { getChannelComments, replyToYouTubeComment, refreshYouTubeAccessToken, uploadYouTubeVideo } = require('./youtube');
 const { getInstagramMedia, getInstagramComments, replyToInstagramComment, publishInstagramPost } = require('./instagram');
@@ -105,7 +105,8 @@ async function processComment(comment, channel) {
 /**
  * Poll YouTube comments for a channel
  */
-async function pollYouTubeChannel(channel) {
+async function pollYouTubeChannel(rawChannel) {
+  const channel = decryptChannelRow(rawChannel);
   try {
     let accessToken = channel.access_token;
 
@@ -117,7 +118,7 @@ async function pollYouTubeChannel(channel) {
         UPDATE channels 
         SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP 
         WHERE id = ?
-      `).run(refreshed.accessToken, refreshed.expiresAt, channel.id);
+      `).run(encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, channel.id);
     }
 
     const comments = await getChannelComments(accessToken, channel.platform_id, 20);
@@ -355,7 +356,7 @@ async function runFullSync() {
   }
 
   // 2. Poll channels for new comments
-  const channels = db.prepare("SELECT * FROM channels WHERE status = 'active'").all();
+  const channels = db.prepare("SELECT * FROM channels WHERE status = 'active'").all().map(decryptChannelRow);
   for (const ch of channels) {
     if (ch.platform === 'youtube') {
       await pollYouTubeChannel(ch);

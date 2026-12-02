@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { db, getSetting, setSetting, logActivity } = require('../db');
+const { verifyMetaHmacSignature, registerWebhookEvent, computeBodyHash } = require('../middleware/webhookSecurity');
 const { 
   formatInstagramUsername, 
   sendInstagramDirectMessage, 
@@ -26,14 +27,27 @@ router.get('/webhook', (req, res) => {
   res.sendStatus(400);
 });
 
-// POST /api/instagram/webhook (Inbound DMs from Meta/Uplika)
+// POST /api/instagram/webhook (Inbound DMs from Meta/Uplika — HMAC + Replay verified)
 router.post('/webhook', async (req, res) => {
   try {
     const body = req.body;
+    const sigCheck = verifyMetaHmacSignature(req, [
+      getSetting('META_APP_SECRET'),
+      process.env.META_APP_SECRET
+    ]);
+    if (!sigCheck.valid) {
+      console.warn('[Instagram Webhook Signature Rejected]:', sigCheck.reason);
+      return res.status(sigCheck.status || 401).json({ success: false, error: sigCheck.reason });
+    }
 
-    if (body.object === 'instagram') {
+    if (body?.object === 'instagram') {
       const entry = body.entry?.[0];
       const messaging = entry?.messaging?.[0];
+      const mid = messaging?.message?.mid || entry?.id || '';
+      const replayKey = mid ? `ig_${mid}` : `ig_body_${computeBodyHash(req.rawBody, body)}`;
+      if (!registerWebhookEvent('instagram', replayKey)) {
+        return res.status(200).json({ received: true, duplicate: true });
+      }
 
       if (messaging && messaging.message?.text) {
         const senderId = messaging.sender?.id;
@@ -42,7 +56,7 @@ router.post('/webhook', async (req, res) => {
 
         await handleIncomingInstagramMessage({
           username: senderId,
-          fullName: `IG User ${senderId.slice(-4)}`,
+          fullName: `IG User ${String(senderId || '').slice(-4)}`,
           text,
           messageId,
           source: 'direct_message'

@@ -1,5 +1,6 @@
 const { generateAiCompletion, getAvailableAiProviders } = require('./ai');
 const { getSetting } = require('../db');
+const { wrapUntrustedData } = require('./promptGuard');
 
 function parseJsonSafe(rawText, fallback) {
   if (!rawText) return fallback;
@@ -61,10 +62,14 @@ async function generateOrTransformEmail({
     : '';
 
   const threadText = Array.isArray(threadHistory) && threadHistory.length > 0
-    ? 'Conversation History (oldest to newest):\n' + threadHistory
-        .slice(-8)
-        .map(m => `[${m.direction === 'outbound' ? 'Us' : (m.from_name || m.from_email || 'Sender')}] Subject: ${m.subject || ''}\n${(m.body_text || m.snippet || '').slice(0, 700)}`)
-        .join('\n---\n')
+    ? wrapUntrustedData(
+        'email_thread',
+        'Conversation History (oldest to newest):\n' + threadHistory
+          .slice(-8)
+          .map(m => `[${m.direction === 'outbound' ? 'Us' : (m.from_name || m.from_email || 'Sender')}] Subject: ${m.subject || ''}\n${(m.body_text || m.snippet || '').slice(0, 700)}`)
+          .join('\n---\n'),
+        { maxLength: 6000 }
+      )
     : '';
 
   const systemPrompt = `You are an expert B2B/B2C email copywriter and inbox assistant for "${brandName}".
