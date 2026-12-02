@@ -2076,5 +2076,357 @@ export const api = {
       body: JSON.stringify(payload)
     });
     await safeJson(res, 'Failed to save email settings');
+  },
+
+  // ============================================================================
+  // WHATSAPP AUTOMATION & AI BUSINESS PLATFORM API
+  // ============================================================================
+  async getWhatsAppAccounts(): Promise<{ accounts: any[]; aiProviders: any }> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts`);
+    const data = await safeJson(res, 'Failed to fetch WhatsApp accounts');
+    return { accounts: data.accounts || [], aiProviders: data.aiProviders || {} };
+  },
+  async saveWhatsAppAccount(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save WhatsApp account');
+    return data.account;
+  },
+  async updateWhatsAppAccount(id: string, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to update WhatsApp account');
+    return data.account;
+  },
+  async testWhatsAppAccount(id: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/test`, { method: 'POST' });
+    return await safeJson(res, 'WhatsApp account connection test failed');
+  },
+  async deleteWhatsAppAccount(id: string): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to disconnect WhatsApp account');
+  },
+  async startWhatsAppAccountQr(id: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/web/connect`, { method: 'POST' });
+    return await safeJson(res, 'Failed to start QR pairing');
+  },
+  async getWhatsAppAccountQrStatus(id: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/web/status`);
+    return await safeJson(res, 'Failed to check QR status');
+  },
+  async disconnectWhatsAppAccountQr(id: string): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/web/disconnect`, { method: 'POST' });
+    await safeJson(res, 'Failed to disconnect QR session');
+  },
+  async updateWhatsAppBusinessProfile(id: string, profile: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(profile)
+    });
+    const data = await safeJson(res, 'Failed to update Meta Business Profile');
+    return data.account;
+  },
+
+  async getWhatsAppConversations(params: Record<string, string> = {}): Promise<any[]> {
+    const qs = new URLSearchParams(params).toString();
+    const res = await fetch(`${getApiBase()}/whatsapp/conversations${qs ? `?${qs}` : ''}`);
+    const data = await safeJson(res, 'Failed to fetch conversations');
+    return data.conversations || [];
+  },
+  async getWhatsAppConversationDetail(idOrPhone: string | number, accountId?: string): Promise<any> {
+    const qs = accountId ? `?accountId=${encodeURIComponent(accountId)}` : '';
+    const res = await fetch(`${getApiBase()}/whatsapp/conversations/${encodeURIComponent(String(idOrPhone))}${qs}`);
+    return await safeJson(res, 'Failed to load conversation');
+  },
+  async patchWhatsAppConversationState(id: number, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/conversations/${id}/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to update conversation state');
+    return data.contact;
+  },
+  async addWhatsAppNote(id: number, note_text: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/conversations/${id}/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note_text })
+    });
+    const data = await safeJson(res, 'Failed to add note');
+    return data.note;
+  },
+  async suggestWhatsAppReply(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/conversations/${id}/suggest-reply`, { method: 'POST' });
+    return await safeJson(res, 'Failed to generate AI reply suggestion');
+  },
+  async qualifyWhatsAppLead(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/conversations/${id}/qualify`, { method: 'POST' });
+    return await safeJson(res, 'Failed to qualify lead');
+  },
+  async sendRichWhatsAppMessage(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to send WhatsApp message');
+  },
+
+  async getWhatsAppKnowledge(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/knowledge?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to fetch knowledge base');
+    return data.sources || [];
+  },
+  async saveWhatsAppKnowledge(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/knowledge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save knowledge source');
+    return data.source;
+  },
+  async deleteWhatsAppKnowledge(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/knowledge/${id}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to delete knowledge source');
+  },
+
+  async getWhatsAppTemplates(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/templates?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to fetch templates');
+    return data.templates || [];
+  },
+  async saveWhatsAppTemplate(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save template');
+    return data.template;
+  },
+  async syncWhatsAppTemplates(accountId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/templates/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId })
+    });
+    return await safeJson(res, 'Failed to sync Meta templates');
+  },
+  async submitWhatsAppTemplate(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/templates/${id}/submit`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to submit template to Meta');
+    return data.template;
+  },
+  async deleteWhatsAppTemplate(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/templates/${id}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to delete template');
+  },
+
+  async importWhatsAppContactsFile(file: File, accountId = '', listId = ''): Promise<any> {
+    const form = new FormData();
+    form.append('file', file);
+    if (accountId) form.append('accountId', accountId);
+    if (listId) form.append('listId', listId);
+    const res = await fetch(`${getApiBase()}/whatsapp/contacts/import`, { method: 'POST', body: form });
+    return await safeJson(res, 'Failed to import contacts');
+  },
+  async getWhatsAppLists(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/lists?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to load lists');
+    return data.lists || [];
+  },
+  async saveWhatsAppList(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/lists`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to create list');
+    return data.list;
+  },
+  async getWhatsAppSegments(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/segments?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to load segments');
+    return data.segments || [];
+  },
+  async saveWhatsAppSegment(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/segments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save segment');
+    return data.segment;
+  },
+  async previewWhatsAppAudience(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/audience/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to preview audience');
+  },
+
+  async getWhatsAppCampaigns(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/campaigns?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to fetch campaigns');
+    return data.campaigns || [];
+  },
+  async saveWhatsAppCampaign(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to create campaign');
+    return data.campaign;
+  },
+  async sendWhatsAppCampaign(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/campaigns/${id}/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await safeJson(res, 'Failed to launch campaign');
+    return data.campaign;
+  },
+  async retryWhatsAppCampaignFailed(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/campaigns/${id}/retry-failed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await safeJson(res, 'Failed to retry campaign');
+    return data.campaign;
+  },
+  async deleteWhatsAppCampaign(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/campaigns/${id}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to delete campaign');
+  },
+
+  async getWhatsAppScheduled(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/scheduled?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to load scheduled messages');
+    return data.scheduled || [];
+  },
+  async saveWhatsAppScheduled(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/scheduled`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save scheduled message');
+    return data.scheduled;
+  },
+  async cancelWhatsAppScheduled(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/scheduled/${id}/cancel`, { method: 'POST' });
+    await safeJson(res, 'Failed to cancel scheduled message');
+  },
+  async retryWhatsAppScheduled(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/scheduled/${id}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await safeJson(res, 'Failed to retry scheduled message');
+    return data.scheduled;
+  },
+
+  async getWhatsAppFollowups(accountId = 'all'): Promise<{ sequences: any[]; enrollments: any[] }> {
+    const res = await fetch(`${getApiBase()}/whatsapp/followups?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to load follow-ups');
+    return { sequences: data.sequences || [], enrollments: data.enrollments || [] };
+  },
+  async saveWhatsAppFollowup(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/followups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save follow-up sequence');
+    return data.sequence;
+  },
+  async deleteWhatsAppFollowup(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/followups/${id}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to delete follow-up sequence');
+  },
+
+  async getWhatsAppWorkflows(accountId = 'all'): Promise<{ workflows: any[]; runs: any[]; logs: any[] }> {
+    const res = await fetch(`${getApiBase()}/whatsapp/workflows?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to fetch workflows');
+    return { workflows: data.workflows || [], runs: data.runs || [], logs: data.logs || [] };
+  },
+  async saveWhatsAppWorkflow(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/workflows`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save workflow');
+    return data.workflow;
+  },
+  async toggleWhatsAppWorkflow(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/workflows/${id}/toggle`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    return await safeJson(res, 'Failed to toggle workflow');
+  },
+  async runWhatsAppWorkflow(id: number, payload: Record<string, any> = {}): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/workflows/${id}/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to run workflow');
+  },
+  async retryWhatsAppWorkflowRun(runId: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/workflows/runs/${runId}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    return await safeJson(res, 'Failed to retry workflow run');
+  },
+  async deleteWhatsAppWorkflow(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/whatsapp/workflows/${id}`, { method: 'DELETE' });
+    await safeJson(res, 'Failed to delete workflow');
+  },
+
+  async getWhatsAppFlows(accountId = 'all'): Promise<{ flows: any[]; submissions: any[] }> {
+    const res = await fetch(`${getApiBase()}/whatsapp/flows?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to load WhatsApp Flows');
+    return { flows: data.flows || [], submissions: data.submissions || [] };
+  },
+  async saveWhatsAppFlow(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/flows`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save WhatsApp Flow');
+    return data.flow;
+  },
+  async syncWhatsAppFlows(accountId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/flows/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId })
+    });
+    return await safeJson(res, 'Failed to sync Meta Flows');
+  },
+  async publishWhatsAppFlow(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/flows/${id}/publish`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to publish Meta Flow');
+    return data.flow;
+  },
+
+  async triggerWhatsAppEvent(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/events/trigger`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to trigger WhatsApp event');
+  },
+  async getWhatsAppEcommerceEvents(accountId = 'all'): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/ecommerce/events?accountId=${encodeURIComponent(accountId)}`);
+    const data = await safeJson(res, 'Failed to fetch e-commerce events');
+    return data.events || [];
+  },
+  async getWhatsAppAnalytics(accountId = 'all', days = 30): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/analytics?accountId=${encodeURIComponent(accountId)}&days=${days}`);
+    const data = await safeJson(res, 'Failed to fetch WhatsApp analytics');
+    return data.analytics;
   }
 };

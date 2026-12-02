@@ -27,21 +27,32 @@ function normalizeCallingLead(row) {
 }
 
 function normalizeWhatsAppLead(row) {
+  const baseTags = row.tags ? row.tags.split(',').map(t => t.trim()).filter(Boolean) : ['whatsapp'];
+  if (row.lead_quality && !baseTags.includes(row.lead_quality)) {
+    baseTags.push(row.lead_quality);
+  }
   return {
     id: `wa_${row.id}`,
     original_id: row.id,
+    account_id: row.account_id || '',
     platform: 'whatsapp',
     name: row.name || `WhatsApp User (${row.phone_number})`,
     identifier: row.phone_number,
     contact_details: row.phone_number,
-    email: null,
+    email: row.email || null,
+    location: row.location || null,
     source: row.source || 'WhatsApp Inbound',
     stage: mapToPipelineStage(row.status),
     status: row.status,
-    interest: 'WhatsApp Chat',
-    tags: row.tags ? row.tags.split(',').map(t => t.trim()) : ['whatsapp'],
-    notes: row.notes || '',
-    score: calculateLeadScore({ status: row.status, tags: row.tags }),
+    lead_quality: row.lead_quality || 'warm',
+    intent: row.intent || null,
+    budget: row.budget || null,
+    requirements: row.requirements || null,
+    urgency: row.urgency || null,
+    interest: row.intent || row.requirements || 'WhatsApp Chat',
+    tags: baseTags,
+    notes: [row.notes, row.ai_last_summary].filter(Boolean).join('\n'),
+    score: row.lead_score || calculateLeadScore({ status: row.status, tags: row.tags }),
     follow_up_date: null,
     created_at: row.created_at,
     updated_at: row.updated_at

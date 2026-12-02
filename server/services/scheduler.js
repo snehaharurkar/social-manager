@@ -344,6 +344,16 @@ async function runFullSync() {
     console.error('[Scheduler] Email automation tick error:', err.message);
   }
 
+  // 1d. Process WhatsApp Scheduled Messages, Campaigns, Due Workflows & Follow-Up Sequences
+  try {
+    const { processDueScheduledWhatsAppMessages } = require('./whatsappCampaigns');
+    const { processDueFollowups } = require('./whatsappAutomationEngine');
+    await processDueScheduledWhatsAppMessages();
+    await processDueFollowups();
+  } catch (err) {
+    console.error('[Scheduler] WhatsApp automation tick error:', err.message);
+  }
+
   // 2. Poll channels for new comments
   const channels = db.prepare("SELECT * FROM channels WHERE status = 'active'").all();
   for (const ch of channels) {

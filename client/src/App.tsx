@@ -12,6 +12,7 @@ import { CrmView } from './components/CrmView';
 import { AutomationsView } from './components/AutomationsView';
 import { TelegramView } from './components/TelegramView';
 import { EmailView } from './components/email/EmailView';
+import { WhatsAppView } from './components/WhatsAppView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ActivityLogView } from './components/ActivityLogView';
 import { NotificationsView } from './components/NotificationsView';
@@ -145,6 +146,8 @@ export const App: React.FC = () => {
         return { title: 'Telegram AI Bot & Hub', subtitle: 'AI auto-replies, inbox, interactive message & poll builder, and scheduled queue' };
       case 'email':
         return { title: 'Email Automation & Marketing', subtitle: 'Multi-account Gmail, Outlook & SMTP/IMAP inbox, AI assistant, campaigns, sequences, and workflows' };
+      case 'whatsapp':
+        return { title: 'WhatsApp Automation & AI Hub', subtitle: 'Multi-account Cloud API & QR messenger, 3-column inbox, AI chatbot, workflows, follow-ups, campaigns, and Flows' };
       case 'calling':
         return { title: 'AI Calling Agent', subtitle: 'AI Voice Calling, automated campaigns, and verified lead management' };
       case 'analytics':
@@ -285,6 +288,10 @@ export const App: React.FC = () => {
 
               {currentTab === 'email' && (
                 <EmailView initialTab={emailSubTab} />
+              )}
+
+              {currentTab === 'whatsapp' && (
+                <WhatsAppView />
               )}
 
               {currentTab === 'calling' && (

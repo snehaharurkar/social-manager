@@ -142,25 +142,88 @@ export interface DashboardStats {
   totalComments: number;
 }
 
+export interface WhatsAppAccount {
+  id: string;
+  account_name: string;
+  business_name: string;
+  phone_number: string;
+  connection_type: 'cloud_api' | 'baileys_qr';
+  phone_number_id: string;
+  waba_id: string;
+  verify_token: string;
+  hasAccessToken: boolean;
+  hasAppSecret: boolean;
+  profile_picture_url?: string | null;
+  businessProfile?: Record<string, any>;
+  status: string;
+  liveWebStatus?: string | null;
+  liveQr?: string | null;
+  last_error?: string | null;
+  last_tested_at?: string | null;
+  last_webhook_at?: string | null;
+  webhook_status?: string;
+  is_default: boolean;
+  aiConfig: Record<string, any>;
+  welcomeConfig: Record<string, any>;
+  messagingSettings: Record<string, any>;
+  ecommerceConfig: Record<string, any>;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface WhatsAppContact {
   id: number;
+  account_id?: string;
+  account_name?: string;
+  account_phone?: string;
   phone_number: string;
   name?: string;
+  email?: string | null;
+  location?: string | null;
   source: string;
-  status: 'new' | 'contacted' | 'engaged' | 'escalated' | 'closed';
+  status: 'new' | 'contacted' | 'engaged' | 'escalated' | 'closed' | 'converted';
   tags?: string;
   notes?: string;
+  opt_in_status?: 'opted_in' | 'opted_out' | 'pending';
+  assigned_to?: string | null;
+  owner?: string | null;
+  lead_quality?: 'hot' | 'warm' | 'cold';
+  lead_score?: number;
+  intent?: string | null;
+  budget?: string | null;
+  requirements?: string | null;
+  urgency?: string | null;
+  ai_paused?: number;
+  ai_last_summary?: string | null;
+  is_important?: number;
+  conversation_status?: 'open' | 'pending' | 'resolved';
+  unread_count?: number;
+  within_24h_window?: boolean;
+  last_message?: string;
+  last_direction?: 'inbound' | 'outbound';
+  last_msg_status?: string;
+  last_message_at?: string;
   last_contacted_at?: string;
   created_at: string;
 }
 
 export interface WhatsAppMessage {
   id: string;
+  account_id?: string;
   phone_number: string;
   direction: 'inbound' | 'outbound';
   sender_name?: string;
+  message_type?: string;
   message_text: string;
+  media_url?: string | null;
+  media_mime?: string | null;
+  media_filename?: string | null;
+  interactive_json?: string | null;
+  template_name?: string | null;
+  ai_generated?: number;
+  model_used?: string | null;
   status: 'sent' | 'delivered' | 'read' | 'received' | 'failed';
+  delivery_error?: string | null;
   is_escalated: number;
   created_at: string;
 }

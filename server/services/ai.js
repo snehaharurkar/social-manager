@@ -25,7 +25,7 @@ The base response message to deliver is: "${baseTemplate}"
 
 Task: Rephrase this response naturally in response to their comment. Keep any links or important specifics intact. Return ONLY the final reply text to be sent directly to the user, with no quotation marks or meta commentary.`;
 
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`, {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -127,7 +127,7 @@ async function generateAiCompletion({
     if (!geminiKey) return null;
     const modelName = (preferredProvider === 'gemini' || preferredProvider === 'auto') && preferredModel
       ? preferredModel.trim()
-      : 'gemini-2.0-flash';
+      : 'gemini-2.5-flash';
 
     const contents = [];
     for (const msg of history) {

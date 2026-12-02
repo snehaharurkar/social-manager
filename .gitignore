@@ -15,6 +15,7 @@ data/backups/
 uploads/*
 !uploads/.gitkeep
 whatsapp_session/
+whatsapp_sessions/
 
 # Environment Secrets
 .env

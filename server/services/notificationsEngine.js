@@ -129,7 +129,7 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
     }
   }
 
-  // Forward live system events (new_lead, calling_outcome, form_submission, etc.) into native Email Event & Automation Engine
+  // Forward live system events (new_lead, calling_outcome, form_submission, etc.) into native Email & WhatsApp Automation Engines
   if (!options.ruleId) {
     try {
       const { triggerEmailEvent } = require('./emailAutomationEngine');
@@ -138,6 +138,20 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
         email: payload.email || (typeof payload.contact === 'string' && payload.contact.includes('@') ? payload.contact : undefined)
       }).catch(() => {});
     } catch {}
+
+    if (!options.skipWhatsapp) {
+      try {
+        const { triggerApplicationEvent } = require('./whatsappAutomationEngine');
+        triggerApplicationEvent({
+          accountId: payload.whatsappAccountId || '',
+          eventType,
+          payload: {
+            ...payload,
+            phone_number: payload.phone_number || payload.phone || (typeof payload.contact === 'string' && !payload.contact.includes('@') ? payload.contact : undefined)
+          }
+        }).catch(() => {});
+      } catch {}
+    }
   }
 
   return { triggered: rules.length, results };

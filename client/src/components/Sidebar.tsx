@@ -89,6 +89,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Mail 
     },
     { 
+      id: 'whatsapp', 
+      label: 'WhatsApp Automation', 
+      icon: Bot,
+      badge: 'AI',
+      badgeColor: 'bg-emerald-100 text-emerald-800'
+    },
+    { 
       id: 'calling', 
       label: 'AI Calling Agent', 
       icon: PhoneCall,
