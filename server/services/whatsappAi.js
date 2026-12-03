@@ -1,4 +1,5 @@
-const { db, getSetting } = require('../db');
+const { query, getSetting } = require('../db');
+const { getCurrentWorkspaceId } = require('./requestContext');
 const { generateAiCompletion, getAvailableAiProviders } = require('./ai');
 const { detectPromptInjection, wrapUntrustedData } = require('./promptGuard');
 
@@ -67,17 +68,19 @@ function isWithinBusinessHours(businessHours = {}) {
   }
 }
 
-function getKnowledgeContext(accountId) {
-  const rows = db.prepare(`
-    SELECT title, source_type, content
-    FROM whatsapp_knowledge_sources
-    WHERE is_active = 1 AND (account_id = ? OR account_id = '' OR account_id IS NULL)
-    ORDER BY id ASC
-  `).all(accountId || '');
+async function getKnowledgeContext(accountId, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const rows = await query(
+    `SELECT title, source_type, content
+     FROM whatsapp_knowledge_sources
+     WHERE workspace_id = $1 AND is_active = 1 AND (account_id = $2 OR account_id = '' OR account_id IS NULL)
+     ORDER BY id ASC`,
+    [wsId, accountId || '']
+  );
 
   const sections = rows.map((r) => `[${String(r.source_type || 'faq').toUpperCase()}] ${r.title}:\n${r.content}`);
-  const globalKb = (getSetting('WHATSAPP_KNOWLEDGE_BASE') || '').trim();
-  const brandKnowledge = (getSetting('BRAND_KNOWLEDGE') || '').trim();
+  const globalKb = ((await getSetting('WHATSAPP_KNOWLEDGE_BASE', wsId)) || '').trim();
+  const brandKnowledge = ((await getSetting('BRAND_KNOWLEDGE', wsId)) || '').trim();
 
   if (globalKb && !sections.some((s) => s.includes(globalKb.slice(0, 40)))) {
     sections.push(`[GENERAL KNOWLEDGE]\n${globalKb}`);
@@ -88,10 +91,11 @@ function getKnowledgeContext(accountId) {
   return sections.join('\n\n').trim();
 }
 
-async function generateWhatsAppAiReply({ account, contact, conversationHistory = [], incomingText }) {
+async function generateWhatsAppAiReply({ account, contact, conversationHistory = [], incomingText, workspaceId = null }) {
+  const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
   const aiConfig = account?.aiConfig || {};
-  const providers = getAvailableAiProviders();
-  if (!providers.geminiConfigured && !providers.openAiConfigured) {
+  const providers = await getAvailableAiProviders(wsId);
+  if (!providers.anyConfigured && !providers.geminiConfigured && !providers.openAiConfigured) {
     return {
       escalate: true,
       reason: 'no_ai_provider_configured',
@@ -108,7 +112,7 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     };
   }
 
-  const rawKbContext = getKnowledgeContext(account?.id);
+  const rawKbContext = await getKnowledgeContext(account?.id, wsId);
   const kbContext = rawKbContext ? wrapUntrustedData('whatsapp_kb', rawKbContext, { maxLength: 5000 }) : '';
   const lengthRule =
     aiConfig.responseLength === 'short'
@@ -134,7 +138,9 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
       : 'No knowledge base documents are loaded. Only greet politely or answer general conversational prompts; do NOT invent business-specific prices, dates, or policies.',
     `CUSTOMER CONTEXT: Name="${contact?.name || 'Customer'}", Status="${contact?.status || 'new'}", Lead Quality="${contact?.lead_quality || 'warm'}", Tags="${contact?.tags || ''}".`,
     `CRITICAL RULE: If the customer asks a factual business question whose answer is NOT in the Business Knowledge Base above, or explicitly needs human assistance/refunds/complex account action, respond ONLY with exact token "[ESCALATE]".`
-  ].filter(Boolean).join('\n\n');
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const maxCtx = Math.max(2, Math.min(30, Number(aiConfig.contextWindowMessages || 12)));
   const trimmedHistory = conversationHistory
@@ -152,7 +158,9 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     preferredProvider: aiConfig.provider || 'auto',
     preferredModel: aiConfig.model || '',
     temperature: 0.45,
-    maxTokens: aiConfig.responseLength === 'detailed' ? 750 : 380
+    maxTokens: aiConfig.responseLength === 'detailed' ? 750 : 380,
+    workspaceId: wsId,
+    taskType: 'whatsapp_reply'
   });
 
   if (!completion || !completion.reply) {
@@ -178,17 +186,18 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
   };
 }
 
-async function suggestReplyForConversation({ account, contact, conversationHistory = [] }) {
-  const providers = getAvailableAiProviders();
-  if (!providers.geminiConfigured && !providers.openAiConfigured) {
-    throw new Error('No AI provider API key (Gemini or OpenAI) is configured in Settings.');
+async function suggestReplyForConversation({ account, contact, conversationHistory = [], workspaceId = null }) {
+  const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
+  const providers = await getAvailableAiProviders(wsId);
+  if (!providers.anyConfigured && !providers.geminiConfigured && !providers.openAiConfigured) {
+    throw new Error('No AI provider API key is configured in Settings.');
   }
 
-  const kbContext = getKnowledgeContext(account?.id);
+  const kbContext = await getKnowledgeContext(account?.id, wsId);
   const aiConfig = account?.aiConfig || {};
   const recentTranscript = conversationHistory
     .slice(-12)
-    .map((m) => `${m.direction === 'inbound' ? (contact?.name || 'Customer') : 'Agent'}: ${m.message_text}`)
+    .map((m) => `${m.direction === 'inbound' ? contact?.name || 'Customer' : 'Agent'}: ${m.message_text}`)
     .join('\n');
 
   const prompt = `Draft 3 distinct suggested WhatsApp replies the human agent can choose from based on the conversation below.
@@ -207,7 +216,9 @@ Return valid JSON: {"suggestions": [{"label": "Short Label", "text": "Ready-to-s
     preferredModel: aiConfig.model || '',
     temperature: 0.5,
     maxTokens: 600,
-    responseMimeType: 'application/json'
+    responseMimeType: 'application/json',
+    workspaceId: wsId,
+    taskType: 'whatsapp_suggest'
   });
 
   if (!res?.reply) {
@@ -229,9 +240,10 @@ Return valid JSON: {"suggestions": [{"label": "Short Label", "text": "Ready-to-s
   };
 }
 
-async function qualifyLeadFromConversation({ account, contact, conversationHistory = [] }) {
-  const providers = getAvailableAiProviders();
-  if (!providers.geminiConfigured && !providers.openAiConfigured) return null;
+async function qualifyLeadFromConversation({ account, contact, conversationHistory = [], workspaceId = null }) {
+  const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
+  const providers = await getAvailableAiProviders(wsId);
+  if (!providers.anyConfigured && !providers.geminiConfigured && !providers.openAiConfigured) return null;
 
   const recentTranscript = conversationHistory
     .slice(-15)
@@ -258,7 +270,9 @@ Return JSON object with keys:
     preferredModel: account?.aiConfig?.model || '',
     temperature: 0.2,
     maxTokens: 450,
-    responseMimeType: 'application/json'
+    responseMimeType: 'application/json',
+    workspaceId: wsId,
+    taskType: 'whatsapp_qualify'
   });
 
   if (!res?.reply) return null;
@@ -273,7 +287,7 @@ Return JSON object with keys:
       urgency: q.urgency || null,
       lead_quality: ['hot', 'warm', 'cold'].includes(String(q.lead_quality || '').toLowerCase())
         ? String(q.lead_quality).toLowerCase()
-        : (contact?.lead_quality || 'warm'),
+        : contact?.lead_quality || 'warm',
       lead_score: Math.min(100, Math.max(5, Number(q.lead_score || contact?.lead_score || 30))),
       summary: q.summary || null,
       tags: Array.isArray(q.tags) ? q.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : []

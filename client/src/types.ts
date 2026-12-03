@@ -1068,3 +1068,204 @@ export interface EmailAnalyticsData {
   automationStats: Array<any>;
   dailySeries: Array<{ day: string; sent: number; failed: number; opens: number }>;
 }
+
+export type MissionStatus =
+  | 'SUBMITTED'
+  | 'PLANNING'
+  | 'PLAN_READY'
+  | 'APPROVAL_PENDING'
+  | 'EXECUTING'
+  | 'VERIFYING'
+  | 'COMPLETED'
+  | 'PAUSED'
+  | 'WAITING_FOR_INPUT'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'NEEDS_ATTENTION';
+
+export type MissionExecutionMode = 'AUTONOMOUS' | 'APPROVAL_REQUIRED' | 'DRY_RUN' | 'MANUAL';
+
+export interface MissionTaskItem {
+  id: string;
+  mission_id: string;
+  task_key: string;
+  title: string;
+  description: string;
+  task_type: 'tool' | 'ai_synthesis' | 'verification' | 'report';
+  tool_id: string | null;
+  tool_input: Record<string, any>;
+  dependencies: string[];
+  parallel_group: string | null;
+  priority: number;
+  risk_level: string;
+  requires_approval: boolean;
+  execution_mode: string;
+  status: 'PENDING' | 'READY' | 'RUNNING' | 'APPROVAL_REQUIRED' | 'WAITING_FOR_INPUT' | 'COMPLETED' | 'FAILED' | 'SKIPPED' | 'CANCELLED';
+  idempotency_key: string;
+  tool_execution_id: string | null;
+  approval_ref: string | null;
+  output_summary: Record<string, any> | null;
+  error_message: string | null;
+  retry_count: number;
+  max_retries: number;
+  gateway_status?: string | null;
+  gateway_duration_ms?: number | null;
+  created_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface MissionEventItem {
+  id: number;
+  mission_id: string;
+  task_id: string | null;
+  event_type: string;
+  from_state: string | null;
+  to_state: string | null;
+  actor_id: string | null;
+  message: string;
+  metadata_json: Record<string, any>;
+  created_at: string;
+}
+
+export interface MissionRecord {
+  id: string;
+  workspace_id: string;
+  title: string;
+  objective: string;
+  status: MissionStatus;
+  execution_mode: MissionExecutionMode;
+  created_by: string;
+  created_by_role: string;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  plan_summary?: { summary?: string; taskCount?: number; replanCount?: number };
+  budget_estimate?: Record<string, any>;
+  restricted_actions?: Array<{ taskKey: string; toolId: string; riskLevel: string; title: string }>;
+  questions?: string[];
+  user_answers?: Record<string, any>;
+  final_report?: Record<string, any> | null;
+  error_message?: string | null;
+  priority: number;
+  replan_count: number;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  taskSummary?: {
+    total_tasks: number;
+    completed_tasks: number;
+    approval_tasks: number;
+    failed_tasks: number;
+  };
+}
+
+export interface MissionDetailsResponse {
+  mission: MissionRecord;
+  tasks: MissionTaskItem[];
+  events: MissionEventItem[];
+  agentRuns: Array<{
+    id: string;
+    node_name: string;
+    status: string;
+    provider?: string;
+    model?: string;
+    input_tokens: number;
+    output_tokens: number;
+    estimated_cost_usd: string | number;
+    started_at: string;
+    completed_at?: string;
+  }>;
+  latestCheckpoint: {
+    id: string;
+    node_name: string;
+    step_number: number;
+    mission_status: string;
+    created_at: string;
+  } | null;
+}
+
+export type CommentAutonomyMode = 'disabled' | 'suggestions_only' | 'approval_required' | 'autonomous';
+
+export interface SocialCommentItem {
+  id: string;
+  workspace_id: string;
+  channel_id: string;
+  channel_name?: string;
+  channel_username?: string;
+  platform: 'instagram' | 'facebook' | 'youtube';
+  platform_comment_id: string;
+  parent_comment_id?: string | null;
+  post_id: string;
+  post_title?: string | null;
+  post_caption?: string | null;
+  author_id?: string | null;
+  author_username?: string | null;
+  author_name: string;
+  comment_text: string;
+  commented_at?: string | null;
+  status: string;
+  duplicate_count?: number;
+  intent?: string | null;
+  sentiment?: 'positive' | 'neutral' | 'negative' | null;
+  language?: string | null;
+  confidence?: number | null;
+  risk_level?: 'LOW' | 'MEDIUM' | 'HIGH' | null;
+  recommended_action?: string | null;
+  requires_approval?: boolean;
+  escalation_reason?: string | null;
+  knowledge_sources?: string[];
+  knowledge_gaps?: string[];
+  guard_findings?: Record<string, any>;
+  draft_id?: string | null;
+  draft_text?: string | null;
+  edited_text?: string | null;
+  final_text?: string | null;
+  draft_status?: string | null;
+  tool_execution_id?: string | null;
+  approval_ref?: string | null;
+  provider_reply_id?: string | null;
+  verified_at?: string | null;
+  failure_reason?: string | null;
+  lead_link_id?: string | null;
+  crm_table?: string | null;
+  crm_record_id?: string | null;
+  lead_status?: string | null;
+  lead_score?: number | null;
+}
+
+export interface CommentAgentChannelSettings {
+  id?: string;
+  workspace_id: string;
+  channel_id: string;
+  autonomy_mode: CommentAutonomyMode;
+  confidence_threshold: number;
+  max_daily_replies: number;
+  reply_cooldown_seconds: number;
+  allowed_intents: string[];
+  blocked_topics: string[];
+  supported_languages: string[];
+  brand_voice?: string | null;
+  quiet_hours: { enabled: boolean; startHour: number; endHour: number; timezone?: string };
+  emergency_paused: boolean;
+  escalation_rules: {
+    alwaysEscalateRefunds?: boolean;
+    alwaysEscalateComplaints?: boolean;
+    alwaysEscalateMissingKnowledge?: boolean;
+  };
+}
+
+export interface CommentEngagementAnalytics {
+  totalComments: number;
+  publishedReplies: number;
+  pendingApprovals: number;
+  escalated: number;
+  ignored: number;
+  failed: number;
+  qualifiedLeads: number;
+  avgConfidence: number;
+  byPlatform: Array<{ platform: string; count: number }>;
+  byIntent: Array<{ intent: string; count: number }>;
+  bySentiment: Array<{ sentiment: string; count: number }>;
+  topKnowledgeGaps: Array<{ gap: string; count: number }>;
+}

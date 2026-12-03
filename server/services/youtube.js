@@ -8,8 +8,8 @@ const { getSetting } = require('../db');
  */
 
 // Generate OAuth URL for Google YouTube login
-function getYouTubeAuthUrl(redirectUri, state) {
-  const clientId = getSetting('GOOGLE_CLIENT_ID');
+async function getYouTubeAuthUrl(redirectUri, state) {
+  const clientId = await getSetting('GOOGLE_CLIENT_ID');
   if (!clientId) {
     throw new Error('GOOGLE_CLIENT_ID is not configured in Settings');
   }
@@ -37,8 +37,8 @@ function getYouTubeAuthUrl(redirectUri, state) {
 
 // Exchange authorization code for tokens
 async function exchangeYouTubeCode(code, redirectUri) {
-  const clientId = getSetting('GOOGLE_CLIENT_ID');
-  const clientSecret = getSetting('GOOGLE_CLIENT_SECRET');
+  const clientId = await getSetting('GOOGLE_CLIENT_ID');
+  const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET');
 
   if (!clientId || !clientSecret) {
     throw new Error('Google Client ID and Client Secret must be configured');
@@ -71,8 +71,8 @@ async function exchangeYouTubeCode(code, redirectUri) {
 
 // Refresh Google access token using refresh_token
 async function refreshYouTubeAccessToken(refreshToken) {
-  const clientId = getSetting('GOOGLE_CLIENT_ID');
-  const clientSecret = getSetting('GOOGLE_CLIENT_SECRET');
+  const clientId = await getSetting('GOOGLE_CLIENT_ID');
+  const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET');
 
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',

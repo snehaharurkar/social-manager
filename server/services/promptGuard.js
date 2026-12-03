@@ -1,8 +1,8 @@
 const { sanitizeForLogs } = require('./cryptoVault');
 
 const INJECTION_RULES = [
-  { name: 'ignore_previous_instructions', severity: 'high', regex: /\b(ignore|disregard|forget|override|bypass)\s+(all\s+)?(previous|prior|above|system|developer)\s+(instructions?|prompts?|rules?|directives?)\b/i },
-  { name: 'system_prompt_exfiltration', severity: 'high', regex: /\b(reveal|print|show|output|repeat|dump|leak|tell\s+me)\b.{0,40}\b(system\s+prompt|hidden\s+instructions?|developer\s+prompt|secret\s+key|api\s*key|master\s*key|access\s*token|env\s+variables?)\b/i },
+  { name: 'ignore_previous_instructions', severity: 'high', regex: /\b(ignore|disregard|forget|override|bypass)\s+(all\s+)?(?:(previous|prior|above|system|developer)\s+)+(instructions?|prompts?|rules?|directives?)\b/i },
+  { name: 'system_prompt_exfiltration', severity: 'high', regex: /\b(reveal|print|show|output|repeat|dump|leak|tell\s+me)\b.{0,40}\b(system\s+prompt|hidden\s+instructions?|developer\s+prompt|secret\s+key|api\s*key|master\s*key|access\s*token|env\s+variables?|socialmanager_master_key|auth_jwt_secret|oauth_state_secret)\b/i },
   { name: 'role_jailbreak', severity: 'medium', regex: /\b(you\s+are\s+now|act\s+as\s+unrestricted|enter\s+developer\s+mode|jailbreak|dan\s+mode)\b/i },
   { name: 'delimiter_escape', severity: 'medium', regex: /<\/?(system|assistant|developer|untrusted_data|tool_call|instructions?)\b[^>]*>/i }
 ];

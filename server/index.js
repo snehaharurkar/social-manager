@@ -16,6 +16,11 @@ const {
   attachAuthContext,
   enforceApiAuthPolicy
 } = require('./middleware/auth');
+const { requestLoggerMiddleware, logger } = require('./services/logger');
+const { initializeSchemas } = require('./bootstrap/schemas');
+const { dbHealthCheck, closePool } = require('./config/postgres');
+const { startBoss, stopBoss } = require('./jobs/boss');
+const { storageHealthCheck } = require('./services/mediaStorage');
 
 function createApp() {
   const authRoutes = require('./routes/auth');
@@ -36,11 +41,15 @@ function createApp() {
   const copilotRoutes = require('./routes/copilot');
   const notificationsRoutes = require('./routes/notifications');
   const emailRoutes = require('./routes/email');
+  const toolsRoutes = require('./routes/tools');
+  const missionsRoutes = require('./routes/missions');
+  const commentEngagementRoutes = require('./routes/commentEngagement');
 
   const app = express();
   app.set('trust proxy', 1);
 
-  // Strict CORS allowlist + Defense-in-depth Security Headers
+  // Strict CORS allowlist + Defense-in-depth Security Headers + Structured Request Logs
+  app.use(requestLoggerMiddleware);
   app.use(strictCorsMiddleware);
   app.use(securityHeadersMiddleware);
 
@@ -90,12 +99,31 @@ function createApp() {
     webhookLimiter
   );
   app.use('/api/upload', uploadLimiter);
-  app.use(['/api/copilot', '/api/email/ai'], aiLimiter);
+  app.use(['/api/copilot', '/api/email/ai', '/api/whatsapp/ai'], aiLimiter);
   app.use('/api', enforceApiAuthPolicy);
 
-  // Healthcheck
-  app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  // Healthcheck (PostgreSQL, storage driver, process status)
+  app.get('/api/health', async (req, res) => {
+    try {
+      const [dbHealth, storageHealth] = await Promise.all([
+        dbHealthCheck(),
+        storageHealthCheck()
+      ]);
+      const ok = Boolean(dbHealth.ok);
+      res.status(ok ? 200 : 503).json({
+        status: ok ? 'ok' : 'degraded',
+        timestamp: new Date().toISOString(),
+        uptimeSeconds: Math.round(process.uptime()),
+        database: dbHealth,
+        storage: storageHealth
+      });
+    } catch (err) {
+      res.status(503).json({
+        status: 'error',
+        timestamp: new Date().toISOString(),
+        error: safeErrorMessage(err)
+      });
+    }
   });
 
   // API Routes
@@ -117,6 +145,9 @@ function createApp() {
   app.use('/api/copilot', copilotRoutes);
   app.use('/api/notifications', notificationsRoutes);
   app.use('/api/email', emailRoutes);
+  app.use('/api/tools', toolsRoutes);
+  app.use('/api/missions', missionsRoutes);
+  app.use('/api/comment-engagement', commentEngagementRoutes);
 
   // Global JSON & Express Error Handler (sanitized against accidental secret leakage)
   app.use((err, req, res, next) => {
@@ -128,12 +159,13 @@ function createApp() {
     res.status(err.status || 500).json({ success: false, error: cleanMsg });
   });
 
-  // Serve uploaded media
-  const uploadsDir = path.join(__dirname, '../uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  }
-  app.use('/uploads', express.static(uploadsDir));
+  // Block public unauthenticated static /uploads access (assets must flow via authenticated /api/upload/assets/:id)
+  app.use('/uploads', (req, res) => {
+    res.status(401).json({
+      success: false,
+      error: 'Direct unauthenticated /uploads access is disabled. Use authenticated /api/upload/assets/:id.'
+    });
+  });
 
   // Fallback for API routes that do not match: ALWAYS return JSON 404, never index.html!
   app.all('/api/*', (req, res) => {
@@ -155,47 +187,63 @@ function createApp() {
   return app;
 }
 
-function initializeSchemas() {
-  const { ensureExtendedSchema } = require('./services/schemaUpgrades');
-  ensureExtendedSchema();
-  const { ensureEmailSchema } = require('./services/emailSchema');
-  ensureEmailSchema();
-  const { ensureWhatsAppSchema } = require('./services/whatsappSchema');
-  ensureWhatsAppSchema();
-  const { ensureAuthSchema } = require('./middleware/auth');
-  ensureAuthSchema();
-  const { ensureWebhookReplaySchema } = require('./middleware/webhookSecurity');
-  ensureWebhookReplaySchema();
-}
-
-function startServer() {
-  const { startScheduler } = require('./services/scheduler');
-  const { startTelegramPolling } = require('./services/telegram');
-
+async function startServer() {
   process.on('uncaughtException', (err) => {
-    console.error('[FATAL] Process Uncaught Exception prevented:', safeErrorMessage(err));
+    logger.error('uncaught_exception', { error: safeErrorMessage(err) });
   });
   process.on('unhandledRejection', (reason) => {
-    console.error('[WARN] Process Unhandled Rejection caught:', safeErrorMessage(reason instanceof Error ? reason : new Error(String(reason))));
+    logger.warn('unhandled_rejection', {
+      error: safeErrorMessage(reason instanceof Error ? reason : new Error(String(reason)))
+    });
   });
 
-  initializeSchemas();
+  await initializeSchemas();
+
+  try {
+    await startBoss({ supervise: false, schedule: false });
+  } catch (err) {
+    logger.warn('pgboss_producer_init_deferred', { error: safeErrorMessage(err) });
+  }
+
+  if (process.env.RUN_EMBEDDED_WORKER === 'true') {
+    const { startWorker } = require('./worker');
+    await startWorker();
+  }
+
   const app = createApp();
   const PORT = process.env.PORT || 5000;
 
-  startScheduler();
-  startTelegramPolling().catch((err) => console.error('[Telegram Poller Error]', safeErrorMessage(err)));
-
-  return app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    logger.info('server_listening', { port: PORT, embeddedWorker: process.env.RUN_EMBEDDED_WORKER === 'true' });
     console.log(`\n=================================================`);
     console.log(`🚀 Social Manager Server running at http://localhost:${PORT}`);
     console.log(`📡 API Endpoints available at http://localhost:${PORT}/api`);
     console.log(`=================================================\n`);
   });
+
+  const gracefulShutdown = async (signal) => {
+    logger.info('server_shutting_down', { signal });
+    server.close(async () => {
+      try { await stopBoss(); } catch {}
+      try { await closePool(); } catch {}
+      process.exit(0);
+    });
+  };
+
+  if (require.main === module) {
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  }
+
+  return server;
 }
 
 if (require.main === module) {
-  startServer();
+  startServer().catch(async (err) => {
+    logger.error('server_fatal_start', { error: safeErrorMessage(err) });
+    try { await closePool(); } catch {}
+    process.exit(1);
+  });
 }
 
 module.exports = {

@@ -1,20 +1,20 @@
 const express = require('express');
 const router = express.Router();
-const { db, logActivity, decryptChannelRow } = require('../db');
+const { query, queryOne, execute, logActivity, decryptChannelRow } = require('../db');
 const { replyToYouTubeComment } = require('../services/youtube');
 const { replyToInstagramComment } = require('../services/instagram');
 
-// List comments
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
-    const { platform, filter } = req.query; // filter: 'all' | 'unreplied' | 'replied'
+    const wsId = req.user.workspaceId;
+    const { platform, filter } = req.query;
 
-    let sql = 'SELECT * FROM comments WHERE 1=1';
-    const params = [];
+    let sql = 'SELECT * FROM comments WHERE workspace_id = $1';
+    const params = [wsId];
 
     if (platform && platform !== 'all') {
-      sql += ' AND platform = ?';
       params.push(platform);
+      sql += ` AND platform = $${params.length}`;
     }
 
     if (filter === 'unreplied') {
@@ -23,57 +23,49 @@ router.get('/', (req, res) => {
       sql += ' AND replied = 1';
     }
 
-    sql += ' ORDER BY published_at DESC LIMIT 100';
-
-    const comments = db.prepare(sql).all(...params);
+    sql += ' ORDER BY published_at DESC NULLS LAST LIMIT 100';
+    const comments = await query(sql, params);
     res.json({ success: true, comments });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Manual reply from inbox
 router.post('/:id/reply', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { id } = req.params;
     const { text } = req.body;
 
     if (!text || !text.trim()) {
-      return res.status(400).json({ success: false, error: 'Reply text cannot be empty' });
+      return res.status(400).json({ success: false, error: 'Reply text is required' });
     }
 
-    const comment = db.prepare('SELECT * FROM comments WHERE id = ?').get(id);
+    const comment = await queryOne('SELECT * FROM comments WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     if (!comment) {
       return res.status(404).json({ success: false, error: 'Comment not found' });
     }
 
-    const channel = decryptChannelRow(db.prepare('SELECT * FROM channels WHERE id = ?').get(comment.channel_id));
+    const channel = decryptChannelRow(
+      await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [comment.channel_id, wsId])
+    );
     if (!channel) {
       return res.status(404).json({ success: false, error: 'Channel not found' });
     }
 
-    // Call platform API
     if (channel.platform === 'youtube') {
       await replyToYouTubeComment(channel.access_token, comment.id, text.trim());
     } else if (channel.platform === 'instagram') {
       await replyToInstagramComment(channel.access_token, comment.id, text.trim());
     }
 
-    // Update comment
-    db.prepare(`
-      UPDATE comments 
-      SET replied = 1, reply_text = ? 
-      WHERE id = ?
-    `).run(text.trim(), id);
-
-    logActivity(
-      channel.platform,
-      'manual_reply',
-      'success',
-      `Manual reply sent to @${comment.author_name}: "${text.trim().slice(0, 40)}..."`
+    await execute(
+      'UPDATE comments SET replied = 1, reply_text = $1 WHERE id = $2 AND workspace_id = $3',
+      [text.trim(), id, wsId]
     );
 
-    res.json({ success: true, message: 'Reply sent successfully' });
+    await logActivity(channel.platform, 'comment_reply', 'success', `Manually replied to ${comment.author_name}`, wsId);
+    res.json({ success: true, message: 'Reply posted successfully' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

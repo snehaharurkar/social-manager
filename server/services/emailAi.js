@@ -1,6 +1,7 @@
 const { generateAiCompletion, getAvailableAiProviders } = require('./ai');
 const { getSetting } = require('../db');
 const { wrapUntrustedData } = require('./promptGuard');
+const { getCurrentWorkspaceId } = require('./requestContext');
 
 function parseJsonSafe(rawText, fallback) {
   if (!rawText) return fallback;
@@ -23,26 +24,27 @@ function parseJsonSafe(rawText, fallback) {
   }
 }
 
-function getAiPrefs(overrides = {}) {
+async function getAiPrefs(overrides = {}, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
   return {
-    provider: overrides.provider || getSetting('EMAIL_AI_PROVIDER') || 'auto',
-    model: overrides.model !== undefined ? overrides.model : (getSetting('EMAIL_AI_MODEL') || ''),
-    tone: overrides.tone || getSetting('EMAIL_AI_DEFAULT_TONE') || 'professional',
+    provider: overrides.provider || (await getSetting('EMAIL_AI_PROVIDER', wsId)) || 'auto',
+    model: overrides.model !== undefined ? overrides.model : ((await getSetting('EMAIL_AI_MODEL', wsId)) || ''),
+    tone: overrides.tone || (await getSetting('EMAIL_AI_DEFAULT_TONE', wsId)) || 'professional',
     customInstructions: overrides.customInstructions !== undefined
       ? overrides.customInstructions
-      : (getSetting('EMAIL_AI_CUSTOM_INSTRUCTIONS') || '')
+      : ((await getSetting('EMAIL_AI_CUSTOM_INSTRUCTIONS', wsId)) || '')
   };
 }
 
-function ensureAiConfigured() {
-  const status = getAvailableAiProviders();
-  if (!status.geminiConfigured && !status.openAiConfigured) {
-    throw new Error('No AI provider configured. Add a Google Gemini or OpenAI API key in Settings.');
+async function ensureAiConfigured(workspaceId = null) {
+  const status = await getAvailableAiProviders(getCurrentWorkspaceId(workspaceId));
+  if (!status.anyConfigured && !status.geminiConfigured && !status.openAiConfigured) {
+    throw new Error('No AI provider configured. Add an AI provider API key (Gemini, OpenAI, Anthropic, Groq, or Local) in Settings.');
   }
 }
 
 async function generateOrTransformEmail({
-  mode = 'generate', // 'generate' | 'rewrite' | 'shorten' | 'expand' | 'improve' | 'correct' | 'tone' | 'subjects' | 'reply_draft' | 'followup'
+  mode = 'generate',
   prompt = '',
   subject = '',
   body = '',
@@ -51,12 +53,14 @@ async function generateOrTransformEmail({
   contact = null,
   threadHistory = [],
   provider = '',
-  model = ''
+  model = '',
+  workspaceId = null
 }) {
-  ensureAiConfigured();
-  const prefs = getAiPrefs({ provider, model, tone, customInstructions });
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  await ensureAiConfigured(wsId);
+  const prefs = await getAiPrefs({ provider, model, tone, customInstructions }, wsId);
 
-  const brandName = getSetting('BRAND_NAME') || 'SocialManager';
+  const brandName = (await getSetting('BRAND_NAME', wsId)) || 'SocialManager';
   const contactContext = contact
     ? `Recipient Contact Data:\n- Name: ${contact.name || contact.first_name || 'Unknown'}\n- Email: ${contact.email || ''}\n- Company: ${contact.company || ''}\n- Job Title: ${contact.job_title || ''}\n- Lead Status: ${contact.lead_status || ''}\n- Tags: ${JSON.stringify(contact.tags || [])}\n- Notes: ${contact.notes || ''}`
     : '';
@@ -66,7 +70,7 @@ async function generateOrTransformEmail({
         'email_thread',
         'Conversation History (oldest to newest):\n' + threadHistory
           .slice(-8)
-          .map(m => `[${m.direction === 'outbound' ? 'Us' : (m.from_name || m.from_email || 'Sender')}] Subject: ${m.subject || ''}\n${(m.body_text || m.snippet || '').slice(0, 700)}`)
+          .map((m) => `[${m.direction === 'outbound' ? 'Us' : (m.from_name || m.from_email || 'Sender')}] Subject: ${m.subject || ''}\n${(m.body_text || m.snippet || '').slice(0, 700)}`)
           .join('\n---\n'),
         { maxLength: 6000 }
       )
@@ -128,7 +132,9 @@ Return STRICT JSON only (no markdown wrapper) matching this schema:
     preferredModel: prefs.model,
     temperature: 0.65,
     maxTokens: 1100,
-    responseMimeType: 'application/json'
+    responseMimeType: 'application/json',
+    workspaceId: wsId,
+    taskType: `email_${mode || 'generate'}`
   });
 
   if (!out || !out.reply) {
@@ -165,13 +171,15 @@ async function analyzeEmailThreadWithAi({
   bodyText = '',
   threadMessages = [],
   provider = '',
-  model = ''
+  model = '',
+  workspaceId = null
 }) {
-  ensureAiConfigured();
-  const prefs = getAiPrefs({ provider, model });
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  await ensureAiConfigured(wsId);
+  const prefs = await getAiPrefs({ provider, model }, wsId);
 
   const historyBlock = Array.isArray(threadMessages) && threadMessages.length > 0
-    ? threadMessages.map(m => `[${m.direction} | ${m.from_email || ''}] ${m.subject || ''}\n${(m.body_text || m.snippet || '').slice(0, 1200)}`).join('\n---\n')
+    ? threadMessages.map((m) => `[${m.direction} | ${m.from_email || ''}] ${m.subject || ''}\n${(m.body_text || m.snippet || '').slice(0, 1200)}`).join('\n---\n')
     : `[inbound | ${fromEmail}] ${subject}\n${bodyText.slice(0, 2500)}`;
 
   const systemPrompt = `You analyze incoming customer/prospect emails and email threads.
@@ -202,7 +210,9 @@ Return STRICT JSON only matching:
     preferredModel: prefs.model,
     temperature: 0.25,
     maxTokens: 900,
-    responseMimeType: 'application/json'
+    responseMimeType: 'application/json',
+    workspaceId: wsId,
+    taskType: 'email_thread_analysis'
   });
 
   if (!out || !out.reply) {
@@ -253,11 +263,13 @@ async function generateResponsiveEmailTemplate({
   ctaText = 'Learn More',
   ctaUrl = 'https://example.com',
   provider = '',
-  model = ''
+  model = '',
+  workspaceId = null
 }) {
-  ensureAiConfigured();
-  const prefs = getAiPrefs({ provider, model });
-  const resolvedBrand = brandName || getSetting('BRAND_NAME') || 'SocialManager';
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  await ensureAiConfigured(wsId);
+  const prefs = await getAiPrefs({ provider, model }, wsId);
+  const resolvedBrand = brandName || (await getSetting('BRAND_NAME', wsId)) || 'SocialManager';
 
   const systemPrompt = `You build email-client-safe HTML templates using table-based layouts (role="presentation", max-width:600px, inline CSS ONLY, NO CSS Grid/Flexbox/position:fixed/external stylesheets so Gmail, Outlook Desktop, and Apple Mail render reliably).
 Supports merge variables: {{name}}, {{first_name}}, {{company}}, {{email}}.
@@ -277,7 +289,9 @@ Return STRICT JSON only:
     preferredModel: prefs.model,
     temperature: 0.6,
     maxTokens: 1600,
-    responseMimeType: 'application/json'
+    responseMimeType: 'application/json',
+    workspaceId: wsId,
+    taskType: 'email_template'
   });
 
   const parsed = parseJsonSafe(out?.reply, null);

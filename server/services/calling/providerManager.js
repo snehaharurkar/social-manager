@@ -1,9 +1,11 @@
 const VapiProvider = require('./vapiProvider');
 const RetellProvider = require('./retellProvider');
 const OmniDimensionProvider = require('./omniDimensionProvider');
-const { db, getSetting, setSetting, logActivity } = require('../../db');
+const { queryOne, getSetting, setSetting, logActivity } = require('../../db');
+const { getCurrentWorkspaceId } = require('../requestContext');
 const { isMaskedPlaceholder } = require('../cryptoVault');
 const { formatPhoneNumber, isNumberSuppressed } = require('../vapi');
+const { assertSafeTargetUrl } = require('../ssrfGuard');
 
 class ProviderManager {
   constructor() {
@@ -18,8 +20,9 @@ class ProviderManager {
    * Get the ID of the currently active default calling provider.
    * @returns {string} 'vapi' | 'retell' | 'omnidimension'
    */
-  getActiveProviderId() {
-    const active = getSetting('ACTIVE_CALLING_PROVIDER');
+  async getActiveProviderId(workspaceId = null) {
+    const wsId = getCurrentWorkspaceId(workspaceId);
+    const active = await getSetting('ACTIVE_CALLING_PROVIDER', wsId);
     if (active && this.providers[active.toLowerCase()]) {
       return active.toLowerCase();
     }
@@ -30,13 +33,14 @@ class ProviderManager {
    * Set the active default calling provider.
    * @param {string} providerId
    */
-  setActiveProviderId(providerId) {
+  async setActiveProviderId(providerId, workspaceId = null) {
+    const wsId = getCurrentWorkspaceId(workspaceId);
     const id = String(providerId || '').toLowerCase();
     if (!this.providers[id]) {
       throw new Error(`Unsupported calling provider: ${providerId}. Supported: ${Object.keys(this.providers).join(', ')}`);
     }
-    setSetting('ACTIVE_CALLING_PROVIDER', id);
-    logActivity('calling', 'provider_switched', 'success', `Switched active calling provider to ${this.providers[id].name}`);
+    await setSetting('ACTIVE_CALLING_PROVIDER', id, wsId);
+    await logActivity('calling', 'provider_switched', 'success', `Switched active calling provider to ${this.providers[id].name}`, wsId);
     return { success: true, activeProvider: id, name: this.providers[id].name };
   }
 
@@ -44,19 +48,20 @@ class ProviderManager {
    * Resolve a provider instance by ID, or fallback to the active provider.
    * @param {string} [providerId]
    */
-  getProvider(providerId) {
+  async getProvider(providerId, workspaceId = null) {
     if (providerId && this.providers[providerId.toLowerCase()]) {
       return this.providers[providerId.toLowerCase()];
     }
-    const activeId = this.getActiveProviderId();
+    const activeId = await this.getActiveProviderId(workspaceId);
     return this.providers[activeId] || this.providers.vapi;
   }
 
   /**
    * Get diagnostic and configuration state for all registered providers.
    */
-  async listProviders() {
-    const activeId = this.getActiveProviderId();
+  async listProviders(workspaceId = null) {
+    const wsId = getCurrentWorkspaceId(workspaceId);
+    const activeId = await this.getActiveProviderId(wsId);
     const result = [];
 
     for (const [id, provider] of Object.entries(this.providers)) {
@@ -91,7 +96,7 @@ class ProviderManager {
    * @param {string} providerId
    */
   async testProvider(providerId) {
-    const provider = this.getProvider(providerId);
+    const provider = await this.getProvider(providerId);
     return await provider.testConnection();
   }
 
@@ -100,7 +105,7 @@ class ProviderManager {
    * @param {string} providerId
    */
   async listAssistants(providerId) {
-    const provider = this.getProvider(providerId);
+    const provider = await this.getProvider(providerId);
     return await provider.listAssistants();
   }
 
@@ -109,50 +114,56 @@ class ProviderManager {
    * @param {string} providerId
    */
   async listPhoneNumbers(providerId) {
-    const provider = this.getProvider(providerId);
+    const provider = await this.getProvider(providerId);
     return await provider.listPhoneNumbers();
   }
 
   /**
    * Save credentials and configuration for a specific provider.
    */
-  saveProviderConfig(providerId, config = {}) {
+  async saveProviderConfig(providerId, config = {}, workspaceId = null) {
+    const wsId = getCurrentWorkspaceId(workspaceId);
     const id = String(providerId || '').toLowerCase();
     if (!this.providers[id]) {
       throw new Error(`Unknown provider: ${providerId}`);
     }
 
     if (id === 'vapi') {
-      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) setSetting('VAPI_API_KEY', config.apiKey);
-      if (config.assistantId !== undefined) setSetting('VAPI_ASSISTANT_ID', config.assistantId);
-      if (config.phoneNumberId !== undefined) setSetting('VAPI_PHONE_NUMBER_ID', config.phoneNumberId);
+      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) await setSetting('VAPI_API_KEY', config.apiKey, wsId);
+      if (config.assistantId !== undefined) await setSetting('VAPI_ASSISTANT_ID', config.assistantId, wsId);
+      if (config.phoneNumberId !== undefined) await setSetting('VAPI_PHONE_NUMBER_ID', config.phoneNumberId, wsId);
     } else if (id === 'retell') {
-      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) setSetting('RETELL_API_KEY', config.apiKey);
-      if (config.agentId !== undefined) setSetting('RETELL_AGENT_ID', config.agentId);
-      if (config.phoneNumber !== undefined) setSetting('RETELL_PHONE_NUMBER', config.phoneNumber);
+      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) await setSetting('RETELL_API_KEY', config.apiKey, wsId);
+      if (config.agentId !== undefined) await setSetting('RETELL_AGENT_ID', config.agentId, wsId);
+      if (config.phoneNumber !== undefined) await setSetting('RETELL_PHONE_NUMBER', config.phoneNumber, wsId);
     } else if (id === 'omnidimension') {
-      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) setSetting('OMNIDIMENSION_API_KEY', config.apiKey);
-      if (config.agentId !== undefined) setSetting('OMNIDIMENSION_AGENT_ID', config.agentId);
-      if (config.phoneNumber !== undefined) setSetting('OMNIDIMENSION_PHONE_NUMBER', config.phoneNumber);
-      if (config.baseUrl !== undefined) setSetting('OMNIDIMENSION_BASE_URL', config.baseUrl);
+      if (config.apiKey !== undefined && !isMaskedPlaceholder(config.apiKey)) await setSetting('OMNIDIMENSION_API_KEY', config.apiKey, wsId);
+      if (config.agentId !== undefined) await setSetting('OMNIDIMENSION_AGENT_ID', config.agentId, wsId);
+      if (config.phoneNumber !== undefined) await setSetting('OMNIDIMENSION_PHONE_NUMBER', config.phoneNumber, wsId);
+      if (config.baseUrl !== undefined) {
+        const cleanUrl = String(config.baseUrl || '').trim();
+        if (cleanUrl) await assertSafeTargetUrl(cleanUrl, { workspaceId: wsId });
+        await setSetting('OMNIDIMENSION_BASE_URL', cleanUrl, wsId);
+      }
     }
 
-    logActivity('calling', 'provider_config_saved', 'success', `Updated settings for ${this.providers[id].name}`);
+    await logActivity('calling', 'provider_config_saved', 'success', `Updated settings for ${this.providers[id].name}`, wsId);
     return { success: true, message: `Configuration saved for ${this.providers[id].name}` };
   }
 
   /**
    * Initiate an outbound call to an individual lead via the chosen provider.
    */
-  async dispatchCall({ leadId, providerId, customOpeningMessage, assistantId, fromNumber, campaignId }) {
-    const lead = db.prepare('SELECT * FROM calling_leads WHERE id = ?').get(leadId);
+  async dispatchCall({ leadId, providerId, customOpeningMessage, assistantId, fromNumber, campaignId, workspaceId = null }) {
+    const wsId = getCurrentWorkspaceId(workspaceId);
+    const lead = await queryOne('SELECT * FROM calling_leads WHERE id = $1 AND workspace_id = $2', [leadId, wsId]);
     if (!lead) {
       throw new Error(`Lead #${leadId} not found`);
     }
 
     // Check DNC suppression
-    const formattedPhone = formatPhoneNumber(lead.phone);
-    if (isNumberSuppressed(formattedPhone) || lead.status === 'dnc') {
+    const formattedPhone = formatPhoneNumber(lead.phone_number || lead.phone);
+    if ((await isNumberSuppressed(formattedPhone, wsId)) || lead.call_status === 'dnc' || lead.do_not_contact === 1) {
       throw new Error(`Phone number ${formattedPhone} is on the Do Not Call (DNC) list.`);
     }
 
@@ -160,12 +171,12 @@ class ProviderManager {
     let resolvedProviderId = providerId;
     let campaign = null;
     if (campaignId || lead.campaign_id) {
-      campaign = db.prepare('SELECT * FROM calling_campaigns WHERE id = ?').get(campaignId || lead.campaign_id);
+      campaign = await queryOne('SELECT * FROM calling_campaigns WHERE id = $1 AND workspace_id = $2', [campaignId || lead.campaign_id, wsId]);
       if (!resolvedProviderId && campaign && campaign.provider) {
         resolvedProviderId = campaign.provider;
       }
     }
-    const provider = this.getProvider(resolvedProviderId);
+    const provider = await this.getProvider(resolvedProviderId, wsId);
 
     // Call validation on the provider
     const validation = await provider.validateConfig();
@@ -188,41 +199,47 @@ class ProviderManager {
   /**
    * Sync call outcome, transcript, recording, and duration from provider API.
    */
-  async syncCall(callId, providerId) {
+  async syncCall(callId, providerId, workspaceId = null) {
     // If providerId not given, lookup call in call_logs to detect provider
     let targetProviderId = providerId;
     if (!targetProviderId) {
-      const callLog = db.prepare('SELECT provider FROM call_logs WHERE vapi_call_id = ?').get(callId);
+      const callLog = await queryOne('SELECT provider, workspace_id FROM call_logs WHERE external_call_id = $1', [callId]);
       if (callLog && callLog.provider) {
         targetProviderId = callLog.provider;
       }
+      if (!workspaceId && callLog?.workspace_id) {
+        workspaceId = callLog.workspace_id;
+      }
     }
 
-    const provider = this.getProvider(targetProviderId);
+    const provider = await this.getProvider(targetProviderId, workspaceId);
     return await provider.syncCallDetails(callId);
   }
 
   /**
    * End an active call.
    */
-  async endCall(callId, providerId) {
+  async endCall(callId, providerId, workspaceId = null) {
     let targetProviderId = providerId;
     if (!targetProviderId) {
-      const callLog = db.prepare('SELECT provider FROM call_logs WHERE vapi_call_id = ?').get(callId);
+      const callLog = await queryOne('SELECT provider, workspace_id FROM call_logs WHERE external_call_id = $1', [callId]);
       if (callLog && callLog.provider) {
         targetProviderId = callLog.provider;
       }
+      if (!workspaceId && callLog?.workspace_id) {
+        workspaceId = callLog.workspace_id;
+      }
     }
 
-    const provider = this.getProvider(targetProviderId);
+    const provider = await this.getProvider(targetProviderId, workspaceId);
     return await provider.endCall(callId);
   }
 
   /**
    * Route incoming provider webhook to the appropriate provider adapter.
    */
-  async processWebhook(providerId, payload, headers) {
-    const provider = this.getProvider(providerId);
+  async processWebhook(providerId, payload, headers, workspaceId = null) {
+    const provider = await this.getProvider(providerId, workspaceId);
     return await provider.processWebhook(payload, headers);
   }
 }

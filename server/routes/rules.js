@@ -1,22 +1,45 @@
 const express = require('express');
 const router = express.Router();
-const { db, logActivity } = require('../db');
-const { matchRule } = require('../services/scheduler');
+const { query, queryOne, execute, logActivity } = require('../db');
 const { polishReplyWithAi } = require('../services/ai');
 
-// List all rules
-router.get('/', (req, res) => {
+function matchRule(commentText, rule) {
+  if (!rule.is_active) return false;
+  const text = (commentText || '').trim().toLowerCase();
+  const keywords = (rule.keywords || '')
+    .split(',')
+    .map(k => k.trim().toLowerCase())
+    .filter(Boolean);
+  if (keywords.length === 0) return false;
+
+  switch (rule.trigger_type) {
+    case 'exact':
+      return keywords.some(k => text === k);
+    case 'starts_with':
+      return keywords.some(k => text.startsWith(k));
+    case 'regex':
+      return keywords.some(k => {
+        try { return new RegExp(k, 'i').test(commentText || ''); } catch { return false; }
+      });
+    case 'contains':
+    default:
+      return keywords.some(k => text.includes(k));
+  }
+}
+
+router.get('/', async (req, res) => {
   try {
-    const rules = db.prepare('SELECT * FROM rules ORDER BY created_at DESC').all();
+    const wsId = req.user.workspaceId;
+    const rules = await query('SELECT * FROM rules WHERE workspace_id = $1 ORDER BY created_at DESC', [wsId]);
     res.json({ success: true, rules });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Create a new rule
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const {
       name,
       platform = 'all',
@@ -32,76 +55,69 @@ router.post('/', (req, res) => {
       return res.status(400).json({ success: false, error: 'Name, keywords, and reply template are required.' });
     }
 
-    const stmt = db.prepare(`
-      INSERT INTO rules (
-        name, platform, trigger_type, keywords, reply_template, 
+    const row = await queryOne(
+      `INSERT INTO rules (
+        workspace_id, name, platform, trigger_type, keywords, reply_template,
         use_ai_polish, ai_prompt, cooldown_seconds, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `);
-
-    const result = stmt.run(
-      name.trim(),
-      platform,
-      trigger_type,
-      keywords.trim(),
-      reply_template.trim(),
-      use_ai_polish ? 1 : 0,
-      ai_prompt ? ai_prompt.trim() : '',
-      Number(cooldown_seconds) || 60
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1)
+      RETURNING id`,
+      [
+        wsId,
+        name.trim(),
+        platform,
+        trigger_type,
+        keywords.trim(),
+        reply_template.trim(),
+        use_ai_polish ? 1 : 0,
+        ai_prompt ? ai_prompt.trim() : '',
+        Number(cooldown_seconds) || 60
+      ]
     );
 
-    logActivity(platform, 'rule_created', 'success', `Created auto-reply rule "${name}"`);
-    res.json({ success: true, ruleId: Number(result.lastInsertRowid) });
+    await logActivity(platform, 'rule_created', 'success', `Created auto-reply rule "${name}"`, wsId);
+    res.json({ success: true, ruleId: Number(row.id) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Update a rule
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { id } = req.params;
-    const {
-      name,
-      platform,
-      trigger_type,
-      keywords,
-      reply_template,
-      use_ai_polish,
-      ai_prompt,
-      cooldown_seconds,
-      is_active
-    } = req.body;
+    const { name, platform, trigger_type, keywords, reply_template, use_ai_polish, ai_prompt, cooldown_seconds, is_active } = req.body;
 
-    const existing = db.prepare('SELECT * FROM rules WHERE id = ?').get(id);
+    const existing = await queryOne('SELECT * FROM rules WHERE id = $1 AND workspace_id = $2', [Number(id), wsId]);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Rule not found' });
     }
 
-    db.prepare(`
-      UPDATE rules SET
-        name = COALESCE(?, name),
-        platform = COALESCE(?, platform),
-        trigger_type = COALESCE(?, trigger_type),
-        keywords = COALESCE(?, keywords),
-        reply_template = COALESCE(?, reply_template),
-        use_ai_polish = COALESCE(?, use_ai_polish),
-        ai_prompt = COALESCE(?, ai_prompt),
-        cooldown_seconds = COALESCE(?, cooldown_seconds),
-        is_active = COALESCE(?, is_active),
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      name !== undefined ? name.trim() : null,
-      platform,
-      trigger_type,
-      keywords !== undefined ? keywords.trim() : null,
-      reply_template !== undefined ? reply_template.trim() : null,
-      use_ai_polish !== undefined ? (use_ai_polish ? 1 : 0) : null,
-      ai_prompt !== undefined ? ai_prompt.trim() : null,
-      cooldown_seconds !== undefined ? Number(cooldown_seconds) : null,
-      is_active !== undefined ? (is_active ? 1 : 0) : null,
-      id
+    await execute(
+      `UPDATE rules SET
+        name = COALESCE($1, name),
+        platform = COALESCE($2, platform),
+        trigger_type = COALESCE($3, trigger_type),
+        keywords = COALESCE($4, keywords),
+        reply_template = COALESCE($5, reply_template),
+        use_ai_polish = COALESCE($6, use_ai_polish),
+        ai_prompt = COALESCE($7, ai_prompt),
+        cooldown_seconds = COALESCE($8, cooldown_seconds),
+        is_active = COALESCE($9, is_active),
+        updated_at = NOW()
+      WHERE id = $10 AND workspace_id = $11`,
+      [
+        name !== undefined ? name.trim() : null,
+        platform ?? null,
+        trigger_type ?? null,
+        keywords !== undefined ? keywords.trim() : null,
+        reply_template !== undefined ? reply_template.trim() : null,
+        use_ai_polish !== undefined ? (use_ai_polish ? 1 : 0) : null,
+        ai_prompt !== undefined ? ai_prompt.trim() : null,
+        cooldown_seconds !== undefined ? Number(cooldown_seconds) : null,
+        is_active !== undefined ? (is_active ? 1 : 0) : null,
+        Number(id),
+        wsId
+      ]
     );
 
     res.json({ success: true, message: 'Rule updated' });
@@ -110,12 +126,11 @@ router.put('/:id', (req, res) => {
   }
 });
 
-// Delete a rule
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   try {
-    const { id } = req.params;
-    const info = db.prepare('DELETE FROM rules WHERE id = ?').run(id);
-    if (info.changes === 0) {
+    const wsId = req.user.workspaceId;
+    const info = await execute('DELETE FROM rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
+    if (info.rowCount === 0) {
       return res.status(404).json({ success: false, error: 'Rule not found' });
     }
     res.json({ success: true, message: 'Rule deleted' });
@@ -124,44 +139,37 @@ router.delete('/:id', (req, res) => {
   }
 });
 
-// Test comment against rules (Simulator / Sandbox)
 router.post('/test', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { text, platform = 'all', author_name = 'Alex' } = req.body;
     if (!text) {
       return res.status(400).json({ success: false, error: 'Please provide test comment text' });
     }
 
-    const rules = db.prepare(`
-      SELECT * FROM rules 
-      WHERE is_active = 1 AND (platform = 'all' OR platform = ?)
-    `).all(platform);
+    const rules = await query(
+      `SELECT * FROM rules WHERE workspace_id = $1 AND is_active = 1 AND (platform = 'all' OR platform = $2)`,
+      [wsId, platform]
+    );
 
     for (const rule of rules) {
       if (matchRule(text, rule)) {
-        let reply = rule.reply_template.replace(/\{name\}/gi, author_name);
+        const reply = rule.reply_template.replace(/\{name\}/gi, author_name);
         let aiPolished = null;
-
         if (rule.use_ai_polish) {
           aiPolished = await polishReplyWithAi(reply, text, rule.ai_prompt);
         }
-
         return res.json({
           success: true,
           matched: true,
-          rule: { id: rule.id, name: rule.name, trigger_type: rule.trigger_type },
-          finalReply: aiPolished || reply,
+          ruleName: rule.name,
           rawReply: reply,
-          usedAi: !!rule.use_ai_polish
+          aiPolishedReply: aiPolished || reply
         });
       }
     }
 
-    res.json({
-      success: true,
-      matched: false,
-      message: 'No active rule matched this test comment.'
-    });
+    res.json({ success: true, matched: false, message: 'No rules matched that comment' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

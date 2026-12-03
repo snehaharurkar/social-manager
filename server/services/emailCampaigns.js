@@ -1,42 +1,42 @@
-const { db, createNotification } = require('../db');
+const { query, queryOne, execute, parseJsonField, createNotification } = require('../db');
+const { getCurrentWorkspaceId } = require('./requestContext');
 const { filterContactsBySegment, isEmailSuppressed } = require('./emailContacts');
 const { sendEmailMessage, resolveEmailAccount, logEmailAudit } = require('./emailService');
 
-function prepareCampaignRecipients(campaignId, explicitEmails = null) {
-  const campaign = db.prepare('SELECT * FROM email_campaigns WHERE id = ?').get(campaignId);
+async function prepareCampaignRecipients(campaignId, explicitEmails = null, workspaceId = null) {
+  const campaign = workspaceId
+    ? await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campaignId, workspaceId])
+    : await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campaignId]);
   if (!campaign) throw new Error('Campaign not found');
+  const wsId = campaign.workspace_id;
 
   let contacts = [];
   if (Array.isArray(explicitEmails) && explicitEmails.length > 0) {
     for (const item of explicitEmails) {
       const email = String(typeof item === 'string' ? item : item.email || '').trim().toLowerCase();
       if (!email) continue;
-      if (campaign.exclude_unsubscribed && isEmailSuppressed(email)) continue;
-      const existing = db.prepare('SELECT * FROM email_contacts WHERE email = ?').get(email);
-      contacts.push(existing || { id: null, email, name: item.name || email.split('@')[0], company: item.company || '', custom_fields: {} });
+      if (campaign.exclude_unsubscribed && (await isEmailSuppressed(email, wsId))) continue;
+      const existing = await queryOne('SELECT * FROM email_contacts WHERE workspace_id = $1 AND email = $2', [wsId, email]);
+      contacts.push(
+        existing || { id: null, email, name: item.name || email.split('@')[0], company: item.company || '', custom_fields: {} }
+      );
     }
   } else {
     let segmentRules = {};
     if (campaign.segment_id) {
-      const seg = db.prepare('SELECT * FROM email_segments WHERE id = ?').get(campaign.segment_id);
-      if (seg) {
-        try { segmentRules = JSON.parse(seg.rules_json || '{}'); } catch {}
-      }
+      const seg = await queryOne('SELECT * FROM email_segments WHERE id = $1 AND workspace_id = $2', [campaign.segment_id, wsId]);
+      if (seg) segmentRules = parseJsonField(seg.rules_json, {});
     } else if (campaign.segment_rules_json) {
-      try { segmentRules = JSON.parse(campaign.segment_rules_json || '{}'); } catch {}
+      segmentRules = parseJsonField(campaign.segment_rules_json, {});
     }
 
-    contacts = filterContactsBySegment({
+    contacts = await filterContactsBySegment({
       listId: campaign.list_id || null,
       segmentRules,
-      excludeUnsubscribed: Boolean(campaign.exclude_unsubscribed)
+      excludeUnsubscribed: Boolean(campaign.exclude_unsubscribed),
+      workspaceId: wsId
     });
   }
-
-  const insertRec = db.prepare(`
-    INSERT OR IGNORE INTO email_campaign_recipients (campaign_id, contact_id, email, variables_json, status)
-    VALUES (?, ?, ?, ?, 'pending')
-  `);
 
   for (const c of contacts) {
     const vars = {
@@ -47,97 +47,112 @@ function prepareCampaignRecipients(campaignId, explicitEmails = null) {
       email: c.email,
       ...(c.custom_fields || {})
     };
-    insertRec.run(campaignId, c.id || null, c.email, JSON.stringify(vars));
+    await execute(
+      `INSERT INTO email_campaign_recipients (workspace_id, campaign_id, contact_id, email, variables_json, status)
+       VALUES ($1, $2, $3, $4, $5::jsonb, 'pending')
+       ON CONFLICT (campaign_id, email) DO NOTHING`,
+      [wsId, campaignId, c.id || null, c.email, JSON.stringify(vars)]
+    );
   }
 
-  const total = db.prepare('SELECT COUNT(*) as c FROM email_campaign_recipients WHERE campaign_id = ?').get(campaignId).c;
-  db.prepare('UPDATE email_campaigns SET total_recipients = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(total, campaignId);
+  const totalRow = await queryOne('SELECT COUNT(*)::int AS c FROM email_campaign_recipients WHERE campaign_id = $1', [campaignId]);
+  const total = totalRow?.c || 0;
+  await execute('UPDATE email_campaigns SET total_recipients = $1, updated_at = NOW() WHERE id = $2', [total, campaignId]);
   return { totalRecipients: total };
 }
 
-function recalculateCampaignMetrics(campaignId) {
-  const counts = db.prepare(`
-    SELECT
-      COUNT(*) as total,
-      SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) as sent,
-      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
-      SUM(CASE WHEN status = 'bounced' THEN 1 ELSE 0 END) as bounced,
-      SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) as opens,
-      SUM(CASE WHEN clicked_at IS NOT NULL THEN 1 ELSE 0 END) as clicks,
-      SUM(CASE WHEN replied_at IS NOT NULL THEN 1 ELSE 0 END) as replies
-    FROM email_campaign_recipients
-    WHERE campaign_id = ?
-  `).get(campaignId);
+async function recalculateCampaignMetrics(campaignId) {
+  const counts = await queryOne(
+    `SELECT
+       COUNT(*)::int as total,
+       SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END)::int as sent,
+       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int as failed,
+       SUM(CASE WHEN status = 'bounced' THEN 1 ELSE 0 END)::int as bounced,
+       SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END)::int as opens,
+       SUM(CASE WHEN clicked_at IS NOT NULL THEN 1 ELSE 0 END)::int as clicks,
+       SUM(CASE WHEN replied_at IS NOT NULL THEN 1 ELSE 0 END)::int as replies
+     FROM email_campaign_recipients
+     WHERE campaign_id = $1`,
+    [campaignId]
+  );
 
-  db.prepare(`
-    UPDATE email_campaigns
-    SET total_recipients = ?,
-        sent_count = ?,
-        delivered_count = ?,
-        failed_count = ?,
-        bounce_count = ?,
-        open_count = ?,
-        click_count = ?,
-        reply_count = ?,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(
-    counts.total || 0,
-    counts.sent || 0,
-    Math.max(0, (counts.sent || 0) - (counts.bounced || 0)),
-    counts.failed || 0,
-    counts.bounced || 0,
-    counts.opens || 0,
-    counts.clicks || 0,
-    counts.replies || 0,
-    campaignId
+  const sent = counts?.sent || 0;
+  const bounced = counts?.bounced || 0;
+
+  await execute(
+    `UPDATE email_campaigns
+     SET total_recipients = $1,
+         sent_count = $2,
+         delivered_count = $3,
+         failed_count = $4,
+         bounce_count = $5,
+         open_count = $6,
+         click_count = $7,
+         reply_count = $8,
+         updated_at = NOW()
+     WHERE id = $9`,
+    [
+      counts?.total || 0,
+      sent,
+      Math.max(0, sent - bounced),
+      counts?.failed || 0,
+      bounced,
+      counts?.opens || 0,
+      counts?.clicks || 0,
+      counts?.replies || 0,
+      campaignId
+    ]
   );
 }
 
-async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = false } = {}) {
-  const campaign = db.prepare('SELECT * FROM email_campaigns WHERE id = ?').get(campaignId);
+async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = false, workspaceId = null } = {}) {
+  const campaign = workspaceId
+    ? await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campaignId, workspaceId])
+    : await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campaignId]);
   if (!campaign) throw new Error('Campaign not found');
+  const wsId = campaign.workspace_id;
 
-  const account = resolveEmailAccount(campaign.account_id);
+  const account = await resolveEmailAccount(campaign.account_id, wsId);
   if (!account) throw new Error('No email account available to send this campaign.');
 
   if (!onlyFailed) {
-    const existingCount = db.prepare('SELECT COUNT(*) as c FROM email_campaign_recipients WHERE campaign_id = ?').get(campaignId).c;
-    if (existingCount === 0) {
-      prepareCampaignRecipients(campaignId);
+    const countRow = await queryOne('SELECT COUNT(*)::int as c FROM email_campaign_recipients WHERE campaign_id = $1', [campaignId]);
+    if ((countRow?.c || 0) === 0) {
+      await prepareCampaignRecipients(campaignId, null, wsId);
     }
   }
 
-  db.prepare("UPDATE email_campaigns SET status = 'running', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .run(campaignId);
+  await execute(
+    "UPDATE email_campaigns SET status = 'running', started_at = COALESCE(started_at, NOW()), last_error = NULL, updated_at = NOW() WHERE id = $1",
+    [campaignId]
+  );
 
-  const statusFilter = onlyFailed ? "('failed')" : "('pending')";
-  const recipients = db.prepare(`
-    SELECT * FROM email_campaign_recipients
-    WHERE campaign_id = ? AND status IN ${statusFilter}
-    ORDER BY id ASC
-    LIMIT ?
-  `).all(campaignId, batchSize);
+  const targetStatus = onlyFailed ? 'failed' : 'pending';
+  const recipients = await query(
+    `SELECT * FROM email_campaign_recipients
+     WHERE campaign_id = $1 AND status = $2
+     ORDER BY id ASC
+     LIMIT $3`,
+    [campaignId, targetStatus, batchSize]
+  );
 
   let sentNow = 0;
   let failedNow = 0;
 
   for (const rec of recipients) {
-    // Re-check pause state between recipients
-    const fresh = db.prepare('SELECT status FROM email_campaigns WHERE id = ?').get(campaignId);
+    const fresh = await queryOne('SELECT status FROM email_campaigns WHERE id = $1', [campaignId]);
     if (fresh?.status === 'paused') {
       break;
     }
 
-    if (campaign.exclude_unsubscribed && isEmailSuppressed(rec.email)) {
-      db.prepare("UPDATE email_campaign_recipients SET status = 'skipped', error_message = 'Suppressed or unsubscribed' WHERE id = ?")
-        .run(rec.id);
+    if (campaign.exclude_unsubscribed && (await isEmailSuppressed(rec.email, wsId))) {
+      await execute("UPDATE email_campaign_recipients SET status = 'skipped', error_message = 'Suppressed or unsubscribed' WHERE id = $1", [rec.id]);
       continue;
     }
 
-    db.prepare("UPDATE email_campaign_recipients SET status = 'sending' WHERE id = ?").run(rec.id);
+    await execute("UPDATE email_campaign_recipients SET status = 'sending' WHERE id = $1", [rec.id]);
     try {
-      const vars = JSON.parse(rec.variables_json || '{}');
+      const vars = parseJsonField(rec.variables_json, {});
       const sendRes = await sendEmailMessage({
         accountId: account.id,
         to: rec.email,
@@ -149,82 +164,96 @@ async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = fa
         variables: vars,
         trackOpens: Boolean(campaign.track_opens),
         trackClicks: Boolean(campaign.track_clicks),
-        includeUnsubscribe: true
+        includeUnsubscribe: true,
+        workspaceId: wsId
       });
 
-      db.prepare(`
-        UPDATE email_campaign_recipients
-        SET status = 'sent',
-            message_row_id = ?,
-            tracking_token = ?,
-            error_message = NULL,
-            sent_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(sendRes.message?.id || null, sendRes.trackingToken || null, rec.id);
+      await execute(
+        `UPDATE email_campaign_recipients
+         SET status = 'sent',
+             message_row_id = $1,
+             tracking_token = $2,
+             error_message = NULL,
+             sent_at = NOW()
+         WHERE id = $3`,
+        [sendRes.message?.id || null, sendRes.trackingToken || null, rec.id]
+      );
       sentNow++;
     } catch (err) {
-      db.prepare(`
-        UPDATE email_campaign_recipients
-        SET status = 'failed',
-            error_message = ?,
-            retry_count = COALESCE(retry_count, 0) + 1
-        WHERE id = ?
-      `).run(err.message, rec.id);
+      await execute(
+        `UPDATE email_campaign_recipients
+         SET status = 'failed',
+             error_message = $1,
+             retry_count = COALESCE(retry_count, 0) + 1
+         WHERE id = $2`,
+        [err.message, rec.id]
+      );
       failedNow++;
     }
   }
 
-  recalculateCampaignMetrics(campaignId);
+  await recalculateCampaignMetrics(campaignId);
 
-  const pendingLeft = db.prepare("SELECT COUNT(*) as c FROM email_campaign_recipients WHERE campaign_id = ? AND status = 'pending'").get(campaignId).c;
-  const freshAfter = db.prepare('SELECT * FROM email_campaigns WHERE id = ?').get(campaignId);
+  const pendingRow = await queryOne("SELECT COUNT(*)::int as c FROM email_campaign_recipients WHERE campaign_id = $1 AND status = 'pending'", [campaignId]);
+  const pendingLeft = pendingRow?.c || 0;
+  const freshAfter = await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campaignId]);
 
   if (freshAfter.status !== 'paused' && pendingLeft === 0) {
-    // Handle recurring newsletter rescheduling if repeat_interval is weekly/monthly
     if (freshAfter.repeat_interval && freshAfter.repeat_interval !== 'none') {
       const days = freshAfter.repeat_interval === 'monthly' ? 30 : 7;
-      db.prepare(`
-        UPDATE email_campaigns
-        SET status = 'scheduled',
-            scheduled_at = datetime(COALESCE(scheduled_at, CURRENT_TIMESTAMP), '+' || ? || ' days'),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(days, campaignId);
+      await execute(
+        `UPDATE email_campaigns
+         SET status = 'scheduled',
+             scheduled_at = COALESCE(scheduled_at, NOW()) + ($1 || ' days')::interval,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [String(days), campaignId]
+      );
     } else {
       const finalStatus = freshAfter.sent_count === 0 && freshAfter.failed_count > 0 ? 'failed' : 'completed';
-      db.prepare("UPDATE email_campaigns SET status = ?, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .run(finalStatus, campaignId);
+      await execute('UPDATE email_campaigns SET status = $1, completed_at = NOW(), updated_at = NOW() WHERE id = $2', [finalStatus, campaignId]);
     }
-    createNotification(
+    await createNotification(
       'Email Campaign Completed',
       `"${freshAfter.name}": ${freshAfter.sent_count} sent, ${freshAfter.failed_count} failed.`,
       'email',
       freshAfter.failed_count > 0 ? 'warning' : 'success',
       'email_campaign',
-      campaignId
+      campaignId,
+      null,
+      wsId
     );
   }
 
-  logEmailAudit(account.id, 'system', onlyFailed ? 'campaign_retry' : 'campaign_dispatch', 'email_campaign', campaignId, `Sent ${sentNow}, failed ${failedNow}`, failedNow > 0 && sentNow === 0 ? 'failed' : 'success');
-  return { sentNow, failedNow, pendingLeft, campaign: db.prepare('SELECT * FROM email_campaigns WHERE id = ?').get(campaignId) };
+  await logEmailAudit(
+    account.id,
+    'system',
+    onlyFailed ? 'campaign_retry' : 'campaign_dispatch',
+    'email_campaign',
+    campaignId,
+    `Sent ${sentNow}, failed ${failedNow}`,
+    failedNow > 0 && sentNow === 0 ? 'failed' : 'success',
+    wsId
+  );
+
+  return { sentNow, failedNow, pendingLeft, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campaignId]) };
 }
 
 async function processDueEmailCampaigns() {
-  const due = db.prepare(`
+  const due = await query(`
     SELECT * FROM email_campaigns
     WHERE status = 'scheduled'
       AND scheduled_at IS NOT NULL
-      AND datetime(scheduled_at) <= datetime('now')
+      AND scheduled_at <= NOW()
     ORDER BY scheduled_at ASC
     LIMIT 10
-  `).all();
+  `);
 
   for (const camp of due) {
     try {
-      await runCampaignDispatch(camp.id, { batchSize: 100 });
+      await runCampaignDispatch(camp.id, { batchSize: 100, workspaceId: camp.workspace_id });
     } catch (err) {
-      db.prepare("UPDATE email_campaigns SET status = 'failed', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .run(err.message, camp.id);
+      await execute("UPDATE email_campaigns SET status = 'failed', last_error = $1, updated_at = NOW() WHERE id = $2", [err.message, camp.id]);
     }
   }
 }

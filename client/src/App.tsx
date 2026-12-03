@@ -6,10 +6,12 @@ import { ChannelsView } from './components/ChannelsView';
 import { RulesView } from './components/RulesView';
 import { ContentPublishingView } from './components/ContentPublishingView';
 import { InboxView } from './components/InboxView';
+import { CommentEngagementView } from './components/CommentEngagementView';
 import { CallingAgentView } from './components/CallingAgentView';
 import { SettingsView } from './components/SettingsView';
 import { CrmView } from './components/CrmView';
 import { AutomationsView } from './components/AutomationsView';
+import { MissionsView } from './components/MissionsView';
 import { TelegramView } from './components/TelegramView';
 import { EmailView } from './components/email/EmailView';
 import { WhatsAppView } from './components/WhatsAppView';
@@ -180,6 +182,8 @@ export const App: React.FC = () => {
         return { title: 'Leads & CRM Pipeline', subtitle: 'Cross-platform captured leads, scoring, stages, and export' };
       case 'automations':
         return { title: 'AI Automations & Center', subtitle: 'Centralized automations, Telegram alerts, schedules, and rule builder' };
+      case 'missions':
+        return { title: 'Autonomous Mission Control', subtitle: 'Objective planning, tool-gated DAG execution, approvals, and verified reports' };
       case 'telegram':
         return { title: 'Telegram AI Bot & Hub', subtitle: 'AI auto-replies, inbox, interactive message & poll builder, and scheduled queue' };
       case 'email':
@@ -305,6 +309,10 @@ export const App: React.FC = () => {
                 />
               )}
 
+              {currentTab === 'comment-engagement' && (
+                <CommentEngagementView onNavigate={setCurrentTab} />
+              )}
+
               {currentTab === 'crm' && (
                 <CrmView
                   onNavigate={setCurrentTab}
@@ -318,6 +326,9 @@ export const App: React.FC = () => {
                   showCreateModal={showCreateRuleModal}
                   onCloseCreateModal={() => setShowCreateRuleModal(false)}
                 />
+              )}
+              {currentTab === 'missions' && (
+                <MissionsView />
               )}
 
               {currentTab === 'telegram' && (

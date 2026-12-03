@@ -1,6 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const { getSetting, logActivity } = require('../db');
+const { resolveWorkspaceMediaFile } = require('./pathSecurity');
+const { safeFetch } = require('./ssrfGuard');
 
 const UPLIKA_API_BASE = 'https://api.uplika.com';
 
@@ -10,7 +12,7 @@ async function getUplikaInstagramAccounts(apiKey) {
     throw new Error('Uplika API Key is required');
   }
 
-  const res = await fetch(`${UPLIKA_API_BASE}/v1/posts`, {
+  const res = await safeFetch(`${UPLIKA_API_BASE}/v1/posts`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -66,7 +68,7 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
   console.log(`[Uplika Upload] Requesting presigned URL for ${fileName} (${(bytes / (1024 * 1024)).toFixed(2)} MB)...`);
 
   // Step 1: Request presigned slot
-  const presignRes = await fetch(`${UPLIKA_API_BASE}/v1/media/presign`, {
+  const presignRes = await safeFetch(`${UPLIKA_API_BASE}/v1/media/presign`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -91,7 +93,7 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
 
   // Step 2: PUT file buffer to uploadUrl
   const fileBuffer = fs.readFileSync(localFilePath);
-  const uploadRes = await fetch(uploadUrl, {
+  const uploadRes = await safeFetch(uploadUrl, {
     method: 'PUT',
     headers: {
       'Content-Type': contentType,
@@ -106,7 +108,7 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
 
   // Step 3: Complete upload
   console.log(`[Uplika Upload] Confirming upload completion for ${mediaId}...`);
-  const completeRes = await fetch(`${UPLIKA_API_BASE}/v1/media/${mediaId}/complete`, {
+  const completeRes = await safeFetch(`${UPLIKA_API_BASE}/v1/media/${mediaId}/complete`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -127,27 +129,27 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
 }
 
 // Publish post to a specific Instagram account via Uplika
-async function publishPostViaUplika(apiKey, { caption, mediaUrl, connectionId }) {
+async function publishPostViaUplika(apiKey, { caption, mediaUrl, connectionId, workspaceId = null }) {
   if (!apiKey) {
     throw new Error('Uplika API Key is not configured for this channel.');
   }
 
-  // 1. Resolve target Uplika connection (exact connectionId if stored, or fallback to workspace list)
+  // 1. Validate local media path / workspace ownership before making outbound calls
+  let resolvedLocalFilePath = null;
+  if (mediaUrl) {
+    const resolved = await resolveWorkspaceMediaFile({ mediaUrl, workspaceId });
+    resolvedLocalFilePath = resolved?.filePath || null;
+  }
+
+  // 2. Resolve target Uplika connection (exact connectionId if stored, or fallback to workspace list)
   const accounts = await getUplikaInstagramAccounts(apiKey);
   const account = (connectionId && accounts.find(a => String(a.connectionId) === String(connectionId))) || accounts[0];
 
-  // 2. Resolve media file if attached
+  // 3. Upload validated local media file
   let mediaIds = [];
-  if (mediaUrl) {
-    let filePath = mediaUrl;
-    if (filePath.startsWith('/uploads/')) {
-      filePath = path.join(__dirname, '../../uploads', filePath.replace('/uploads/', ''));
-    }
-
-    if (fs.existsSync(filePath)) {
-      const uploadResult = await uploadMediaToUplika(apiKey, filePath);
-      mediaIds.push(uploadResult.mediaId);
-    }
+  if (resolvedLocalFilePath && fs.existsSync(resolvedLocalFilePath)) {
+    const uploadResult = await uploadMediaToUplika(apiKey, resolvedLocalFilePath);
+    mediaIds.push(uploadResult.mediaId);
   }
 
   if (mediaIds.length === 0) {
@@ -163,7 +165,7 @@ async function publishPostViaUplika(apiKey, { caption, mediaUrl, connectionId })
     wait: true
   };
 
-  const res = await fetch(`${UPLIKA_API_BASE}/v1/posts`, {
+  const res = await safeFetch(`${UPLIKA_API_BASE}/v1/posts`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -194,7 +196,7 @@ async function replyCommentViaUplika(apiKey, commentId, replyText) {
     throw new Error('Uplika API Key is not configured.');
   }
 
-  const res = await fetch(`${UPLIKA_API_BASE}/v1/comments/${commentId}/reply`, {
+  const res = await safeFetch(`${UPLIKA_API_BASE}/v1/comments/${commentId}/reply`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,

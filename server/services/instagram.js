@@ -6,8 +6,8 @@ const { getSetting } = require('../db');
  */
 
 // Generate OAuth URL for Instagram / Facebook Login
-function getInstagramAuthUrl(redirectUri, state) {
-  const appId = getSetting('META_APP_ID');
+async function getInstagramAuthUrl(redirectUri, state) {
+  const appId = await getSetting('META_APP_ID');
   if (!appId) {
     throw new Error('META_APP_ID is not configured in Settings');
   }
@@ -33,8 +33,8 @@ function getInstagramAuthUrl(redirectUri, state) {
 
 // Exchange authorization code for token
 async function exchangeInstagramCode(code, redirectUri) {
-  const appId = getSetting('META_APP_ID');
-  const appSecret = getSetting('META_APP_SECRET');
+  const appId = await getSetting('META_APP_ID');
+  const appSecret = await getSetting('META_APP_SECRET');
 
   if (!appId || !appSecret) {
     throw new Error('META_APP_ID and META_APP_SECRET must be configured in Settings');

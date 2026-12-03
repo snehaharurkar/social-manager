@@ -1,68 +1,97 @@
-const fs = require('fs');
-const path = require('path');
-const { db, getSetting, setSetting, logActivity, logAutomationExecution, createNotification, decryptChannelRow } = require('../db');
-const { ensureExtendedSchema } = require('./schemaUpgrades');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  query,
+  queryOne,
+  execute,
+  parseJsonField,
+  getSetting,
+  setSetting,
+  logActivity,
+  logAutomationExecution,
+  createNotification,
+  decryptChannelRow
+} = require('../db');
+const { getCurrentWorkspaceId } = require('./requestContext');
 const { generateTelegramChatReply } = require('./ai');
-
-ensureExtendedSchema();
+const { resolveWorkspaceMediaFile } = require('./pathSecurity');
 
 const TG_API_BASE = 'https://api.telegram.org';
-
-// Active per-bot polling registry: Map<botChannelId, { controller: AbortController, active: boolean }>
 const activePollers = new Map();
 
-function resolveBotChannelRow({ botChannelId = null, destinationId = null } = {}) {
+async function resolveBotChannelRow({ botChannelId = null, destinationId = null, workspaceId = null } = {}) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
   if (destinationId) {
     const cleanDestId = String(destinationId).replace(/^tg_dest_/, '');
-    const dest = db.prepare('SELECT * FROM telegram_destinations WHERE id = ?').get(Number(cleanDestId));
+    const dest = await queryOne(
+      'SELECT * FROM telegram_destinations WHERE id = $1 AND workspace_id = $2',
+      [Number(cleanDestId), wsId]
+    );
     if (dest && dest.bot_channel_id) {
-      const bot = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(dest.bot_channel_id));
+      const rawBot = await queryOne("SELECT * FROM channels WHERE id = $1 AND platform = 'telegram'", [dest.bot_channel_id]);
+      const bot = decryptChannelRow(rawBot);
       if (bot) return { bot, dest };
     }
     if (dest) return { bot: null, dest };
   }
 
   if (botChannelId) {
-    const bot = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(String(botChannelId)));
+    const rawBot = await queryOne(
+      "SELECT * FROM channels WHERE id = $1 AND platform = 'telegram' AND workspace_id = $2",
+      [String(botChannelId), wsId]
+    );
+    const bot = decryptChannelRow(rawBot);
     if (bot) return { bot, dest: null };
   }
 
-  const fallbackBot = decryptChannelRow(db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1").get());
-  return { bot: fallbackBot || null, dest: null };
+  const fallback = await queryOne(
+    "SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1",
+    [wsId]
+  );
+  return { bot: decryptChannelRow(fallback) || null, dest: null };
 }
 
-function getBotAiConfig(botChannelId = null) {
+async function getBotAiConfig(botChannelId = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
   let meta = {};
   let ai = {};
   let botDisplayName = 'Bot Assistant';
 
   if (botChannelId) {
-    const bot = db.prepare("SELECT display_name, username, metadata FROM channels WHERE id = ? AND platform = 'telegram'").get(String(botChannelId));
+    const bot = await queryOne(
+      "SELECT display_name, username, metadata, workspace_id FROM channels WHERE id = $1 AND platform = 'telegram'",
+      [String(botChannelId)]
+    );
     if (bot) {
       botDisplayName = bot.display_name || bot.username || botDisplayName;
-      try { meta = JSON.parse(bot.metadata || '{}'); } catch {}
+      meta = parseJsonField(bot.metadata, {});
       ai = meta.aiConfig || {};
     }
   }
 
   return {
     botName: botDisplayName,
-    autoReplyEnabled: ai.autoReplyEnabled !== undefined
-      ? Boolean(ai.autoReplyEnabled)
-      : (meta.autoReplyEnabled !== undefined ? Boolean(meta.autoReplyEnabled) : getSetting('TELEGRAM_AUTO_REPLY_ENABLED') !== '0'),
-    provider: ai.provider || getSetting('TELEGRAM_AI_PROVIDER') || 'auto',
-    model: ai.model !== undefined ? ai.model : (getSetting('TELEGRAM_AI_MODEL') || ''),
-    personality: ai.personality || getSetting('TELEGRAM_BOT_PERSONALITY') || 'Helpful, concise, knowledgeable brand assistant.',
-    style: ai.style || getSetting('TELEGRAM_BOT_STYLE') || 'conversational',
-    welcomeMessage: ai.welcomeMessage || getSetting('TELEGRAM_BOT_WELCOME') || 'Hi there! Welcome to our Telegram assistant.',
-    fallbackMessage: ai.fallbackMessage || getSetting('TELEGRAM_BOT_FALLBACK') || 'I do not have that specific detail yet, let me connect you with a human team member.',
-    knowledgeBase: ai.knowledgeBase !== undefined ? ai.knowledgeBase : (getSetting('TELEGRAM_KNOWLEDGE_BASE') || getSetting('WHATSAPP_KNOWLEDGE_BASE') || ''),
-    handoffKeywords: ai.handoffKeywords !== undefined ? ai.handoffKeywords : (getSetting('TELEGRAM_HUMAN_HANDOFF_KEYWORDS') || ''),
-    handoffMessage: ai.handoffMessage !== undefined ? ai.handoffMessage : (getSetting('TELEGRAM_HUMAN_HANDOFF_MESSAGE') || '')
+    autoReplyEnabled:
+      ai.autoReplyEnabled !== undefined
+        ? Boolean(ai.autoReplyEnabled)
+        : meta.autoReplyEnabled !== undefined
+          ? Boolean(meta.autoReplyEnabled)
+          : (await getSetting('TELEGRAM_AUTO_REPLY_ENABLED', wsId)) !== '0',
+    provider: ai.provider || (await getSetting('TELEGRAM_AI_PROVIDER', wsId)) || 'auto',
+    model: ai.model !== undefined ? ai.model : ((await getSetting('TELEGRAM_AI_MODEL', wsId)) || ''),
+    personality: ai.personality || (await getSetting('TELEGRAM_BOT_PERSONALITY', wsId)) || 'Helpful, concise, knowledgeable brand assistant.',
+    style: ai.style || (await getSetting('TELEGRAM_BOT_STYLE', wsId)) || 'conversational',
+    welcomeMessage: ai.welcomeMessage || (await getSetting('TELEGRAM_BOT_WELCOME', wsId)) || 'Hi there! Welcome to our Telegram assistant.',
+    fallbackMessage: ai.fallbackMessage || (await getSetting('TELEGRAM_BOT_FALLBACK', wsId)) || 'I do not have that specific detail yet, let me connect you with a human team member.',
+    knowledgeBase:
+      ai.knowledgeBase !== undefined
+        ? ai.knowledgeBase
+        : ((await getSetting('TELEGRAM_KNOWLEDGE_BASE', wsId)) || (await getSetting('WHATSAPP_KNOWLEDGE_BASE', wsId)) || ''),
+    handoffKeywords: ai.handoffKeywords !== undefined ? ai.handoffKeywords : ((await getSetting('TELEGRAM_HUMAN_HANDOFF_KEYWORDS', wsId)) || ''),
+    handoffMessage: ai.handoffMessage !== undefined ? ai.handoffMessage : ((await getSetting('TELEGRAM_HUMAN_HANDOFF_MESSAGE', wsId)) || '')
   };
 }
 
-// Verify a Telegram Bot Token via getMe
 async function verifyTelegramBot(botToken) {
   if (!botToken || !botToken.trim()) {
     throw new Error('Telegram Bot Token is required.');
@@ -85,26 +114,21 @@ async function verifyTelegramBot(botToken) {
   };
 }
 
-// Verify a Telegram Channel or Group using getChat and getChatMember (Zero getUpdates conflict)
-async function verifyTelegramChannel(channelId, customToken = null) {
+async function verifyTelegramChannel(channelId, customToken = null, workspaceId = null) {
   if (!channelId || !String(channelId).trim()) {
     throw new Error('Telegram Channel ID is required.');
   }
-
-  const token = (customToken || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const token = (customToken || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured. Please connect your bot first.');
   }
 
   let formattedChatId = String(channelId).trim();
-
-  // Normalize user input formats safely:
-  // 1. Link format: https://t.me/c/2456789012/10 or t.me/c/2456789012
   const linkMatch = formattedChatId.match(/\/c\/(\d+)/);
   if (linkMatch) {
     formattedChatId = `-100${linkMatch[1]}`;
   } else if (formattedChatId.includes('web.telegram.org')) {
-    // 2. Web Telegram URL: https://web.telegram.org/a/#-1002456789012
     const webDashMatch = formattedChatId.match(/-100\d+/);
     if (webDashMatch) {
       formattedChatId = webDashMatch[0];
@@ -113,11 +137,9 @@ async function verifyTelegramChannel(channelId, customToken = null) {
       if (numMatch) formattedChatId = `-100${numMatch[0]}`;
     }
   } else if (/^\d{9,}$/.test(formattedChatId)) {
-    // 3. Positive 9+ digit integer without -100 prefix for private channel
     formattedChatId = `-100${formattedChatId}`;
   }
 
-  // 1. Call getMe to get the bot's user ID for permission verification
   const meRes = await fetch(`${TG_API_BASE}/bot${token}/getMe`);
   const meData = await meRes.json().catch(() => ({}));
   if (!meRes.ok || !meData.ok) {
@@ -126,24 +148,21 @@ async function verifyTelegramChannel(channelId, customToken = null) {
   const botId = meData.result.id;
   const botUsername = meData.result.username;
 
-  // 2. Call getChat to retrieve chat info (channel title, type, username)
   const chatRes = await fetch(`${TG_API_BASE}/bot${token}/getChat?chat_id=${encodeURIComponent(formattedChatId)}`);
   const chatData = await chatRes.json().catch(() => ({}));
 
   if (!chatRes.ok || !chatData.ok) {
     const desc = chatData.description || 'Failed to access Telegram channel.';
     if (desc.toLowerCase().includes('chat not found')) {
-      throw new Error(`Chat not found for "${formattedChatId}". Make sure: 1) The bot @${botUsername} is an Administrator of the channel, 2) For private channels, the ID begins with -100 (e.g. -1001234567890).`);
+      throw new Error(`Chat not found for "${formattedChatId}". Make sure: 1) The bot @${botUsername} is an Administrator of the channel, 2) For private channels, the ID begins with -100.`);
     }
     if (desc.toLowerCase().includes('bot was kicked') || desc.toLowerCase().includes('bot is not a member')) {
-      throw new Error(`Bot @${botUsername} is not an active member of this channel. Please add @${botUsername} to the channel and promote it to Administrator.`);
+      throw new Error(`Bot @${botUsername} is not an active member of this channel. Please add @${botUsername} and promote to Administrator.`);
     }
     throw new Error(desc);
   }
 
   const chat = chatData.result;
-
-  // 3. Call getChatMember to verify administrator rights and posting permissions
   let isAdministrator = false;
   let canPost = false;
   let memberStatus = 'unknown';
@@ -153,12 +172,11 @@ async function verifyTelegramChannel(channelId, customToken = null) {
     const memberData = await memberRes.json().catch(() => ({}));
     if (memberRes.ok && memberData.ok) {
       const details = memberData.result;
-      memberStatus = details.status; // 'creator', 'administrator', 'member', etc.
+      memberStatus = details.status;
       isAdministrator = memberStatus === 'administrator' || memberStatus === 'creator';
       if (memberStatus === 'creator') {
         canPost = true;
       } else if (memberStatus === 'administrator') {
-        // Can post messages or stories in channel
         canPost = details.can_post_messages !== false;
       }
     }
@@ -166,13 +184,12 @@ async function verifyTelegramChannel(channelId, customToken = null) {
     console.warn('[Telegram Verify] getChatMember check failed:', err.message);
   }
 
-  // If chat is a channel, verify administrator and post permissions
   if (chat.type === 'channel') {
     if (!isAdministrator) {
-      throw new Error(`Bot @${botUsername} was found in "${chat.title}", but is NOT an Administrator. Please promote the bot to Administrator with "Post Messages" permission.`);
+      throw new Error(`Bot @${botUsername} was found in "${chat.title}", but is NOT an Administrator.`);
     }
     if (!canPost) {
-      throw new Error(`Bot @${botUsername} is an Administrator in "${chat.title}", but lacks "Post Messages" permission. Please enable "Post Messages" in the bot's admin privileges.`);
+      throw new Error(`Bot @${botUsername} is an Administrator in "${chat.title}", but lacks "Post Messages" permission.`);
     }
   }
 
@@ -180,7 +197,7 @@ async function verifyTelegramChannel(channelId, customToken = null) {
     success: true,
     chatId: String(chat.id),
     title: chat.title || 'Untitled Chat',
-    type: chat.type, // 'channel', 'supergroup', 'group'
+    type: chat.type,
     username: chat.username ? `@${chat.username}` : null,
     description: chat.description || null,
     memberStatus,
@@ -190,10 +207,6 @@ async function verifyTelegramChannel(channelId, customToken = null) {
   };
 }
 
-/**
- * Converts our visual button config (inline / reply / remove) OR raw Telegram reply_markup
- * into official Telegram Bot API ReplyMarkup JSON.
- */
 function buildTelegramReplyMarkup(markupInput) {
   if (!markupInput) return undefined;
   let parsed = markupInput;
@@ -217,12 +230,12 @@ function buildTelegramReplyMarkup(markupInput) {
   const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
   if (parsed.type === 'reply') {
     const cleanRows = rows
-      .map(row =>
+      .map((row) =>
         (Array.isArray(row) ? row : [])
-          .filter(btn => btn && String(btn.text || '').trim())
-          .map(btn => ({ text: String(btn.text).trim() }))
+          .filter((btn) => btn && String(btn.text || '').trim())
+          .map((btn) => ({ text: String(btn.text).trim() }))
       )
-      .filter(r => r.length > 0);
+      .filter((r) => r.length > 0);
     if (cleanRows.length === 0) return undefined;
     return {
       keyboard: cleanRows,
@@ -231,12 +244,11 @@ function buildTelegramReplyMarkup(markupInput) {
     };
   }
 
-  // Default: inline_keyboard
   const cleanInline = rows
-    .map(row =>
+    .map((row) =>
       (Array.isArray(row) ? row : [])
-        .filter(btn => btn && String(btn.text || '').trim())
-        .map(btn => {
+        .filter((btn) => btn && String(btn.text || '').trim())
+        .map((btn) => {
           const item = { text: String(btn.text).trim() };
           if (btn.url && String(btn.url).trim()) {
             item.url = String(btn.url).trim();
@@ -248,30 +260,29 @@ function buildTelegramReplyMarkup(markupInput) {
           return item;
         })
     )
-    .filter(r => r.length > 0);
+    .filter((r) => r.length > 0);
 
   return cleanInline.length > 0 ? { inline_keyboard: cleanInline } : undefined;
 }
 
-function normalizeTargetChatId(channelOrChatId) {
+async function normalizeTargetChatId(channelOrChatId, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
   let targetChatId = channelOrChatId ? String(channelOrChatId).trim() : '';
 
   if (!targetChatId || targetChatId.startsWith('tg_') || !/^(-?\d+|@\w+)$/.test(targetChatId)) {
-    const fromSetting = (getSetting('TELEGRAM_CHANNEL_ID') || '').trim();
+    const fromSetting = ((await getSetting('TELEGRAM_CHANNEL_ID', wsId)) || '').trim();
     if (fromSetting && !targetChatId) targetChatId = fromSetting;
     else if (targetChatId.startsWith('tg_') && fromSetting) targetChatId = fromSetting;
   }
 
   if (!targetChatId) {
-    const ch = db.prepare("SELECT platform_id, metadata FROM channels WHERE platform = 'telegram'").get();
+    const ch = await queryOne("SELECT platform_id, metadata FROM channels WHERE workspace_id = $1 AND platform = 'telegram'", [wsId]);
     if (ch) {
       if (ch.platform_id && (ch.platform_id.startsWith('-100') || ch.platform_id.startsWith('@'))) {
         targetChatId = ch.platform_id.trim();
       } else if (ch.metadata) {
-        try {
-          const meta = JSON.parse(ch.metadata);
-          if (meta.targetChatId) targetChatId = meta.targetChatId.trim();
-        } catch {}
+        const meta = parseJsonField(ch.metadata, {});
+        if (meta.targetChatId) targetChatId = meta.targetChatId.trim();
       }
     }
   }
@@ -280,7 +291,6 @@ function normalizeTargetChatId(channelOrChatId) {
   if (linkMatch) {
     targetChatId = `-100${linkMatch[1]}`;
   } else if (/^\d{9,}$/.test(targetChatId)) {
-    // Caution: personal user chat_ids can be 9-10 digits positive; only normalize bare channel links
     if (targetChatId.startsWith('100') && targetChatId.length >= 12) {
       targetChatId = `-${targetChatId}`;
     }
@@ -289,12 +299,12 @@ function normalizeTargetChatId(channelOrChatId) {
   return targetChatId;
 }
 
-// Send a text or rich interactive message via Telegram Bot
 async function sendTelegramMessage(chatId, text, customToken = null, options = {}) {
+  const wsId = getCurrentWorkspaceId(options.workspaceId);
   const resolved = !customToken && (options.botChannelId || options.destinationId)
-    ? resolveBotChannelRow({ botChannelId: options.botChannelId, destinationId: options.destinationId })
+    ? await resolveBotChannelRow({ botChannelId: options.botChannelId, destinationId: options.destinationId, workspaceId: wsId })
     : { bot: null };
-  const token = (customToken || resolved.bot?.access_token || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   const botChanId = options.botChannelId || resolved.bot?.id || '';
   const replyMarkup = buildTelegramReplyMarkup(options.replyMarkup);
   const replyMarkupJson = replyMarkup ? JSON.stringify(replyMarkup) : null;
@@ -304,18 +314,19 @@ async function sendTelegramMessage(chatId, text, customToken = null, options = {
   const isSimulatedTarget = !token || Boolean(options.simulate) || /^(sim_|test_)/i.test(String(chatId));
 
   if (isSimulatedTarget) {
-    console.log(`[Telegram Local/Simulated Message] To Chat ${chatId} | Text: "${String(text).slice(0, 60)}..."`);
     const messageId = `tg_out_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    db.prepare(`
-      INSERT INTO telegram_messages (id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json, ai_generated, model_used)
-      VALUES (?, ?, ?, 'outbound', ?, ?, 'simulated', 0, 'text', ?, ?, ?)
-    `).run(messageId, String(chatId), botChanId, senderLabel, text, replyMarkupJson, aiGenerated, modelUsed);
+    await execute(
+      `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json, ai_generated, model_used)
+       VALUES ($1,$2,$3,$4,'outbound',$5,$6,'simulated',0,'text',$7::jsonb,$8,$9)`,
+      [messageId, wsId, String(chatId), botChanId, senderLabel, text, replyMarkupJson, aiGenerated, modelUsed]
+    );
 
-    db.prepare(`
-      UPDATE telegram_leads 
-      SET last_interaction_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP 
-      WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ?
-    `).run(String(chatId), botChanId);
+    await execute(
+      `UPDATE telegram_leads
+       SET last_interaction_at = NOW(), updated_at = NOW()
+       WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3`,
+      [wsId, String(chatId), botChanId]
+    );
 
     return { success: true, messageId, simulated: true };
   }
@@ -355,62 +366,35 @@ async function sendTelegramMessage(chatId, text, customToken = null, options = {
   }
 
   const msgId = String(data.result?.message_id || `tg_out_${Date.now()}`);
-  db.prepare(`
-    INSERT INTO telegram_messages (id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json, ai_generated, model_used)
-    VALUES (?, ?, ?, 'outbound', ?, ?, 'delivered', 0, 'text', ?, ?, ?)
-    ON CONFLICT(id) DO NOTHING
-  `).run(msgId, String(chatId), botChanId, senderLabel, text, replyMarkupJson, aiGenerated, modelUsed);
+  await execute(
+    `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json, ai_generated, model_used)
+     VALUES ($1,$2,$3,$4,'outbound',$5,$6,'delivered',0,'text',$7::jsonb,$8,$9)
+     ON CONFLICT (id) DO NOTHING`,
+    [msgId, wsId, String(chatId), botChanId, senderLabel, text, replyMarkupJson, aiGenerated, modelUsed]
+  );
 
-  db.prepare(`
-    UPDATE telegram_leads 
-    SET last_interaction_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP 
-    WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ?
-  `).run(String(chatId), botChanId);
+  await execute(
+    `UPDATE telegram_leads
+     SET last_interaction_at = NOW(), updated_at = NOW()
+     WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3`,
+    [wsId, String(chatId), botChanId]
+  );
 
   return { success: true, messageId: msgId, result: data.result };
 }
 
-// Helper to resolve media file path on disk
-function resolveUploadPath(mediaUrl) {
+async function resolveUploadPath(mediaUrl, workspaceId = null) {
   if (!mediaUrl) return null;
-  let clean = String(mediaUrl).trim();
-  
-  if (path.isAbsolute(clean) && fs.existsSync(clean)) {
-    return clean;
-  }
-
-  try {
-    if (clean.startsWith('http://') || clean.startsWith('https://')) {
-      const parsed = new URL(clean);
-      clean = parsed.pathname;
-    }
-  } catch {}
-
-  if (clean.startsWith('/uploads/')) {
-    clean = clean.replace('/uploads/', '');
-  } else if (clean.startsWith('uploads/')) {
-    clean = clean.replace('uploads/', '');
-  }
-
-  const uploadsDir = path.join(__dirname, '../../uploads');
-  const candidate = path.join(uploadsDir, clean);
-  if (fs.existsSync(candidate)) return candidate;
-
-  const serverUploads = path.join(__dirname, '../uploads');
-  if (fs.existsSync(path.join(serverUploads, clean))) return path.join(serverUploads, clean);
-
-  const baseCandidate = path.join(uploadsDir, path.basename(clean));
-  if (fs.existsSync(baseCandidate)) return baseCandidate;
-
-  return null;
+  const resolved = await resolveWorkspaceMediaFile({
+    mediaUrl: String(mediaUrl).trim(),
+    workspaceId: getCurrentWorkspaceId(workspaceId)
+  });
+  return resolved?.filePath || null;
 }
 
 function escapeTelegramHtml(text) {
   if (!text) return '';
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function guessMimeType(filePath, fallback) {
@@ -432,9 +416,6 @@ function guessMimeType(filePath, fallback) {
   return map[ext] || fallback || 'application/octet-stream';
 }
 
-/**
- * Send rich Telegram payload (text, photo/image, video, document, link previews, inline/reply keyboards)
- */
 async function sendRichTelegramMessage({
   chatId,
   botChannelId = null,
@@ -449,18 +430,20 @@ async function sendRichTelegramMessage({
   customToken = null,
   recordInMessages = true,
   senderName = 'Telegram Publisher',
-  rawHtml = false
+  rawHtml = false,
+  workspaceId = null
 }) {
-  const resolved = (!customToken || botChannelId || destinationId)
-    ? resolveBotChannelRow({ botChannelId, destinationId })
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const resolved = !customToken || botChannelId || destinationId
+    ? await resolveBotChannelRow({ botChannelId, destinationId, workspaceId: wsId })
     : { bot: null, dest: null };
-  const token = (customToken || resolved.bot?.access_token || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured. Please connect your bot first.');
   }
 
   const rawChat = chatId || resolved.dest?.chat_id || '';
-  const targetChatId = normalizeTargetChatId(rawChat);
+  const targetChatId = await normalizeTargetChatId(rawChat, wsId);
   if (!targetChatId) {
     throw new Error('Target Telegram Chat or Channel ID is required.');
   }
@@ -480,9 +463,9 @@ async function sendRichTelegramMessage({
   const cleanType = messageType === 'image' ? 'photo' : messageType;
   const hasMedia = Boolean(mediaUrl && String(mediaUrl).trim() && cleanType !== 'text');
   if (hasMedia && bodyText.length > 1024) {
-    bodyText = bodyText.slice(0, 1020) + '...';
+    bodyText = `${bodyText.slice(0, 1020)}...`;
   } else if (!hasMedia && bodyText.length > 4096) {
-    bodyText = bodyText.slice(0, 4090) + '...';
+    bodyText = `${bodyText.slice(0, 4090)}...`;
   }
 
   const markup = buildTelegramReplyMarkup(replyMarkup);
@@ -491,7 +474,7 @@ async function sendRichTelegramMessage({
   if (cleanType === 'photo' || cleanType === 'video' || cleanType === 'document') {
     const endpoint = cleanType === 'photo' ? 'sendPhoto' : cleanType === 'video' ? 'sendVideo' : 'sendDocument';
     const fieldName = cleanType === 'photo' ? 'photo' : cleanType === 'video' ? 'video' : 'document';
-    const localPath = resolveUploadPath(mediaUrl);
+    const localPath = await resolveUploadPath(mediaUrl, wsId);
 
     if (localPath && fs.existsSync(localPath)) {
       const buffer = fs.readFileSync(localPath);
@@ -552,11 +535,12 @@ async function sendRichTelegramMessage({
 
   const msgId = String(resultData.result?.message_id || `tg_rich_${Date.now()}`);
   if (recordInMessages) {
-    db.prepare(`
-      INSERT INTO telegram_messages (id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, media_url, reply_markup_json)
-      VALUES (?, ?, ?, 'outbound', ?, ?, 'delivered', 0, ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
-    `).run(msgId, String(targetChatId), effectiveBotId, senderName, content || title || `[${cleanType}]`, cleanType, mediaUrl || null, markup ? JSON.stringify(markup) : null);
+    await execute(
+      `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, media_url, reply_markup_json)
+       VALUES ($1,$2,$3,$4,'outbound',$5,$6,'delivered',0,$7,$8,$9::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [msgId, wsId, String(targetChatId), effectiveBotId, senderName, content || title || `[${cleanType}]`, cleanType, mediaUrl || null, markup ? JSON.stringify(markup) : null]
+    );
   }
 
   return {
@@ -567,17 +551,13 @@ async function sendRichTelegramMessage({
   };
 }
 
-/**
- * Send official Telegram Poll or Quiz via sendPoll
- * Follows Telegram Bot API specs (question 1-300 chars, options InputPollOption[], quiz/regular, duration).
- */
 async function sendTelegramPoll({
   chatId,
   botChannelId = null,
   destinationId = null,
   question,
   options = [],
-  type = 'regular', // 'regular' | 'quiz'
+  type = 'regular',
   isAnonymous = true,
   allowsMultipleAnswers = false,
   correctOptionId = undefined,
@@ -590,17 +570,19 @@ async function sendTelegramPoll({
   introMediaUrl = '',
   introCaption = '',
   replyMarkup = null,
-  customToken = null
+  customToken = null,
+  workspaceId = null
 }) {
-  const resolved = (!customToken || botChannelId || destinationId)
-    ? resolveBotChannelRow({ botChannelId, destinationId })
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const resolved = !customToken || botChannelId || destinationId
+    ? await resolveBotChannelRow({ botChannelId, destinationId, workspaceId: wsId })
     : { bot: null, dest: null };
-  const token = (customToken || resolved.bot?.access_token || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured.');
   }
 
-  const targetChatId = normalizeTargetChatId(chatId || resolved.dest?.chat_id || '');
+  const targetChatId = await normalizeTargetChatId(chatId || resolved.dest?.chat_id || '', wsId);
   if (!targetChatId) {
     throw new Error('Target Telegram Chat or Channel ID is required.');
   }
@@ -612,8 +594,8 @@ async function sendTelegramPoll({
   }
 
   const cleanOptions = (Array.isArray(options) ? options : [])
-    .map(opt => (typeof opt === 'string' ? { text: opt.trim() } : { text: String(opt?.text || '').trim() }))
-    .filter(opt => opt.text.length > 0 && opt.text.length <= 100);
+    .map((opt) => (typeof opt === 'string' ? { text: opt.trim() } : { text: String(opt?.text || '').trim() }))
+    .filter((opt) => opt.text.length > 0 && opt.text.length <= 100);
 
   if (cleanOptions.length < 2 || cleanOptions.length > 12) {
     throw new Error('Telegram polls require between 2 and 12 options (each up to 100 characters).');
@@ -623,7 +605,6 @@ async function sendTelegramPoll({
     throw new Error('Quizzes require selecting a valid correct answer option.');
   }
 
-  // Optional intro media message prior to poll if the user attached image/video for a media poll experience
   if (introMediaUrl && String(introMediaUrl).trim()) {
     const isVid = /\.(mp4|mov|webm|mkv)$/i.test(String(introMediaUrl));
     await sendRichTelegramMessage({
@@ -632,7 +613,8 @@ async function sendTelegramPoll({
       content: introCaption || cleanQuestion,
       mediaUrl: introMediaUrl,
       customToken: token,
-      recordInMessages: true
+      recordInMessages: true,
+      workspaceId: wsId
     });
   }
 
@@ -677,7 +659,6 @@ async function sendTelegramPoll({
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    // Graceful retry stripping newest optional Bot API flags if the upstream/chat rejects them
     if (payload.allow_adding_options || payload.shuffle_options || payload.hide_results_until_close) {
       delete payload.allow_adding_options;
       delete payload.shuffle_options;
@@ -700,11 +681,12 @@ async function sendTelegramPoll({
   }
 
   const msgId = String(data.result?.message_id || `tg_poll_${Date.now()}`);
-  db.prepare(`
-    INSERT INTO telegram_messages (id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json)
-    VALUES (?, ?, ?, 'outbound', 'Telegram Publisher', ?, 'delivered', 0, ?, ?)
-    ON CONFLICT(id) DO NOTHING
-  `).run(msgId, String(targetChatId), effectiveBotId, `[${type === 'quiz' ? 'Quiz' : 'Poll'}] ${cleanQuestion}`, type === 'quiz' ? 'quiz' : 'poll', markup ? JSON.stringify(markup) : null);
+  await execute(
+    `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json)
+     VALUES ($1,$2,$3,$4,'outbound','Telegram Publisher',$5,'delivered',0,$6,$7::jsonb)
+     ON CONFLICT (id) DO NOTHING`,
+    [msgId, wsId, String(targetChatId), effectiveBotId, `[${type === 'quiz' ? 'Quiz' : 'Poll'}] ${cleanQuestion}`, type === 'quiz' ? 'quiz' : 'poll', markup ? JSON.stringify(markup) : null]
+  );
 
   return {
     success: true,
@@ -715,14 +697,14 @@ async function sendTelegramPoll({
   };
 }
 
-// Publish post (Text, Photo, Video, or Document) to Telegram Channel / Group
-async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, mediaType, disableLinkPreview = false, replyMarkup = null }, customToken = null) {
-  const token = (customToken || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
+async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, mediaType, disableLinkPreview = false, replyMarkup = null }, customToken = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const token = (customToken || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured. Please connect your bot first in Connected Accounts.');
   }
 
-  const targetChatId = normalizeTargetChatId(channelOrChatId);
+  const targetChatId = await normalizeTargetChatId(channelOrChatId, wsId);
   if (!targetChatId) {
     throw new Error('Telegram Channel ID is not configured. Please verify your channel in Telegram Bot settings.');
   }
@@ -748,7 +730,6 @@ async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, me
   const isVideo = hasMedia && (mediaType === 'video' || /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(mediaUrl));
   const isImage = hasMedia && (mediaType === 'image' || /\.(jpg|jpeg|png|webp|gif)$/i.test(mediaUrl));
   const isDocument = hasMedia && !isVideo && !isImage;
-
   const msgType = isVideo ? 'video' : isImage ? 'photo' : isDocument ? 'document' : 'text';
 
   const sendRes = await sendRichTelegramMessage({
@@ -760,7 +741,8 @@ async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, me
     disableLinkPreview,
     replyMarkup,
     customToken: token,
-    recordInMessages: false
+    recordInMessages: false,
+    workspaceId: wsId
   });
 
   const messageId = sendRes.messageId;
@@ -782,15 +764,13 @@ async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, me
   };
 }
 
-// Check for human escalation intent using per-bot or global configurable keywords
-function isHumanEscalationRequested(text, botChannelId = null) {
+async function isHumanEscalationRequested(text, botChannelId = null, workspaceId = null) {
   if (!text) return false;
   const lower = text.toLowerCase().trim();
-  const cfg = getBotAiConfig(botChannelId);
-  const rawKeywords = cfg.handoffKeywords || '';
-  const configured = rawKeywords
+  const cfg = await getBotAiConfig(botChannelId, workspaceId);
+  const configured = (cfg.handoffKeywords || '')
     .split(',')
-    .map(s => s.trim().toLowerCase())
+    .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
   const defaultKeywords = [
@@ -798,41 +778,49 @@ function isHumanEscalationRequested(text, botChannelId = null) {
     'call me', 'customer service', 'representative', 'manager', 'complaint', 'refund'
   ];
   const list = configured.length > 0 ? configured : defaultKeywords;
-  return list.some(k => lower.includes(k));
+  return list.some((k) => lower.includes(k));
 }
 
-function getHumanEscalationMessage(senderName, botChannelId = null) {
-  const cfg = getBotAiConfig(botChannelId);
+async function getHumanEscalationMessage(senderName, botChannelId = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const cfg = await getBotAiConfig(botChannelId, wsId);
   const custom = (cfg.handoffMessage || '').trim();
-  const helpName = getSetting('TELEGRAM_HUMAN_HELP_NAME') || 'Support Team';
-  const helpPhone = getSetting('TELEGRAM_HUMAN_HELP_PHONE') || '';
-  const helpEmail = getSetting('TELEGRAM_HUMAN_HELP_EMAIL') || '';
-  const helpHandle = getSetting('TELEGRAM_HUMAN_HELP_HANDLE') || '';
+  const helpName = (await getSetting('TELEGRAM_HUMAN_HELP_NAME', wsId)) || 'Support Team';
+  const helpPhone = (await getSetting('TELEGRAM_HUMAN_HELP_PHONE', wsId)) || '';
+  const helpEmail = (await getSetting('TELEGRAM_HUMAN_HELP_EMAIL', wsId)) || '';
+  const helpHandle = (await getSetting('TELEGRAM_HUMAN_HELP_HANDLE', wsId)) || '';
 
   const contacts = [
     helpName ? `👤 <b>Contact:</b> ${escapeTelegramHtml(helpName)}` : '',
     helpPhone ? `📱 <b>Phone:</b> ${escapeTelegramHtml(helpPhone)}` : '',
     helpEmail ? `✉️ <b>Email:</b> ${escapeTelegramHtml(helpEmail)}` : '',
     helpHandle ? `✈️ <b>Telegram:</b> ${escapeTelegramHtml(helpHandle)}` : ''
-  ].filter(Boolean).join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const base = custom || `Hello ${escapeTelegramHtml(senderName || 'there')}, I am connecting you with a human team member now.`;
   return contacts ? `${base}\n\n${contacts}` : base;
 }
 
-/**
- * Sync active commands in telegram_commands table to a specific Telegram Bot's setMyCommands
- */
-async function syncTelegramBotCommands(customToken = null, botChannelId = null) {
-  const resolved = !customToken ? resolveBotChannelRow({ botChannelId }) : { bot: null };
-  const token = (customToken || resolved.bot?.access_token || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
+async function syncTelegramBotCommands(customToken = null, botChannelId = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const resolved = !customToken ? await resolveBotChannelRow({ botChannelId, workspaceId: wsId }) : { bot: null };
+  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   const effectiveBotId = botChannelId || resolved.bot?.id || '';
   if (!token) {
     throw new Error('Telegram Bot Token is not configured.');
   }
+
   const cmds = effectiveBotId
-    ? db.prepare("SELECT command, description FROM telegram_commands WHERE is_active = 1 AND (COALESCE(bot_channel_id, '') = '' OR bot_channel_id = ?) ORDER BY sort_order ASC, id ASC").all(effectiveBotId)
-    : db.prepare("SELECT command, description FROM telegram_commands WHERE is_active = 1 AND COALESCE(bot_channel_id, '') = '' ORDER BY sort_order ASC, id ASC").all();
+    ? await query(
+        "SELECT command, description FROM telegram_commands WHERE workspace_id = $1 AND is_active = 1 AND (COALESCE(bot_channel_id, '') = '' OR bot_channel_id = $2) ORDER BY sort_order ASC, id ASC",
+        [wsId, effectiveBotId]
+      )
+    : await query(
+        "SELECT command, description FROM telegram_commands WHERE workspace_id = $1 AND is_active = 1 AND COALESCE(bot_channel_id, '') = '' ORDER BY sort_order ASC, id ASC",
+        [wsId]
+      );
 
   const deduped = [];
   const seen = new Set();
@@ -853,35 +841,32 @@ async function syncTelegramBotCommands(customToken = null, botChannelId = null) 
   if (!res.ok || !data.ok) {
     throw new Error(data.description || 'Failed to sync commands with Telegram Bot API');
   }
-  logActivity('telegram', 'commands_sync', 'success', `Synced ${deduped.length} bot command(s) via setMyCommands${effectiveBotId ? ` [${effectiveBotId}]` : ''}`);
+  await logActivity('telegram', 'commands_sync', 'success', `Synced ${deduped.length} bot command(s) via setMyCommands${effectiveBotId ? ` [${effectiveBotId}]` : ''}`, wsId);
   return { success: true, count: deduped.length, commands: deduped };
 }
 
-/**
- * Context-aware AI answering per bot using each bot's configured AI provider,
- * custom personality, style, conversation history, knowledge base, and brand_knowledge.
- */
-async function answerTelegramWithAi(userQuestion, senderName, chatId = null, botChannelId = null) {
-  const brandKnowledge = db.prepare('SELECT title, category, content FROM brand_knowledge ORDER BY id DESC LIMIT 20').all();
-  const brandKbText = brandKnowledge.map(k => `[${k.category}] ${k.title}: ${k.content}`).join('\n');
-  const cfg = getBotAiConfig(botChannelId);
+async function answerTelegramWithAi(userQuestion, senderName, chatId = null, botChannelId = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const brandKnowledge = await query('SELECT title, category, content FROM brand_knowledge WHERE workspace_id = $1 ORDER BY id DESC LIMIT 20', [wsId]);
+  const brandKbText = brandKnowledge.map((k) => `[${k.category}] ${k.title}: ${k.content}`).join('\n');
+  const cfg = await getBotAiConfig(botChannelId, wsId);
   const combinedKb = [cfg.knowledgeBase.trim(), brandKbText.trim()].filter(Boolean).join('\n\n');
 
-  const brandTone = getSetting('BRAND_TONE') || '';
+  const brandTone = (await getSetting('BRAND_TONE', wsId)) || '';
   const botKey = botChannelId ? String(botChannelId) : '';
 
-  // Recent conversation history scoped to (bot_channel_id, chat_id)
   let history = [];
   if (chatId) {
-    const rows = db.prepare(`
-      SELECT direction, message_text
-      FROM telegram_messages
-      WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ? AND message_text IS NOT NULL AND TRIM(message_text) != ''
-      ORDER BY created_at DESC, rowid DESC
-      LIMIT 11
-    `).all(String(chatId), botKey);
+    const rows = await query(
+      `SELECT direction, message_text
+       FROM telegram_messages
+       WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3 AND message_text IS NOT NULL AND TRIM(message_text) != ''
+       ORDER BY created_at DESC
+       LIMIT 11`,
+      [wsId, String(chatId), botKey]
+    );
     const past = rows.slice(1).reverse();
-    history = past.map(r => ({
+    history = past.map((r) => ({
       role: r.direction === 'outbound' ? 'assistant' : 'user',
       content: r.message_text
     }));
@@ -904,7 +889,9 @@ ${combinedKb || '(No business knowledge base items uploaded yet — answer gener
     history,
     userMessage: `${senderName ? `[${senderName}] ` : ''}${userQuestion}`,
     preferredProvider: cfg.provider,
-    preferredModel: cfg.model
+    preferredModel: cfg.model,
+    workspaceId: wsId,
+    taskType: 'telegram_reply'
   });
 
   if (!result || !result.reply) {
@@ -922,14 +909,21 @@ ${combinedKb || '(No business knowledge base items uploaded yet — answer gener
   };
 }
 
-function renderCommandResponse(template, senderName, botChannelId = null) {
-  const cfg = getBotAiConfig(botChannelId);
-  const brandName = getSetting('BRAND_NAME') || cfg.botName || 'SocialManager';
+async function renderCommandResponse(template, senderName, botChannelId = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const cfg = await getBotAiConfig(botChannelId, wsId);
+  const brandName = (await getSetting('BRAND_NAME', wsId)) || cfg.botName || 'SocialManager';
   const botKey = botChannelId ? String(botChannelId) : '';
   const activeCmds = botKey
-    ? db.prepare("SELECT command, description FROM telegram_commands WHERE is_active = 1 AND (COALESCE(bot_channel_id, '') = '' OR bot_channel_id = ?) ORDER BY sort_order ASC, id ASC").all(botKey)
-    : db.prepare("SELECT command, description FROM telegram_commands WHERE is_active = 1 AND COALESCE(bot_channel_id, '') = '' ORDER BY sort_order ASC, id ASC").all();
-  const cmdList = activeCmds.map(c => `/${c.command} — ${c.description}`).join('\n');
+    ? await query(
+        "SELECT command, description FROM telegram_commands WHERE workspace_id = $1 AND is_active = 1 AND (COALESCE(bot_channel_id, '') = '' OR bot_channel_id = $2) ORDER BY sort_order ASC, id ASC",
+        [wsId, botKey]
+      )
+    : await query(
+        "SELECT command, description FROM telegram_commands WHERE workspace_id = $1 AND is_active = 1 AND COALESCE(bot_channel_id, '') = '' ORDER BY sort_order ASC, id ASC",
+        [wsId]
+      );
+  const cmdList = activeCmds.map((c) => `/${c.command} — ${c.description}`).join('\n');
 
   return String(template || '')
     .replace(/\{brand_name\}/gi, brandName)
@@ -937,110 +931,128 @@ function renderCommandResponse(template, senderName, botChannelId = null) {
     .replace(/\{commands_list\}/gi, cmdList || '/help — Show help');
 }
 
-// Process Incoming Telegram Message (from Polling, Webhook, or Simulator)
-async function handleIncomingTelegramMessage({ chatId, botChannelId = '', username, firstName, lastName, text, messageId, source = 'bot_direct' }) {
+async function handleIncomingTelegramMessage({ chatId, botChannelId = '', username, firstName, lastName, text, messageId, source = 'bot_direct', workspaceId = null }) {
   if (!chatId || !text) return null;
 
   const botKey = botChannelId ? String(botChannelId) : '';
-  const botRow = botKey
-    ? decryptChannelRow(db.prepare("SELECT * FROM channels WHERE id = ? AND platform = 'telegram'").get(botKey))
-    : resolveBotChannelRow().bot;
+  let botRow = null;
+  if (botKey) {
+    botRow = decryptChannelRow(await queryOne("SELECT * FROM channels WHERE id = $1 AND platform = 'telegram'", [botKey]));
+  } else {
+    botRow = (await resolveBotChannelRow({ workspaceId })).bot;
+  }
+
+  const wsId = getCurrentWorkspaceId(workspaceId || botRow?.workspace_id);
   const effectiveBotKey = botKey || (botRow ? String(botRow.id) : '');
   const botToken = botRow?.access_token || null;
-  const cfg = getBotAiConfig(effectiveBotKey);
+  const cfg = await getBotAiConfig(effectiveBotKey, wsId);
 
   const rawMsgId = messageId
     ? `${effectiveBotKey || 'tg'}_${String(messageId)}`
     : `tg_in_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const fullName = [firstName, lastName].filter(Boolean).join(' ') || (username ? `@${username}` : `User ${String(chatId).slice(-4)}`);
 
-  let lead = db.prepare('SELECT * FROM telegram_leads WHERE chat_id = ? AND COALESCE(bot_channel_id, \'\') = ?').get(String(chatId), effectiveBotKey);
+  let lead = await queryOne(
+    "SELECT * FROM telegram_leads WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3",
+    [wsId, String(chatId), effectiveBotKey]
+  );
   let isNewLead = false;
   if (!lead) {
     isNewLead = true;
-    db.prepare(`
-      INSERT INTO telegram_leads (chat_id, bot_channel_id, username, first_name, last_name, source, status, tags, last_interaction_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'new', 'telegram_lead', CURRENT_TIMESTAMP)
-    `).run(String(chatId), effectiveBotKey, username || null, firstName || null, lastName || null, source);
-    lead = db.prepare('SELECT * FROM telegram_leads WHERE chat_id = ? AND COALESCE(bot_channel_id, \'\') = ?').get(String(chatId), effectiveBotKey);
+    await execute(
+      `INSERT INTO telegram_leads (workspace_id, chat_id, bot_channel_id, username, first_name, last_name, source, status, tags, last_interaction_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'new','telegram_lead',NOW())
+       ON CONFLICT (workspace_id, bot_channel_id, chat_id) DO NOTHING`,
+      [wsId, String(chatId), effectiveBotKey, username || null, firstName || null, lastName || null, source]
+    );
+    lead = await queryOne(
+      "SELECT * FROM telegram_leads WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3",
+      [wsId, String(chatId), effectiveBotKey]
+    );
   } else {
-    db.prepare(`
-      UPDATE telegram_leads 
-      SET username = COALESCE(?, username),
-          first_name = COALESCE(?, first_name),
-          last_name = COALESCE(?, last_name),
-          last_interaction_at = CURRENT_TIMESTAMP,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ?
-    `).run(username || null, firstName || null, lastName || null, String(chatId), effectiveBotKey);
+    await execute(
+      `UPDATE telegram_leads
+       SET username = COALESCE($1, username),
+           first_name = COALESCE($2, first_name),
+           last_name = COALESCE($3, last_name),
+           last_interaction_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $4`,
+      [username || null, firstName || null, lastName || null, lead.id]
+    );
   }
 
-  const insertMsgRes = db.prepare(`
-    INSERT INTO telegram_messages (id, chat_id, bot_channel_id, direction, sender_name, message_text, status)
-    VALUES (?, ?, ?, 'inbound', ?, ?, 'received')
-    ON CONFLICT(id) DO NOTHING
-  `).run(rawMsgId, String(chatId), effectiveBotKey, fullName, text);
+  const insertMsg = await execute(
+    `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status)
+     VALUES ($1,$2,$3,$4,'inbound',$5,$6,'received')
+     ON CONFLICT (id) DO NOTHING`,
+    [rawMsgId, wsId, String(chatId), effectiveBotKey, fullName, text]
+  );
 
-  if (insertMsgRes.changes === 0) {
+  if (insertMsg.rowCount === 0) {
     return { status: 'duplicate_ignored', leadId: lead.id };
   }
 
-  logActivity('telegram', 'telegram_message', 'success', `[${cfg.botName}] Received Telegram from ${fullName}: "${text.slice(0, 50)}"`);
+  await logActivity('telegram', 'telegram_message', 'success', `[${cfg.botName}] Received Telegram from ${fullName}: "${text.slice(0, 50)}"`, wsId);
 
   if (isNewLead) {
     try {
       const { triggerNotificationEvent } = require('./notificationsEngine');
-      triggerNotificationEvent('new_lead', {
-        name: fullName,
-        source: `Telegram (${cfg.botName})`,
-        contact: username ? `@${username}` : String(chatId),
-        timestamp: new Date().toISOString()
-      }).catch(() => {});
+      triggerNotificationEvent(
+        'new_lead',
+        {
+          name: fullName,
+          source: `Telegram (${cfg.botName})`,
+          contact: username ? `@${username}` : String(chatId),
+          timestamp: new Date().toISOString()
+        },
+        wsId
+      ).catch(() => {});
     } catch {}
   }
 
   const trimmed = String(text).trim();
 
-  // Check Slash Commands (bot-specific first, then global '')
   if (trimmed.startsWith('/')) {
     const cmdToken = trimmed.split(/\s+/)[0].split('@')[0].slice(1).toLowerCase();
-    const cmdRow = db.prepare(`
-      SELECT * FROM telegram_commands
-      WHERE LOWER(command) = ? AND is_active = 1 AND (bot_channel_id = ? OR COALESCE(bot_channel_id, '') = '')
-      ORDER BY CASE WHEN bot_channel_id = ? THEN 0 ELSE 1 END
-      LIMIT 1
-    `).get(cmdToken, effectiveBotKey, effectiveBotKey);
+    const cmdRow = await queryOne(
+      `SELECT * FROM telegram_commands
+       WHERE workspace_id = $1 AND LOWER(command) = $2 AND is_active = 1 AND (bot_channel_id = $3 OR COALESCE(bot_channel_id, '') = '')
+       ORDER BY CASE WHEN bot_channel_id = $3 THEN 0 ELSE 1 END
+       LIMIT 1`,
+      [wsId, cmdToken, effectiveBotKey]
+    );
 
     if (cmdToken === 'start') {
-      db.prepare("UPDATE telegram_leads SET bot_paused = 0 WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ?").run(String(chatId), effectiveBotKey);
+      await execute('UPDATE telegram_leads SET bot_paused = 0 WHERE id = $1', [lead.id]);
     }
 
     if (cmdToken === 'human') {
-      const escalationReply = getHumanEscalationMessage(fullName, effectiveBotKey);
-      db.prepare("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = CURRENT_TIMESTAMP WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ?").run(String(chatId), effectiveBotKey);
+      const escalationReply = await getHumanEscalationMessage(fullName, effectiveBotKey, wsId);
+      await execute("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = NOW() WHERE id = $1", [lead.id]);
       await sendTelegramMessage(chatId, escalationReply, botToken, {
         botChannelId: effectiveBotKey,
         senderName: `${cfg.botName} (Handoff)`,
-        simulate: source === 'simulator'
+        simulate: source === 'simulator',
+        workspaceId: wsId
       });
-      db.prepare('UPDATE telegram_messages SET is_escalated = 1 WHERE id = ?').run(rawMsgId);
+      await execute('UPDATE telegram_messages SET is_escalated = 1 WHERE id = $1', [rawMsgId]);
       return { type: 'escalated', reply: escalationReply, leadId: lead.id, leadStatus: 'escalated' };
     }
 
     if (cmdRow) {
       const baseText = cmdToken === 'start' && cfg.welcomeMessage ? cfg.welcomeMessage : cmdRow.response_text;
-      const responseText = renderCommandResponse(baseText, fullName, effectiveBotKey);
-      let parsedMarkup = null;
-      if (cmdRow.reply_markup_json) {
-        try { parsedMarkup = JSON.parse(cmdRow.reply_markup_json); } catch {}
-      }
+      const responseText = await renderCommandResponse(baseText, fullName, effectiveBotKey, wsId);
+      const parsedMarkup = parseJsonField(cmdRow.reply_markup_json, null);
       await sendTelegramMessage(chatId, responseText, botToken, {
         botChannelId: effectiveBotKey,
         replyMarkup: parsedMarkup,
         senderName: cfg.botName,
-        simulate: source === 'simulator'
+        simulate: source === 'simulator',
+        workspaceId: wsId
       });
-      logAutomationExecution({
+      await logAutomationExecution({
+        workspace_id: wsId,
         rule_name: `${cfg.botName} /${cmdRow.command}`,
         platform: 'telegram',
         trigger_type: 'telegram_command',
@@ -1054,51 +1066,53 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     }
   }
 
-  // Respect per-bot Auto-Reply enable flag OR paused for human takeover on this chat
   if (!cfg.autoReplyEnabled || lead.bot_paused === 1) {
     return { status: lead.bot_paused === 1 ? 'bot_paused_human_handoff' : 'received_no_autoreply', leadId: lead.id };
   }
 
-  // Check for human escalation intent
-  if (isHumanEscalationRequested(text, effectiveBotKey)) {
-    const escalationReply = getHumanEscalationMessage(fullName, effectiveBotKey);
-    db.prepare("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = CURRENT_TIMESTAMP WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ?").run(String(chatId), effectiveBotKey);
+  if (await isHumanEscalationRequested(text, effectiveBotKey, wsId)) {
+    const escalationReply = await getHumanEscalationMessage(fullName, effectiveBotKey, wsId);
+    await execute("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = NOW() WHERE id = $1", [lead.id]);
     await sendTelegramMessage(chatId, escalationReply, botToken, {
       botChannelId: effectiveBotKey,
       senderName: `${cfg.botName} (Handoff)`,
-      simulate: source === 'simulator'
+      simulate: source === 'simulator',
+      workspaceId: wsId
     });
-    db.prepare('UPDATE telegram_messages SET is_escalated = 1, escalated_reason = ? WHERE id = ?').run('Human keyword detected', rawMsgId);
-    logActivity('telegram', 'telegram_escalation', 'success', `[${cfg.botName}] Escalated Telegram chat ${chatId} (${fullName}) to human contact`);
-    createNotification(
+    await execute('UPDATE telegram_messages SET is_escalated = 1, escalated_reason = $1 WHERE id = $2', ['Human keyword detected', rawMsgId]);
+    await logActivity('telegram', 'telegram_escalation', 'success', `[${cfg.botName}] Escalated Telegram chat ${chatId} (${fullName}) to human contact`, wsId);
+    await createNotification(
       `Telegram Human Handoff (${cfg.botName}): ${fullName}`,
       `User asked: "${text.slice(0, 80)}"`,
       'telegram',
       'warning',
       'telegram',
-      String(chatId)
+      String(chatId),
+      null,
+      wsId
     );
     return { type: 'escalated', reply: escalationReply, leadId: lead.id, leadStatus: 'escalated' };
   }
 
-  // Answer via per-bot context-aware AI & Knowledge Base
-  const aiResult = await answerTelegramWithAi(text, fullName, chatId, effectiveBotKey);
+  const aiResult = await answerTelegramWithAi(text, fullName, chatId, effectiveBotKey, wsId);
 
   await sendTelegramMessage(chatId, aiResult.answer, botToken, {
     botChannelId: effectiveBotKey,
     aiGenerated: !aiResult.usedFallback,
     modelUsed: aiResult.modelUsed,
     senderName: `${cfg.botName} (AI)`,
-    simulate: source === 'simulator'
+    simulate: source === 'simulator',
+    workspaceId: wsId
   });
 
   if (aiResult.usedFallback) {
-    db.prepare('UPDATE telegram_messages SET is_escalated = 1, escalated_reason = ? WHERE id = ?').run('AI fallback response sent', rawMsgId);
+    await execute('UPDATE telegram_messages SET is_escalated = 1, escalated_reason = $1 WHERE id = $2', ['AI fallback response sent', rawMsgId]);
   } else {
-    db.prepare("UPDATE telegram_leads SET status = 'contacted', updated_at = CURRENT_TIMESTAMP WHERE chat_id = ? AND COALESCE(bot_channel_id, '') = ? AND status = 'new'").run(String(chatId), effectiveBotKey);
+    await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
   }
 
-  logAutomationExecution({
+  await logAutomationExecution({
+    workspace_id: wsId,
     rule_name: `${cfg.botName} AI Auto-Reply`,
     platform: 'telegram',
     trigger_type: 'telegram_dm',
@@ -1117,14 +1131,14 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
   };
 }
 
-/**
- * Process an incoming raw Telegram Update (used by both getUpdates poller and webhook)
- */
-async function processTelegramUpdate(update, botChannelId = '', customToken = null, botUsernameOverride = null) {
+async function processTelegramUpdate(update, botChannelId = '', customToken = null, botUsernameOverride = null, workspaceId = null) {
   if (!update || typeof update !== 'object') return;
-  const resolved = !customToken && botChannelId ? resolveBotChannelRow({ botChannelId }) : { bot: null };
-  const token = (customToken || resolved.bot?.access_token || getSetting('TELEGRAM_BOT_TOKEN') || '').trim();
-  const botUsername = botUsernameOverride || resolved.bot?.username?.replace(/^@/, '') || getSetting('TELEGRAM_BOT_USERNAME');
+  const resolved = !customToken && botChannelId
+    ? await resolveBotChannelRow({ botChannelId, workspaceId })
+    : { bot: null };
+  const wsId = getCurrentWorkspaceId(workspaceId || resolved.bot?.workspace_id);
+  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const botUsername = botUsernameOverride || resolved.bot?.username?.replace(/^@/, '') || (await getSetting('TELEGRAM_BOT_USERNAME', wsId));
 
   if (update.callback_query) {
     const cq = update.callback_query;
@@ -1139,13 +1153,14 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
     const chatId = cq.message?.chat?.id;
     const dataStr = String(cq.data || '').trim();
     if (chatId && dataStr) {
-      const mappedText = dataStr === 'cmd_human'
-        ? '/human'
-        : dataStr === 'cmd_help'
-          ? '/help'
-          : dataStr.startsWith('cmd_')
-            ? `/${dataStr.slice(4)}`
-            : dataStr;
+      const mappedText =
+        dataStr === 'cmd_human'
+          ? '/human'
+          : dataStr === 'cmd_help'
+            ? '/help'
+            : dataStr.startsWith('cmd_')
+              ? `/${dataStr.slice(4)}`
+              : dataStr;
 
       await handleIncomingTelegramMessage({
         chatId,
@@ -1155,7 +1170,8 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
         lastName: cq.from?.last_name,
         text: mappedText,
         messageId: `cb_${cq.id}`,
-        source: 'inline_button'
+        source: 'inline_button',
+        workspaceId: wsId
       });
     }
     return;
@@ -1176,36 +1192,31 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
       lastName: from.last_name,
       text: msg.text || msg.caption,
       messageId: msg.message_id,
-      source: msg.chat?.type === 'channel'
-        ? 'channel'
-        : msg.chat?.type === 'group' || msg.chat?.type === 'supergroup'
-          ? 'group'
-          : 'bot_direct'
+      source: msg.chat?.type === 'channel' ? 'channel' : msg.chat?.type === 'group' || msg.chat?.type === 'supergroup' ? 'group' : 'bot_direct',
+      workspaceId: wsId
     });
   }
 }
 
-/**
- * Dispatch a single scheduled Telegram message (atomically claimed to prevent duplicates)
- */
-async function dispatchScheduledTelegramMessageById(id, { force = false } = {}) {
+async function dispatchScheduledTelegramMessageById(id, { force = false, workspaceId = null } = {}) {
   const claimSql = force
-    ? "UPDATE telegram_scheduled_messages SET status = 'processing', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'processing'"
-    : "UPDATE telegram_scheduled_messages SET status = 'processing', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'";
+    ? "UPDATE telegram_scheduled_messages SET status = 'processing', updated_at = NOW() WHERE id = $1 AND status != 'processing'"
+    : "UPDATE telegram_scheduled_messages SET status = 'processing', updated_at = NOW() WHERE id = $1 AND status = 'pending'";
 
-  const claim = db.prepare(claimSql).run(id);
-  if (claim.changes === 0) {
+  const claim = await execute(claimSql, [id]);
+  if (claim.rowCount === 0) {
     return { skipped: true, reason: 'Already processing or processed' };
   }
 
-  const job = db.prepare('SELECT * FROM telegram_scheduled_messages WHERE id = ?').get(id);
+  const job = workspaceId
+    ? await queryOne('SELECT * FROM telegram_scheduled_messages WHERE id = $1 AND workspace_id = $2', [id, workspaceId])
+    : await queryOne('SELECT * FROM telegram_scheduled_messages WHERE id = $1', [id]);
   if (!job) return { skipped: true, reason: 'Job not found' };
+  const wsId = job.workspace_id;
 
   try {
-    let replyMarkup = null;
-    let pollConfig = null;
-    try { if (job.reply_markup_json) replyMarkup = JSON.parse(job.reply_markup_json); } catch {}
-    try { if (job.poll_config_json) pollConfig = JSON.parse(job.poll_config_json); } catch {}
+    const replyMarkup = parseJsonField(job.reply_markup_json, null);
+    const pollConfig = parseJsonField(job.poll_config_json, null);
 
     let sendRes;
     if ((job.message_type === 'poll' || job.message_type === 'quiz') && pollConfig) {
@@ -1215,7 +1226,7 @@ async function dispatchScheduledTelegramMessageById(id, { force = false } = {}) 
         destinationId: job.destination_id || null,
         question: pollConfig.question || job.title || job.content,
         options: pollConfig.options || [],
-        type: job.message_type === 'quiz' ? 'quiz' : (pollConfig.type || 'regular'),
+        type: job.message_type === 'quiz' ? 'quiz' : pollConfig.type || 'regular',
         isAnonymous: pollConfig.isAnonymous !== false,
         allowsMultipleAnswers: Boolean(pollConfig.allowsMultipleAnswers),
         correctOptionId: pollConfig.correctOptionId,
@@ -1227,7 +1238,8 @@ async function dispatchScheduledTelegramMessageById(id, { force = false } = {}) 
         hideResultsUntilClose: Boolean(pollConfig.hideResultsUntilClose),
         introMediaUrl: job.media_url || pollConfig.introMediaUrl || '',
         introCaption: job.content || '',
-        replyMarkup
+        replyMarkup,
+        workspaceId: wsId
       });
     } else {
       sendRes = await sendRichTelegramMessage({
@@ -1241,65 +1253,74 @@ async function dispatchScheduledTelegramMessageById(id, { force = false } = {}) 
         linkUrl: job.link_url || '',
         disableLinkPreview: Boolean(job.disable_link_preview),
         replyMarkup,
-        senderName: 'Scheduled Telegram'
+        senderName: 'Scheduled Telegram',
+        workspaceId: wsId
       });
     }
 
-    db.prepare(`
-      UPDATE telegram_scheduled_messages
-      SET status = 'sent', sent_at = CURRENT_TIMESTAMP, last_error = NULL,
-          telegram_message_id = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(sendRes.messageId, id);
+    await execute(
+      `UPDATE telegram_scheduled_messages
+       SET status = 'sent', sent_at = NOW(), last_error = NULL, telegram_message_id = $1, updated_at = NOW()
+       WHERE id = $2`,
+      [sendRes.messageId, id]
+    );
 
-    // Handle recurring schedule cleanly
     if (job.repeat_interval === 'daily' || job.repeat_interval === 'weekly') {
-      const modifier = job.repeat_interval === 'daily' ? '+1 day' : '+7 days';
-      db.prepare(`
-        INSERT INTO telegram_scheduled_messages (
-          bot_channel_id, destination_id, title, chat_id, message_type, content, media_url, link_url,
-          disable_link_preview, reply_markup_json, poll_config_json,
-          scheduled_at, repeat_interval, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime(?, ?), ?, 'pending')
-      `).run(
-        job.bot_channel_id || null, job.destination_id || null,
-        job.title, job.chat_id, job.message_type, job.content, job.media_url, job.link_url,
-        job.disable_link_preview, job.reply_markup_json, job.poll_config_json,
-        job.scheduled_at, modifier, job.repeat_interval
+      const intervalStr = job.repeat_interval === 'daily' ? '1 day' : '7 days';
+      await execute(
+        `INSERT INTO telegram_scheduled_messages (
+           workspace_id, bot_channel_id, destination_id, title, chat_id, message_type, content, media_url, link_url,
+           disable_link_preview, reply_markup_json, poll_config_json, scheduled_at, repeat_interval, status
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::timestamptz + ($14)::interval,$15,'pending')`,
+        [
+          wsId,
+          job.bot_channel_id || null,
+          job.destination_id || null,
+          job.title,
+          job.chat_id,
+          job.message_type,
+          job.content,
+          job.media_url,
+          job.link_url,
+          job.disable_link_preview,
+          job.reply_markup_json ? JSON.stringify(replyMarkup) : null,
+          job.poll_config_json ? JSON.stringify(pollConfig) : null,
+          job.scheduled_at,
+          intervalStr,
+          job.repeat_interval
+        ]
       );
     }
 
-    logActivity('telegram', 'scheduled_message_sent', 'success', `Sent scheduled Telegram ${job.message_type} to ${job.chat_id}`);
+    await logActivity('telegram', 'scheduled_message_sent', 'success', `Sent scheduled Telegram ${job.message_type} to ${job.chat_id}`, wsId);
     return { success: true, messageId: sendRes.messageId };
   } catch (err) {
-    db.prepare(`
-      UPDATE telegram_scheduled_messages
-      SET status = 'failed', last_error = ?, retry_count = COALESCE(retry_count, 0) + 1, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(err.message, id);
-    logActivity('telegram', 'scheduled_message_failed', 'failed', `Scheduled Telegram #${id} failed: ${err.message}`);
+    await execute(
+      `UPDATE telegram_scheduled_messages
+       SET status = 'failed', last_error = $1, retry_count = COALESCE(retry_count, 0) + 1, updated_at = NOW()
+       WHERE id = $2`,
+      [err.message, id]
+    );
+    await logActivity('telegram', 'scheduled_message_failed', 'failed', `Scheduled Telegram #${id} failed: ${err.message}`, wsId);
     throw err;
   }
 }
 
 async function processScheduledTelegramMessages() {
-  const dueRows = db.prepare(`
-    SELECT id FROM telegram_scheduled_messages
-    WHERE status = 'pending' AND datetime(scheduled_at) <= datetime('now')
+  const dueRows = await query(`
+    SELECT id, workspace_id FROM telegram_scheduled_messages
+    WHERE status = 'pending' AND scheduled_at <= NOW()
     ORDER BY scheduled_at ASC
     LIMIT 20
-  `).all();
+  `);
 
   for (const row of dueRows) {
     try {
-      await dispatchScheduledTelegramMessageById(row.id, { force: false });
-    } catch {
-      // Error already recorded on the job row
-    }
+      await dispatchScheduledTelegramMessageById(row.id, { force: false, workspaceId: row.workspace_id });
+    } catch {}
   }
 }
 
-// Start polling for a single bot channel row
 function startBotPolling(botRow) {
   if (!botRow || !botRow.access_token) return;
   const botKey = String(botRow.id);
@@ -1309,25 +1330,25 @@ function startBotPolling(botRow) {
   const state = { controller, active: true };
   activePollers.set(botKey, state);
 
-  let meta = {};
-  try { meta = JSON.parse(botRow.metadata || '{}'); } catch {}
-  let offset = Number(meta.lastUpdateId || 0) || (botKey === 'legacy' ? Number(getSetting('TELEGRAM_LAST_UPDATE_ID') || '0') || 0 : 0);
+  const meta = parseJsonField(botRow.metadata, {});
   const botUsername = botRow.username ? botRow.username.replace(/^@/, '') : meta.botUsername || null;
+  const wsId = getCurrentWorkspaceId(botRow.workspace_id);
 
   console.log(`[Telegram Poller] Starting independent poller for ${botRow.display_name || botKey}...`);
 
   (async () => {
+    let offset = Number(meta.lastUpdateId || 0) || (botKey === 'legacy' ? Number((await getSetting('TELEGRAM_LAST_UPDATE_ID', wsId)) || '0') || 0 : 0);
     while (state.active) {
       try {
         let token = botRow.access_token;
         if (botKey !== 'legacy') {
-          const fresh = decryptChannelRow(db.prepare("SELECT access_token, status FROM channels WHERE id = ? AND platform = 'telegram'").get(botKey));
-          if (!fresh || fresh.status !== 'active' || !fresh.access_token) {
-            break;
-          }
+          const fresh = decryptChannelRow(
+            await queryOne("SELECT access_token, status, workspace_id FROM channels WHERE id = $1 AND platform = 'telegram'", [botKey])
+          );
+          if (!fresh || fresh.status !== 'active' || !fresh.access_token) break;
           token = fresh.access_token;
         } else {
-          token = getSetting('TELEGRAM_BOT_TOKEN');
+          token = await getSetting('TELEGRAM_BOT_TOKEN', wsId);
           if (!token) break;
         }
 
@@ -1340,21 +1361,20 @@ function startBotPolling(botRow) {
             if (update.update_id > offset) {
               offset = update.update_id;
               if (botKey === 'legacy') {
-                setSetting('TELEGRAM_LAST_UPDATE_ID', String(offset));
+                await setSetting('TELEGRAM_LAST_UPDATE_ID', String(offset), wsId);
               } else {
-                const row = db.prepare('SELECT metadata FROM channels WHERE id = ?').get(botKey);
-                let curMeta = {};
-                try { curMeta = JSON.parse(row?.metadata || '{}'); } catch {}
+                const row = await queryOne('SELECT metadata FROM channels WHERE id = $1', [botKey]);
+                const curMeta = parseJsonField(row?.metadata, {});
                 curMeta.lastUpdateId = offset;
-                db.prepare('UPDATE channels SET metadata = ? WHERE id = ?').run(JSON.stringify(curMeta), botKey);
+                await execute('UPDATE channels SET metadata = $1 WHERE id = $2', [JSON.stringify(curMeta), botKey]);
               }
             }
-            await processTelegramUpdate(update, botKey === 'legacy' ? '' : botKey, token, botUsername);
+            await processTelegramUpdate(update, botKey === 'legacy' ? '' : botKey, token, botUsername, wsId);
           }
         }
       } catch (err) {
         if (err.name === 'AbortError') break;
-        await new Promise(r => setTimeout(r, 3000));
+        await new Promise((r) => setTimeout(r, 3000));
       }
     }
     state.active = false;
@@ -1373,9 +1393,8 @@ function stopBotPolling(botChannelId) {
   }
 }
 
-// Start independent polling loops for ALL active Telegram bots (or legacy token)
 async function startTelegramPolling() {
-  const tgBots = db.prepare("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active'").all().map(decryptChannelRow);
+  const tgBots = (await query("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active'")).map(decryptChannelRow);
   if (tgBots.length > 0) {
     for (const bot of tgBots) {
       startBotPolling(bot);
@@ -1383,7 +1402,7 @@ async function startTelegramPolling() {
     return;
   }
 
-  const legacyToken = getSetting('TELEGRAM_BOT_TOKEN');
+  const legacyToken = await getSetting('TELEGRAM_BOT_TOKEN');
   if (legacyToken) {
     startBotPolling({ id: 'legacy', display_name: 'Legacy Bot', access_token: legacyToken });
   }
@@ -1399,6 +1418,7 @@ module.exports = {
   verifyTelegramBot,
   verifyTelegramChannel,
   resolveBotChannelRow,
+  resolveUploadPath,
   getBotAiConfig,
   buildTelegramReplyMarkup,
   sendTelegramMessage,

@@ -1,15 +1,14 @@
-const path = require('path');
-require('dotenv').config({ path: path.join(__dirname, '../../.env') });
-
+require('dotenv').config({ path: require('node:path').join(__dirname, '../../.env') });
+const path = require('node:path');
 const { ensureLocalEnvFile, migrateStoredCredentialsToMasterKey } = require('../services/secretMigration');
+const { closePool } = require('../config/postgres');
 
-const envRes = ensureLocalEnvFile(path.join(__dirname, '../..'));
-const { db } = require('../db');
-
-const stats = migrateStoredCredentialsToMasterKey(db);
-
-console.log(JSON.stringify({
-  success: true,
-  envAddedKeys: envRes.addedKeys,
-  migration: stats
-}, null, 2));
+(async () => {
+  try {
+    const envRes = ensureLocalEnvFile(path.join(__dirname, '../..'));
+    const stats = await migrateStoredCredentialsToMasterKey();
+    console.log('[migrateSecrets] Completed successfully:', JSON.stringify({ addedEnvKeys: envRes.addedKeys, ...stats }));
+  } finally {
+    await closePool();
+  }
+})();

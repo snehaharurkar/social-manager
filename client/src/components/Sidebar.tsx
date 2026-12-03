@@ -17,7 +17,8 @@ import {
   X,
   Bot,
   Send,
-  Mail
+  Mail,
+  Rocket
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -66,6 +67,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge: unrepliedCount > 0 ? unrepliedCount : undefined,
       badgeColor: 'bg-indigo-100 text-indigo-800'
     },
+    {
+      id: 'comment-engagement',
+      label: 'Comment Agent AI',
+      icon: Sparkles,
+      badge: 'AI',
+      badgeColor: 'bg-indigo-100 text-indigo-800'
+    },
     { 
       id: 'crm', 
       label: 'Leads & CRM', 
@@ -78,7 +86,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: 'AI Automations', 
       icon: Zap 
     },
-    { 
+    {
+      id: 'missions',
+      label: 'Mission Control',
+      icon: Rocket
+    },
+    {
       id: 'telegram', 
       label: 'Telegram Bot & Hub', 
       icon: Send 

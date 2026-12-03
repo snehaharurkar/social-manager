@@ -1,101 +1,74 @@
 const express = require('express');
 const router = express.Router();
-const { db } = require('../db');
+const { query, queryOne, parseJsonField } = require('../db');
 
-/**
- * Helper to compute SQL date range filter
- */
-function getDateCondition(range, start, end, field = 'created_at') {
+function getDateCondition(range, start, end, field = 'created_at', paramOffset = 2) {
   if (range === 'custom' && start && end) {
     return {
-      sql: `${field} >= datetime(?) AND ${field} <= datetime(? || ' 23:59:59')`,
+      sql: `${field} >= $${paramOffset}::timestamptz AND ${field} <= ($${paramOffset + 1}::text || ' 23:59:59+00')::timestamptz`,
       params: [start, end]
     };
   }
 
   let days = 30;
   if (range === '7d') days = 7;
-  else if (range === '30d') days = 30;
   else if (range === '90d') days = 90;
 
   return {
-    sql: `${field} >= datetime('now', '-${days} days')`,
-    params: []
+    sql: `${field} >= NOW() - ($${paramOffset}::int * INTERVAL '1 day')`,
+    params: [days]
   };
 }
 
-// 1. GET /api/analytics/overview - Real database metrics with date range filter
-router.get('/overview', (req, res) => {
+router.get('/overview', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { range = '30d', start, end } = req.query;
-    const dateCond = getDateCondition(range, start, end, 'created_at');
+    const dateCond = getDateCondition(range, start, end, 'created_at', 2);
+    const postCond = getDateCondition(range, start, end, 'scheduled_at', 2);
 
-    // Total comments & replies
-    const commentsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN replied = 1 THEN 1 ELSE 0 END) as replied
-      FROM comments
-      WHERE ${dateCond.sql}
-    `).get(...dateCond.params);
-
+    const commentsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total, SUM(CASE WHEN replied = 1 THEN 1 ELSE 0 END)::int AS replied
+       FROM comments WHERE workspace_id = $1 AND ${dateCond.sql}`,
+      [wsId, ...dateCond.params]
+    );
     const totalComments = commentsStats?.total || 0;
     const repliedComments = commentsStats?.replied || 0;
     const responseRate = totalComments > 0 ? Math.round((repliedComments / totalComments) * 100) : 0;
 
-    // Scheduled & Published posts breakdown
-    const postCond = getDateCondition(range, start, end, 'scheduled_at');
-    const postsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) as published,
-        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM scheduled_posts
-      WHERE ${postCond.sql}
-    `).get(...postCond.params);
+    const postsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END)::int AS published,
+              SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END)::int AS pending,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS failed
+       FROM scheduled_posts WHERE workspace_id = $1 AND ${postCond.sql}`,
+      [wsId, ...postCond.params]
+    );
 
-    const totalPosts = postsStats?.total || 0;
-    const publishedPosts = postsStats?.published || 0;
-    const pendingPosts = postsStats?.pending || 0;
-    const failedPosts = postsStats?.failed || 0;
-
-    // Automation executions & health
-    const execsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successful,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM automation_executions
-      WHERE ${dateCond.sql}
-    `).get(...dateCond.params);
-
+    const execsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END)::int AS successful,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS failed
+       FROM automation_executions WHERE workspace_id = $1 AND ${dateCond.sql}`,
+      [wsId, ...dateCond.params]
+    );
     const totalExecs = execsStats?.total || 0;
     const successExecs = execsStats?.successful || 0;
     const failedExecs = execsStats?.failed || 0;
     const autoSuccessRate = totalExecs > 0 ? Math.round((successExecs / totalExecs) * 100) : (failedExecs === 0 ? 100 : 0);
 
-    // Leads & Calling
-    const callingStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN call_status IN ('completed', 'interested', 'needs_follow_up') THEN 1 ELSE 0 END) as completed,
-        SUM(call_duration) as duration_secs
-      FROM calling_leads
-      WHERE ${dateCond.sql}
-    `).get(...dateCond.params);
+    const callingStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN call_status IN ('completed', 'interested', 'needs_follow_up') THEN 1 ELSE 0 END)::int AS completed,
+              COALESCE(SUM(call_duration), 0)::int AS duration_secs
+       FROM calling_leads WHERE workspace_id = $1 AND ${dateCond.sql}`,
+      [wsId, ...dateCond.params]
+    );
 
-    const callingLeads = callingStats?.total || 0;
-    const completedCalls = callingStats?.completed || 0;
-    const callDurationMinutes = Math.round((callingStats?.duration_secs || 0) / 60);
-
-    // Multi-channel message counts
-    const waMessages = db.prepare(`SELECT COUNT(*) as c FROM whatsapp_messages WHERE ${dateCond.sql}`).get(...dateCond.params)?.c || 0;
-    const igMessages = db.prepare(`SELECT COUNT(*) as c FROM instagram_messages WHERE ${dateCond.sql}`).get(...dateCond.params)?.c || 0;
-    const tgMessages = db.prepare(`SELECT COUNT(*) as c FROM telegram_messages WHERE ${dateCond.sql}`).get(...dateCond.params)?.c || 0;
-
-    // Channels
-    const activeChannels = db.prepare("SELECT COUNT(*) as c FROM channels WHERE status = 'active'").get()?.c || 0;
+    const waMessages = (await queryOne(`SELECT COUNT(*)::int AS c FROM whatsapp_messages WHERE workspace_id = $1 AND ${dateCond.sql}`, [wsId, ...dateCond.params]))?.c || 0;
+    const igMessages = (await queryOne(`SELECT COUNT(*)::int AS c FROM instagram_messages WHERE workspace_id = $1 AND ${dateCond.sql}`, [wsId, ...dateCond.params]))?.c || 0;
+    const tgMessages = (await queryOne(`SELECT COUNT(*)::int AS c FROM telegram_messages WHERE workspace_id = $1 AND ${dateCond.sql}`, [wsId, ...dateCond.params]))?.c || 0;
+    const activeChannels = (await queryOne("SELECT COUNT(*)::int AS c FROM channels WHERE workspace_id = $1 AND status = 'active'", [wsId]))?.c || 0;
 
     res.json({
       success: true,
@@ -104,17 +77,17 @@ router.get('/overview', (req, res) => {
         totalComments,
         repliedComments,
         responseRate,
-        totalPosts,
-        publishedPosts,
-        pendingPosts,
-        failedPosts,
+        totalPosts: postsStats?.total || 0,
+        publishedPosts: postsStats?.published || 0,
+        pendingPosts: postsStats?.pending || 0,
+        failedPosts: postsStats?.failed || 0,
         totalExecs,
         successExecs,
         failedExecs,
         autoSuccessRate,
-        callingLeads,
-        completedCalls,
-        callDurationMinutes,
+        callingLeads: callingStats?.total || 0,
+        completedCalls: callingStats?.completed || 0,
+        callDurationMinutes: Math.round((callingStats?.duration_secs || 0) / 60),
         waMessages,
         igMessages,
         tgMessages,
@@ -126,17 +99,16 @@ router.get('/overview', (req, res) => {
   }
 });
 
-// 2. GET /api/analytics/youtube - Platform analytics for YouTube
-router.get('/youtube', (req, res) => {
+router.get('/youtube', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { range = '30d', start, end } = req.query;
-    const postCond = getDateCondition(range, start, end, 'scheduled_at');
-    const commentCond = getDateCondition(range, start, end, 'created_at');
+    const postCond = getDateCondition(range, start, end, 'scheduled_at', 2);
+    const commentCond = getDateCondition(range, start, end, 'created_at', 2);
 
-    const channels = db.prepare("SELECT * FROM channels WHERE platform = 'youtube'").all();
+    const channels = await query("SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'youtube'", [wsId]);
     const parsedChannels = channels.map(c => {
-      let meta = {};
-      try { meta = JSON.parse(c.meta || '{}'); } catch {}
+      const meta = parseJsonField(c.metadata, {});
       return {
         id: c.id,
         name: c.display_name,
@@ -147,29 +119,29 @@ router.get('/youtube', (req, res) => {
       };
     });
 
-    const postsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) as published,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM scheduled_posts
-      WHERE platform = 'youtube' AND ${postCond.sql}
-    `).get(...postCond.params);
+    const postsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END)::int AS published,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS failed
+       FROM scheduled_posts WHERE workspace_id = $1 AND platform = 'youtube' AND ${postCond.sql}`,
+      [wsId, ...postCond.params]
+    );
 
-    const commentsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN replied = 1 THEN 1 ELSE 0 END) as replied
-      FROM comments
-      WHERE platform = 'youtube' AND ${commentCond.sql}
-    `).get(...commentCond.params);
+    const commentsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total, SUM(CASE WHEN replied = 1 THEN 1 ELSE 0 END)::int AS replied
+       FROM comments WHERE workspace_id = $1 AND platform = 'youtube' AND ${commentCond.sql}`,
+      [wsId, ...commentCond.params]
+    );
 
-    const topVideos = db.prepare(`
-      SELECT id, title, content, published_url, scheduled_at, status
-      FROM scheduled_posts
-      WHERE platform = 'youtube' AND status = 'published' AND ${postCond.sql}
-      ORDER BY id DESC LIMIT 5
-    `).all(...postCond.params);
+    const topVideos = await query(
+      `SELECT id, title, content, published_url, scheduled_at, status
+       FROM scheduled_posts WHERE workspace_id = $1 AND platform = 'youtube' AND status = 'published' AND ${postCond.sql}
+       ORDER BY id DESC LIMIT 5`,
+      [wsId, ...postCond.params]
+    );
+
+    const totalComments = commentsStats?.total || 0;
+    const repliedComments = commentsStats?.replied || 0;
 
     res.json({
       success: true,
@@ -178,9 +150,9 @@ router.get('/youtube', (req, res) => {
       metrics: {
         totalPublished: postsStats?.published || 0,
         failedUploads: postsStats?.failed || 0,
-        totalComments: commentsStats?.total || 0,
-        repliedComments: commentsStats?.replied || 0,
-        responseRate: (commentsStats?.total || 0) > 0 ? Math.round(((commentsStats?.replied || 0) / commentsStats.total) * 100) : 0
+        totalComments,
+        repliedComments,
+        responseRate: totalComments > 0 ? Math.round((repliedComments / totalComments) * 100) : 0
       },
       topVideos
     });
@@ -189,17 +161,16 @@ router.get('/youtube', (req, res) => {
   }
 });
 
-// 3. GET /api/analytics/instagram - Platform analytics for Instagram
-router.get('/instagram', (req, res) => {
+router.get('/instagram', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { range = '30d', start, end } = req.query;
-    const postCond = getDateCondition(range, start, end, 'scheduled_at');
-    const msgCond = getDateCondition(range, start, end, 'created_at');
+    const postCond = getDateCondition(range, start, end, 'scheduled_at', 2);
+    const msgCond = getDateCondition(range, start, end, 'created_at', 2);
 
-    const channels = db.prepare("SELECT * FROM channels WHERE platform = 'instagram'").all();
+    const channels = await query("SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'instagram'", [wsId]);
     const parsedChannels = channels.map(c => {
-      let meta = {};
-      try { meta = JSON.parse(c.meta || '{}'); } catch {}
+      const meta = parseJsonField(c.metadata, {});
       return {
         id: c.id,
         name: c.display_name,
@@ -209,32 +180,29 @@ router.get('/instagram', (req, res) => {
       };
     });
 
-    const postsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) as published,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM scheduled_posts
-      WHERE platform = 'instagram' AND ${postCond.sql}
-    `).get(...postCond.params);
+    const postsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END)::int AS published,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS failed
+       FROM scheduled_posts WHERE workspace_id = $1 AND platform = 'instagram' AND ${postCond.sql}`,
+      [wsId, ...postCond.params]
+    );
 
-    const dmsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END) as inbound,
-        SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END) as outbound
-      FROM instagram_messages
-      WHERE ${msgCond.sql}
-    `).get(...msgCond.params);
+    const dmsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END)::int AS inbound,
+              SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END)::int AS outbound
+       FROM instagram_messages WHERE workspace_id = $1 AND ${msgCond.sql}`,
+      [wsId, ...msgCond.params]
+    );
 
-    const leadsCount = db.prepare(`SELECT COUNT(*) as c FROM instagram_leads WHERE ${msgCond.sql}`).get(...msgCond.params)?.c || 0;
-
-    const recentPosts = db.prepare(`
-      SELECT id, title, content, media_url, published_url, scheduled_at, status
-      FROM scheduled_posts
-      WHERE platform = 'instagram' AND status = 'published' AND ${postCond.sql}
-      ORDER BY id DESC LIMIT 5
-    `).all(...postCond.params);
+    const leadsCount = (await queryOne(`SELECT COUNT(*)::int AS c FROM instagram_leads WHERE workspace_id = $1 AND ${msgCond.sql}`, [wsId, ...msgCond.params]))?.c || 0;
+    const recentPosts = await query(
+      `SELECT id, title, content, media_url, published_url, scheduled_at, status
+       FROM scheduled_posts WHERE workspace_id = $1 AND platform = 'instagram' AND status = 'published' AND ${postCond.sql}
+       ORDER BY id DESC LIMIT 5`,
+      [wsId, ...postCond.params]
+    );
 
     res.json({
       success: true,
@@ -256,40 +224,33 @@ router.get('/instagram', (req, res) => {
   }
 });
 
-// 4. GET /api/analytics/telegram - Platform analytics for Telegram
-router.get('/telegram', (req, res) => {
+router.get('/telegram', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { range = '30d', start, end } = req.query;
-    const postCond = getDateCondition(range, start, end, 'scheduled_at');
-    const msgCond = getDateCondition(range, start, end, 'created_at');
+    const postCond = getDateCondition(range, start, end, 'scheduled_at', 2);
+    const msgCond = getDateCondition(range, start, end, 'created_at', 2);
 
-    const channels = db.prepare("SELECT * FROM channels WHERE platform = 'telegram'").all();
-    const parsedChannels = channels.map(c => ({
-      id: c.id,
-      name: c.display_name,
-      channelId: c.platform_id,
-      status: c.status
-    }));
+    const channels = await query("SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'telegram'", [wsId]);
+    const parsedChannels = channels.map(c => ({ id: c.id, name: c.display_name, channelId: c.platform_id, status: c.status }));
 
-    const postsStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) as published,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM scheduled_posts
-      WHERE platform = 'telegram' AND ${postCond.sql}
-    `).get(...postCond.params);
+    const postsStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END)::int AS published,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS failed
+       FROM scheduled_posts WHERE workspace_id = $1 AND platform = 'telegram' AND ${postCond.sql}`,
+      [wsId, ...postCond.params]
+    );
 
-    const msgStats = db.prepare(`
-      SELECT 
-        COUNT(*) as total,
-        SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END) as inbound,
-        SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END) as outbound
-      FROM telegram_messages
-      WHERE ${msgCond.sql}
-    `).get(...msgCond.params);
+    const msgStats = await queryOne(
+      `SELECT COUNT(*)::int AS total,
+              SUM(CASE WHEN direction = 'inbound' THEN 1 ELSE 0 END)::int AS inbound,
+              SUM(CASE WHEN direction = 'outbound' THEN 1 ELSE 0 END)::int AS outbound
+       FROM telegram_messages WHERE workspace_id = $1 AND ${msgCond.sql}`,
+      [wsId, ...msgCond.params]
+    );
 
-    const leadsCount = db.prepare(`SELECT COUNT(*) as c FROM telegram_leads WHERE ${msgCond.sql}`).get(...msgCond.params)?.c || 0;
+    const leadsCount = (await queryOne(`SELECT COUNT(*)::int AS c FROM telegram_leads WHERE workspace_id = $1 AND ${msgCond.sql}`, [wsId, ...msgCond.params]))?.c || 0;
 
     res.json({
       success: true,
@@ -310,40 +271,40 @@ router.get('/telegram', (req, res) => {
   }
 });
 
-// 5. GET /api/analytics/unified - Comparative multi-platform dashboard
-router.get('/unified', (req, res) => {
+router.get('/unified', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { range = '30d', start, end } = req.query;
-    const postCond = getDateCondition(range, start, end, 'scheduled_at');
-    const actCond = getDateCondition(range, start, end, 'created_at');
+    const postCond = getDateCondition(range, start, end, 'scheduled_at', 2);
+    const actCond = getDateCondition(range, start, end, 'created_at', 2);
 
-    // Platform publishing breakdown
-    const platformBreakdown = db.prepare(`
-      SELECT 
-        platform,
-        COUNT(*) as total_posts,
-        SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) as published,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM scheduled_posts
-      WHERE ${postCond.sql}
-      GROUP BY platform
-    `).all(...postCond.params);
+    const platformBreakdown = await query(
+      `SELECT platform,
+              COUNT(*)::int AS total_posts,
+              SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END)::int AS published,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int AS failed
+       FROM scheduled_posts WHERE workspace_id = $1 AND ${postCond.sql}
+       GROUP BY platform`,
+      [wsId, ...postCond.params]
+    );
 
-    // Platform leads breakdown
-    const leadsCalling = db.prepare(`SELECT COUNT(*) as c FROM calling_leads WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0;
-    const leadsWa = db.prepare(`SELECT COUNT(*) as c FROM whatsapp_contacts WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0;
-    const leadsIg = db.prepare(`SELECT COUNT(*) as c FROM instagram_leads WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0;
-    const leadsTg = db.prepare(`SELECT COUNT(*) as c FROM telegram_leads WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0;
+    const leadsCalling = (await queryOne(`SELECT COUNT(*)::int AS c FROM calling_leads WHERE workspace_id = $1 AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
+    const leadsWa = (await queryOne(`SELECT COUNT(*)::int AS c FROM whatsapp_contacts WHERE workspace_id = $1 AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
+    const leadsIg = (await queryOne(`SELECT COUNT(*)::int AS c FROM instagram_leads WHERE workspace_id = $1 AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
+    const leadsTg = (await queryOne(`SELECT COUNT(*)::int AS c FROM telegram_leads WHERE workspace_id = $1 AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
 
-    // Platform comparison table
+    const ytComments = (await queryOne(`SELECT COUNT(*)::int AS c FROM comments WHERE workspace_id = $1 AND platform = 'youtube' AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
+    const igDms = (await queryOne(`SELECT COUNT(*)::int AS c FROM instagram_messages WHERE workspace_id = $1 AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
+    const tgMsgs = (await queryOne(`SELECT COUNT(*)::int AS c FROM telegram_messages WHERE workspace_id = $1 AND ${actCond.sql}`, [wsId, ...actCond.params]))?.c || 0;
+
     const comparisonTable = [
       {
         platform: 'YouTube',
         publishedCount: platformBreakdown.find(p => p.platform === 'youtube')?.published || 0,
         failedCount: platformBreakdown.find(p => p.platform === 'youtube')?.failed || 0,
-        leadsGenerated: 0, // YouTube leads flow via comments/descriptions
+        leadsGenerated: 0,
         interactionMetricName: 'Comments Received',
-        interactionValue: db.prepare(`SELECT COUNT(*) as c FROM comments WHERE platform = 'youtube' AND ${actCond.sql}`).get(...actCond.params)?.c || 0
+        interactionValue: ytComments
       },
       {
         platform: 'Instagram',
@@ -351,7 +312,7 @@ router.get('/unified', (req, res) => {
         failedCount: platformBreakdown.find(p => p.platform === 'instagram')?.failed || 0,
         leadsGenerated: leadsIg,
         interactionMetricName: 'DMs Exchanged',
-        interactionValue: db.prepare(`SELECT COUNT(*) as c FROM instagram_messages WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0
+        interactionValue: igDms
       },
       {
         platform: 'Telegram',
@@ -359,7 +320,7 @@ router.get('/unified', (req, res) => {
         failedCount: platformBreakdown.find(p => p.platform === 'telegram')?.failed || 0,
         leadsGenerated: leadsTg,
         interactionMetricName: 'Messages Exchanged',
-        interactionValue: db.prepare(`SELECT COUNT(*) as c FROM telegram_messages WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0
+        interactionValue: tgMsgs
       },
       {
         platform: 'WhatsApp & Calling',
@@ -367,7 +328,7 @@ router.get('/unified', (req, res) => {
         failedCount: 0,
         leadsGenerated: leadsWa + leadsCalling,
         interactionMetricName: 'Calls & Messages',
-        interactionValue: db.prepare(`SELECT COUNT(*) as c FROM calling_leads WHERE ${actCond.sql}`).get(...actCond.params)?.c || 0
+        interactionValue: leadsCalling
       }
     ];
 
@@ -388,36 +349,24 @@ router.get('/unified', (req, res) => {
   }
 });
 
-// 6. GET /api/analytics/timeseries - Daily timeline points
-router.get('/timeseries', (req, res) => {
+router.get('/timeseries', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { range = '7d' } = req.query;
     let days = 7;
     if (range === '30d') days = 30;
     else if (range === '90d') days = 90;
 
     const result = [];
-
     for (let i = days - 1; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const dateStr = d.toISOString().split('T')[0];
 
-      const commentsCount = db.prepare(`
-        SELECT COUNT(*) as c FROM comments WHERE DATE(created_at) = ?
-      `).get(dateStr)?.c || 0;
-
-      const postsCount = db.prepare(`
-        SELECT COUNT(*) as c FROM scheduled_posts WHERE DATE(created_at) = ?
-      `).get(dateStr)?.c || 0;
-
-      const activityCount = db.prepare(`
-        SELECT COUNT(*) as c FROM activity_logs WHERE DATE(created_at) = ?
-      `).get(dateStr)?.c || 0;
-
-      const callsCount = db.prepare(`
-        SELECT COUNT(*) as c FROM calling_leads WHERE DATE(created_at) = ?
-      `).get(dateStr)?.c || 0;
+      const commentsCount = (await queryOne('SELECT COUNT(*)::int AS c FROM comments WHERE workspace_id = $1 AND created_at::date = $2::date', [wsId, dateStr]))?.c || 0;
+      const postsCount = (await queryOne('SELECT COUNT(*)::int AS c FROM scheduled_posts WHERE workspace_id = $1 AND created_at::date = $2::date', [wsId, dateStr]))?.c || 0;
+      const activityCount = (await queryOne('SELECT COUNT(*)::int AS c FROM activity_logs WHERE workspace_id = $1 AND created_at::date = $2::date', [wsId, dateStr]))?.c || 0;
+      const callsCount = (await queryOne('SELECT COUNT(*)::int AS c FROM calling_leads WHERE workspace_id = $1 AND created_at::date = $2::date', [wsId, dateStr]))?.c || 0;
 
       result.push({
         date: dateStr,

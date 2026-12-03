@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { sanitizeForLogs } = require('../services/cryptoVault');
+const { queryOne, execute } = require('../config/postgres');
 
 function getAllowedOrigins() {
   const configured = [];
@@ -88,7 +89,22 @@ function securityHeadersMiddleware(req, res, next) {
   next();
 }
 
-const rateLimitStores = new Map();
+let rateLimitTableEnsured = false;
+
+async function ensureRateLimitTable() {
+  if (rateLimitTableEnsured) return;
+  await execute(`
+    CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+      bucket_key TEXT PRIMARY KEY,
+      category TEXT NOT NULL DEFAULT 'api_general',
+      workspace_id UUID NULL,
+      hits INTEGER NOT NULL DEFAULT 1,
+      window_reset_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  rateLimitTableEnsured = true;
+}
 
 function getClientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
@@ -99,56 +115,130 @@ function getClientIp(req) {
 }
 
 /**
- * In-memory sliding-window rate limiter with per-route bucket isolation.
+ * Atomically increments and evaluates a persistent PostgreSQL rate-limit bucket.
  */
-function createRateLimiter({ name = 'api', windowMs = 60_000, maxRequests = 120, keyFn = null } = {}) {
-  const bucketMap = new Map();
-  rateLimitStores.set(name, bucketMap);
+async function consumeRateLimit({
+  bucketKey,
+  category = 'api_general',
+  workspaceId = null,
+  windowMs = 60_000,
+  maxRequests = 120,
+  cost = 1
+} = {}) {
+  const cleanKey = String(bucketKey || `${category}:global`).slice(0, 240);
+  const limit = Math.max(1, Number.isFinite(Number(maxRequests)) ? Number(maxRequests) : 120);
+  const winMs = Math.max(1000, Math.round(Number(windowMs) || 60_000));
+  const delta = Math.max(1, Math.round(Number(cost) || 1));
+  const wsUuid = workspaceId && /^[0-9a-f-]{36}$/i.test(String(workspaceId)) ? String(workspaceId) : null;
 
-  return function rateLimiterMiddleware(req, res, next) {
-    const resolvedMax = typeof maxRequests === 'function' ? Number(maxRequests()) : Number(maxRequests);
-    const limit = Number.isFinite(resolvedMax) && resolvedMax > 0 ? resolvedMax : 120;
-    const now = Date.now();
-    const rawKey = typeof keyFn === 'function' ? keyFn(req) : `${getClientIp(req)}`;
-    const bucketKey = `${name}:${rawKey}`;
+  await ensureRateLimitTable();
 
-    const cutoff = now - windowMs;
-    const timestamps = (bucketMap.get(bucketKey) || []).filter((ts) => ts > cutoff);
+  if (Math.random() < 0.02) {
+    execute("DELETE FROM rate_limit_buckets WHERE window_reset_at < NOW() - INTERVAL '5 minutes'").catch(() => {});
+  }
 
-    if (timestamps.length >= limit) {
-      const oldest = timestamps[0] || now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.setHeader('RateLimit-Limit', String(limit));
-      res.setHeader('RateLimit-Remaining', '0');
-      res.setHeader('RateLimit-Reset', String(retryAfterSec));
-      return res.status(429).json({
-        success: false,
-        error: 'Too many requests. Please wait before retrying.'
-      });
-    }
+  const row = await queryOne(
+    `INSERT INTO rate_limit_buckets (bucket_key, category, workspace_id, hits, window_reset_at, updated_at)
+     VALUES ($1, $2, $3, $4, NOW() + ($5::bigint * INTERVAL '1 millisecond'), NOW())
+     ON CONFLICT (bucket_key) DO UPDATE SET
+       hits = CASE
+         WHEN rate_limit_buckets.window_reset_at <= NOW() THEN $4
+         ELSE rate_limit_buckets.hits + $4
+       END,
+       category = EXCLUDED.category,
+       workspace_id = COALESCE(EXCLUDED.workspace_id, rate_limit_buckets.workspace_id),
+       window_reset_at = CASE
+         WHEN rate_limit_buckets.window_reset_at <= NOW() THEN NOW() + ($5::bigint * INTERVAL '1 millisecond')
+         ELSE rate_limit_buckets.window_reset_at
+       END,
+       updated_at = NOW()
+     RETURNING hits, EXTRACT(EPOCH FROM window_reset_at) AS reset_epoch_sec`,
+    [cleanKey, String(category || 'api_general').slice(0, 80), wsUuid, delta, winMs]
+  );
 
-    timestamps.push(now);
-    bucketMap.set(bucketKey, timestamps);
+  const hits = Number(row?.hits || 1);
+  const resetEpochSec = Number(row?.reset_epoch_sec || Math.floor((Date.now() + winMs) / 1000));
+  const retryAfterSec = Math.max(1, Math.ceil(resetEpochSec - Date.now() / 1000));
+  const allowed = hits <= limit;
 
-    // Opportunistic prune so memory remains bounded under sustained traffic
-    if (bucketMap.size > 10000) {
-      for (const [k, arr] of bucketMap.entries()) {
-        if (arr.length === 0 || arr[arr.length - 1] <= cutoff) {
-          bucketMap.delete(k);
-        }
-      }
-    }
-
-    res.setHeader('RateLimit-Limit', String(limit));
-    res.setHeader('RateLimit-Remaining', String(Math.max(0, limit - timestamps.length)));
-    return next();
+  return {
+    allowed,
+    hits,
+    limit,
+    remaining: Math.max(0, limit - hits),
+    retryAfterSec
   };
 }
 
-function clearRateLimitBuckets() {
-  for (const store of rateLimitStores.values()) {
-    store.clear();
+/**
+ * Reusable workspace budget / quota gate (e.g., autonomous agent steps, LLM tokens, outbound calls).
+ */
+async function consumeBudgetQuota({
+  workspaceId,
+  scope = 'autonomous_execution',
+  maxUnits = 100,
+  windowMs = 3_600_000,
+  cost = 1
+} = {}) {
+  const wsId = String(workspaceId || 'default').trim();
+  return consumeRateLimit({
+    bucketKey: `quota:${scope}:${wsId}`,
+    category: `quota:${scope}`,
+    workspaceId: wsId,
+    windowMs,
+    maxRequests: maxUnits,
+    cost
+  });
+}
+
+/**
+ * Persistent PostgreSQL sliding-window rate limiter with per-route bucket isolation.
+ */
+function createRateLimiter({ name = 'api', windowMs = 60_000, maxRequests = 120, keyFn = null } = {}) {
+  return function rateLimiterMiddleware(req, res, next) {
+    (async () => {
+      const resolvedMax = typeof maxRequests === 'function' ? Number(maxRequests(req)) : Number(maxRequests);
+      const limit = Number.isFinite(resolvedMax) && resolvedMax > 0 ? resolvedMax : 120;
+      const resolvedWindowMs = typeof windowMs === 'function' ? Number(windowMs(req)) : Number(windowMs);
+      const rawKey = typeof keyFn === 'function' ? keyFn(req) : `${getClientIp(req)}`;
+      const wsScope = req.user?.workspaceId || 'anon';
+      const bucketKey = `${name}:${wsScope}:${rawKey}`;
+
+      const decision = await consumeRateLimit({
+        bucketKey,
+        category: name,
+        workspaceId: req.user?.workspaceId || null,
+        windowMs: resolvedWindowMs,
+        maxRequests: limit
+      });
+
+      res.setHeader('RateLimit-Limit', String(decision.limit));
+      res.setHeader('RateLimit-Remaining', String(decision.remaining));
+      res.setHeader('RateLimit-Reset', String(decision.retryAfterSec));
+
+      if (!decision.allowed) {
+        res.setHeader('Retry-After', String(decision.retryAfterSec));
+        return res.status(429).json({
+          success: false,
+          error: 'Too many requests. Please wait before retrying.'
+        });
+      }
+
+      return next();
+    })().catch((err) => {
+      // Never crash request pipeline if DB connection is temporarily resetting
+      console.error(`[RateLimit:${name}] Storage error:`, err.message);
+      next();
+    });
+  };
+}
+
+async function clearRateLimitBuckets(category = null) {
+  await ensureRateLimitTable();
+  if (category) {
+    await execute('DELETE FROM rate_limit_buckets WHERE category = $1', [String(category)]);
+  } else {
+    await execute('DELETE FROM rate_limit_buckets');
   }
 }
 
@@ -167,6 +257,8 @@ module.exports = {
   strictCorsMiddleware,
   securityHeadersMiddleware,
   createRateLimiter,
+  consumeRateLimit,
+  consumeBudgetQuota,
   clearRateLimitBuckets,
   safeErrorMessage,
   generateRequestId,

@@ -1,22 +1,9 @@
 const crypto = require('node:crypto');
-const { db, getSetting } = require('../db');
-
-let replaySchemaReady = false;
-
-function ensureWebhookReplaySchema() {
-  if (replaySchemaReady) return;
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS webhook_replay_events (
-      id TEXT PRIMARY KEY,
-      provider TEXT NOT NULL,
-      event_key TEXT NOT NULL,
-      received_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
-    )
-  `);
-  db.exec('CREATE INDEX IF NOT EXISTS idx_webhook_replay_exp ON webhook_replay_events(expires_at)');
-  replaySchemaReady = true;
-}
+const { execute, queryOne, query, withTransaction } = require('../config/postgres');
+const { getSetting } = require('../db');
+const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
+const { logger } = require('../services/logger');
+const { QUEUES, enqueueJob } = require('../jobs/boss');
 
 function isWebhookStrictMode() {
   if (process.env.NODE_ENV === 'production') return true;
@@ -32,29 +19,27 @@ function safeEqualStrings(a, b) {
 }
 
 /**
- * Registers a unique webhook event key with TTL. Returns true if fresh, false if replayed/duplicate.
+ * Registers a unique webhook event key with TTL in PostgreSQL.
+ * Returns true if fresh, false if replayed/duplicate.
  */
-function registerWebhookEvent(provider, eventKey, ttlMs = 60 * 60 * 1000) {
-  ensureWebhookReplaySchema();
+async function registerWebhookEvent(provider, eventKey, ttlMs = 60 * 60 * 1000, workspaceId = DEFAULT_WORKSPACE_ID) {
   const now = Date.now();
   const cleanProvider = String(provider || 'generic').trim().toLowerCase();
   const cleanKey = String(eventKey || '').trim();
   if (!cleanKey) return true;
 
-  // Periodic expiry cleanup
   if (Math.random() < 0.05) {
-    try {
-      db.prepare('DELETE FROM webhook_replay_events WHERE expires_at < ?').run(now);
-    } catch {}
+    execute('DELETE FROM webhook_replay_events WHERE expires_at < $1', [now]).catch(() => {});
   }
 
   const compositeId = `${cleanProvider}:${cleanKey}`.slice(0, 250);
-  const info = db.prepare(`
-    INSERT OR IGNORE INTO webhook_replay_events (id, provider, event_key, received_at, expires_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(compositeId, cleanProvider, cleanKey.slice(0, 180), now, now + ttlMs);
-
-  return info.changes > 0;
+  const res = await execute(
+    `INSERT INTO webhook_replay_events (id, workspace_id, provider, event_key, received_at, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (id) DO NOTHING`,
+    [compositeId, workspaceId || DEFAULT_WORKSPACE_ID, cleanProvider, cleanKey.slice(0, 180), now, now + ttlMs]
+  );
+  return res.rowCount > 0;
 }
 
 function computeBodyHash(rawBody, bodyObj) {
@@ -62,9 +47,6 @@ function computeBodyHash(rawBody, bodyObj) {
   return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
 }
 
-/**
- * Verifies Meta X-Hub-Signature-256 against an app secret list.
- */
 function verifyMetaHmacSignature(req, secrets = []) {
   const header = String(req.headers['x-hub-signature-256'] || '').trim();
   const candidateSecrets = secrets.map((s) => String(s || '').trim()).filter(Boolean);
@@ -94,13 +76,10 @@ function verifyMetaHmacSignature(req, secrets = []) {
   return { valid: false, status: 401, reason: 'Invalid X-Hub-Signature-256 HMAC signature.' };
 }
 
-/**
- * Verifies Telegram secret token header X-Telegram-Bot-Api-Secret-Token.
- */
-function verifyTelegramWebhookRequest(req, botSecret = '') {
+async function verifyTelegramWebhookRequest(req, botSecret = '', workspaceId = DEFAULT_WORKSPACE_ID) {
   const configuredSecrets = [
     botSecret,
-    getSetting('TELEGRAM_WEBHOOK_SECRET'),
+    await getSetting('TELEGRAM_WEBHOOK_SECRET', workspaceId),
     process.env.TELEGRAM_WEBHOOK_SECRET,
     process.env.WEBHOOK_SHARED_SECRET
   ].map((s) => String(s || '').trim()).filter(Boolean);
@@ -127,29 +106,39 @@ function verifyTelegramWebhookRequest(req, botSecret = '') {
     ? `tg_${req.params?.botId || 'default'}_${updateId}`
     : `tg_hash_${computeBodyHash(req.rawBody, req.body)}`;
 
-  const fresh = registerWebhookEvent('telegram', replayKey);
+  const fresh = await registerWebhookEvent('telegram', replayKey, 60 * 60 * 1000, workspaceId);
   return { valid: true, isDuplicate: !fresh, replayKey };
 }
 
-/**
- * Verifies Calling provider webhook signature/secret and prevents replay.
- */
-function verifyCallingWebhookRequest(req, providerId = 'vapi') {
+async function verifyCallingWebhookRequest(req, providerId = 'vapi', workspaceId = DEFAULT_WORKSPACE_ID) {
   const provider = String(providerId || 'vapi').trim().toLowerCase();
-  const sharedFallback = process.env.WEBHOOK_SHARED_SECRET || getSetting('WEBHOOK_SHARED_SECRET') || '';
+  const wsId = workspaceId || DEFAULT_WORKSPACE_ID;
+  const wsShared = (await getSetting('WEBHOOK_SHARED_SECRET', wsId)) || '';
 
-  const candidateSecrets = [];
+  const wsSpecificSecrets = [];
   if (provider === 'vapi') {
-    candidateSecrets.push(process.env.VAPI_WEBHOOK_SECRET, getSetting('VAPI_WEBHOOK_SECRET'), sharedFallback);
+    wsSpecificSecrets.push(await getSetting('VAPI_WEBHOOK_SECRET', wsId), wsShared);
   } else if (provider === 'retell') {
-    candidateSecrets.push(process.env.RETELL_WEBHOOK_SECRET, getSetting('RETELL_API_KEY'), process.env.RETELL_API_KEY, sharedFallback);
+    wsSpecificSecrets.push(await getSetting('RETELL_WEBHOOK_SECRET', wsId), await getSetting('RETELL_API_KEY', wsId), wsShared);
   } else if (provider === 'omnidimension') {
-    candidateSecrets.push(process.env.OMNIDIMENSION_WEBHOOK_SECRET, getSetting('OMNIDIMENSION_WEBHOOK_SECRET'), sharedFallback);
+    wsSpecificSecrets.push(await getSetting('OMNIDIMENSION_WEBHOOK_SECRET', wsId), wsShared);
   } else {
-    candidateSecrets.push(process.env.TWILIO_AUTH_TOKEN, getSetting('TWILIO_AUTH_TOKEN'), sharedFallback);
+    wsSpecificSecrets.push(await getSetting('TWILIO_AUTH_TOKEN', wsId), wsShared);
   }
 
-  const activeSecrets = candidateSecrets.map((s) => String(s || '').trim()).filter(Boolean);
+  let activeSecrets = wsSpecificSecrets.map((s) => String(s || '').trim()).filter(Boolean);
+
+  // Only allow process.env fallback when this workspace has no workspace-scoped secret
+  // AND is the default workspace (prevents cross-tenant spoofing using global env secrets).
+  if (activeSecrets.length === 0 && wsId === DEFAULT_WORKSPACE_ID) {
+    const envSecrets = [];
+    if (provider === 'vapi') envSecrets.push(process.env.VAPI_WEBHOOK_SECRET);
+    else if (provider === 'retell') envSecrets.push(process.env.RETELL_WEBHOOK_SECRET, process.env.RETELL_API_KEY);
+    else if (provider === 'omnidimension') envSecrets.push(process.env.OMNIDIMENSION_WEBHOOK_SECRET);
+    else envSecrets.push(process.env.TWILIO_AUTH_TOKEN);
+    envSecrets.push(process.env.WEBHOOK_SHARED_SECRET);
+    activeSecrets = envSecrets.map((s) => String(s || '').trim()).filter(Boolean);
+  }
 
   if (activeSecrets.length === 0) {
     if (isWebhookStrictMode()) {
@@ -201,16 +190,80 @@ function verifyCallingWebhookRequest(req, providerId = 'vapi') {
     ? `${provider}_${callId}_${eventType}_${explicitEventId || computeBodyHash(req.rawBody, req.body).slice(0, 12)}`
     : `${provider}_hash_${computeBodyHash(req.rawBody, req.body)}`;
 
-  const fresh = registerWebhookEvent(`calling_${provider}`, replayKey);
+  const fresh = await registerWebhookEvent(`calling_${provider}`, replayKey, 60 * 60 * 1000, workspaceId);
   return { valid: true, isDuplicate: !fresh, replayKey };
 }
 
+/**
+ * Persists an authenticated inbound webhook event in the transactional outbox table
+ * and dispatches it asynchronously to pg-boss. If duplicate (provider, eventKey),
+ * returns { persisted: false, duplicate: true } idempotently.
+ */
+async function persistWebhookOutboxEvent({
+  workspaceId = DEFAULT_WORKSPACE_ID,
+  provider,
+  eventType = 'inbound',
+  eventKey,
+  accountId = null,
+  headers = {},
+  payload = {},
+  enqueue = true
+}) {
+  const safeHeaders = {};
+  for (const h of ['x-hub-signature-256', 'x-vapi-secret', 'x-telegram-bot-api-secret-token', 'content-type', 'x-request-id']) {
+    if (headers[h]) safeHeaders[h] = String(headers[h]).slice(0, 200);
+  }
+
+  const row = await queryOne(
+    `INSERT INTO webhook_outbox_events (
+      workspace_id, provider, event_type, event_key, account_id,
+      signature_valid, headers_json, payload_json, status
+    ) VALUES ($1,$2,$3,$4,$5,TRUE,$6::jsonb,$7::jsonb,'pending')
+    ON CONFLICT (provider, event_key) DO NOTHING
+    RETURNING id`,
+    [
+      workspaceId || DEFAULT_WORKSPACE_ID,
+      String(provider).toLowerCase(),
+      String(eventType || 'inbound'),
+      String(eventKey).slice(0, 200),
+      accountId ? String(accountId) : null,
+      JSON.stringify(safeHeaders),
+      JSON.stringify(payload || {})
+    ]
+  );
+
+  if (!row) {
+    return { persisted: false, duplicate: true, outboxId: null, jobId: null };
+  }
+
+  let jobId = null;
+  if (enqueue) {
+    try {
+      jobId = await enqueueJob(
+        QUEUES.WEBHOOK_OUTBOX,
+        { outboxId: row.id, workspaceId: workspaceId || DEFAULT_WORKSPACE_ID, provider },
+        { singletonKey: `outbox_${row.id}` }
+      );
+      await execute(
+        `UPDATE webhook_outbox_events SET status = 'dispatched', job_id = $1, updated_at = NOW() WHERE id = $2`,
+        [String(jobId || ''), row.id]
+      );
+    } catch (err) {
+      // Leave status='pending' cleanly so outbox sweeper recovers it automatically
+      logger.warn('outbox_enqueue_deferred', { outboxId: row.id, provider, error: err.message });
+    }
+  }
+
+  return { persisted: true, duplicate: false, outboxId: row.id, jobId };
+}
+
 module.exports = {
-  ensureWebhookReplaySchema,
   isWebhookStrictMode,
+  safeEqualStrings,
   registerWebhookEvent,
   computeBodyHash,
   verifyMetaHmacSignature,
   verifyTelegramWebhookRequest,
-  verifyCallingWebhookRequest
+  verifyCallingWebhookRequest,
+  persistWebhookOutboxEvent
 };

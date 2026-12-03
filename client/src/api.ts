@@ -52,7 +52,7 @@ export const resolveMediaUrl = (url?: string | null): string => {
   const clean = String(url).trim();
   if (!clean) return '';
   if (/^(https?:|blob:|data:)/i.test(clean)) return clean;
-  if (clean.startsWith('/uploads/')) {
+  if (clean.startsWith('/uploads/') || clean.startsWith('/api/')) {
     const apiBase = getApiBase();
     if (/^https?:\/\//i.test(apiBase)) {
       const origin = apiBase.replace(/\/api\/?$/, '');
@@ -2504,5 +2504,183 @@ export const api = {
   async logout(): Promise<void> {
     localStorage.removeItem('sm_auth_token');
     await fetch(`${getApiBase()}/auth/logout`, { method: 'POST' }).catch(() => {});
+  },
+
+  // Phase 2.3 Autonomous Mission Execution Engine
+  async getMissions(status?: string): Promise<any[]> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    const res = await fetch(`${getApiBase()}/missions${qs}`);
+    const data = await safeJson(res, 'Failed to load missions');
+    return data.missions || [];
+  },
+  async createMission(payload: {
+    objective: string;
+    title?: string;
+    executionMode?: 'AUTONOMOUS' | 'APPROVAL_REQUIRED' | 'DRY_RUN' | 'MANUAL';
+    priority?: number;
+  }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to create mission');
+  },
+  async getMissionDetails(missionId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}`);
+    return await safeJson(res, 'Failed to load mission details');
+  },
+  async approveMissionPlan(missionId: string, payload?: { taskIds?: string[] }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}/approve-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {})
+    });
+    return await safeJson(res, 'Failed to approve mission plan');
+  },
+  async pauseMission(missionId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}/pause`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    return await safeJson(res, 'Failed to pause mission');
+  },
+  async resumeMission(missionId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    return await safeJson(res, 'Failed to resume mission');
+  },
+  async cancelMission(missionId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    return await safeJson(res, 'Failed to cancel mission');
+  },
+  async replanMission(missionId: string, instructions?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}/replan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instructions: instructions || '' })
+    });
+    return await safeJson(res, 'Failed to replan mission');
+  },
+  async submitMissionInput(missionId: string, answers: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/missions/${encodeURIComponent(missionId)}/input`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers })
+    });
+    return await safeJson(res, 'Failed to submit mission answers');
+  },
+  async getMissionMemories(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/missions/memories`);
+    const data = await safeJson(res, 'Failed to load mission memories');
+    return data.memories || [];
+  },
+
+  // Comment Engagement Agent
+  async getCommentEngagementComments(filters: {
+    platform?: string;
+    channelId?: string;
+    intent?: string;
+    sentiment?: string;
+    status?: string;
+    search?: string;
+    limit?: number;
+  } = {}): Promise<any[]> {
+    const params = new URLSearchParams();
+    if (filters.platform && filters.platform !== 'all') params.set('platform', filters.platform);
+    if (filters.channelId) params.set('channelId', filters.channelId);
+    if (filters.intent && filters.intent !== 'all') params.set('intent', filters.intent);
+    if (filters.sentiment && filters.sentiment !== 'all') params.set('sentiment', filters.sentiment);
+    if (filters.status && filters.status !== 'all') params.set('status', filters.status);
+    if (filters.search) params.set('search', filters.search);
+    if (filters.limit) params.set('limit', String(filters.limit));
+    const q = params.toString();
+    const res = await fetch(`${getApiBase()}/comment-engagement/comments${q ? `?${q}` : ''}`);
+    const data = await safeJson(res, 'Failed to load comments');
+    return data.comments || [];
+  },
+  async getCommentEngagementDetail(commentId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/comments/${encodeURIComponent(commentId)}`);
+    return await safeJson(res, 'Failed to load comment details');
+  },
+  async ingestCommentEngagementComment(channelId: string, comment: {
+    authorName?: string;
+    authorUsername?: string;
+    postTitle?: string;
+    postCaption?: string;
+    commentText: string;
+  }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/comments/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channelId, comment })
+    });
+    return await safeJson(res, 'Failed to analyze comment');
+  },
+  async approveCommentDraft(draftId: string, editedText?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/drafts/${encodeURIComponent(draftId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(editedText ? { editedText } : {})
+    });
+    return await safeJson(res, 'Failed to approve & publish comment reply');
+  },
+  async editCommentDraft(draftId: string, text: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/drafts/${encodeURIComponent(draftId)}/edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    return await safeJson(res, 'Failed to save draft edit');
+  },
+  async rejectCommentDraft(draftId: string, reason?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/drafts/${encodeURIComponent(draftId)}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason || 'Rejected by reviewer' })
+    });
+    return await safeJson(res, 'Failed to reject draft');
+  },
+  async escalateCommentDraft(draftId: string, reason?: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/drafts/${encodeURIComponent(draftId)}/escalate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason || 'Escalated for human handling' })
+    });
+    return await safeJson(res, 'Failed to escalate comment');
+  },
+  async getCommentAgentSettings(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/settings`);
+    const data = await safeJson(res, 'Failed to load comment agent settings');
+    return data.channels || [];
+  },
+  async updateCommentAgentSettings(channelId: string, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/settings/${encodeURIComponent(channelId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to update comment agent settings');
+  },
+  async getCommentEngagementAnalytics(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/analytics`);
+    const data = await safeJson(res, 'Failed to load comment engagement analytics');
+    return data.analytics || null;
+  },
+  async syncCommentChannel(channelId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/sync/${encodeURIComponent(channelId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    return await safeJson(res, 'Failed to sync channel comments');
   }
 };

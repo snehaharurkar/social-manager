@@ -4,14 +4,14 @@ const multer = require('multer');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const { query, queryOne, execute, parseJsonField, getSetting, setSetting, logActivity } = require('../db');
+const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
 const { ensureEmailSchema } = require('../services/emailSchema');
-const { encryptSecret } = require('../services/cryptoVault');
-const { isWebhookStrictMode, registerWebhookEvent, computeBodyHash } = require('../middleware/webhookSecurity');
+const { encryptSecret, decryptSecret } = require('../services/cryptoVault');
+const { isWebhookStrictMode, safeEqualStrings, computeBodyHash, persistWebhookOutboxEvent } = require('../middleware/webhookSecurity');
 const {
   sanitizeAccount,
   logEmailAudit,
-  resolveEmailAccount,
   testEmailAccountConnection,
   sendEmailMessage,
   syncEmailAccount,
@@ -35,17 +35,15 @@ const {
   analyzeEmailThreadWithAi,
   generateResponsiveEmailTemplate
 } = require('../services/emailAi');
-const { triggerAutomationsByEvent, triggerEmailEvent } = require('../services/emailAutomationEngine');
+const { triggerAutomationsByEvent } = require('../services/emailAutomationEngine');
 const { recalculateCampaignMetrics } = require('../services/emailCampaigns');
 const emailMarketingRouter = require('./emailMarketing');
-
-ensureEmailSchema();
-
-const attachDir = path.join(__dirname, '../../uploads/email_attachments');
-if (!fs.existsSync(attachDir)) fs.mkdirSync(attachDir, { recursive: true });
+const { saveUploadedMedia } = require('../services/mediaStorage');
+const { getWorkspaceScopedUploadDir } = require('../services/pathSecurity');
+const { assertSafePublicHostname } = require('../services/ssrfGuard');
 
 const attachStorage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, attachDir),
+  destination: (req, file, cb) => cb(null, getWorkspaceScopedUploadDir(req.user?.workspaceId, 'email_attachments')),
   filename: (req, file, cb) => {
     const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
     cb(null, `att_${Date.now()}_${safeName}`);
@@ -57,41 +55,48 @@ const attachUpload = multer({
   limits: { fileSize: 20 * 1024 * 1024 }
 });
 
-// 1x1 transparent GIF buffer for open tracking pixel
 const TRANSPARENT_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
 // ============================================================================
-// EMAIL ACCOUNTS (MULTI-ACCOUNT GMAIL, OUTLOOK, SMTP/IMAP)
+// EMAIL ACCOUNTS
 // ============================================================================
-router.get('/accounts', (req, res) => {
+router.get('/accounts', async (req, res) => {
   try {
-    const accounts = db.prepare('SELECT * FROM email_accounts ORDER BY is_default DESC, created_at DESC').all().map(sanitizeAccount);
-    res.json({ success: true, accounts });
+    const wsId = req.user.workspaceId;
+    await ensureEmailSchema(wsId);
+    const rows = await query('SELECT * FROM email_accounts WHERE workspace_id = $1 ORDER BY is_default DESC, created_at DESC', [wsId]);
+    res.json({ success: true, accounts: rows.map(sanitizeAccount) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.get('/accounts/oauth-urls', (req, res) => {
-  const baseOrigin = resolveBackendOrigin(req);
-  const gmailRedirectUri = resolveGmailRedirectUri(req);
-  res.json({
-    success: true,
-    gmailRedirectUri,
-    outlookRedirectUri: `${baseOrigin}/api/auth/outlook/callback`,
-    gmailAuthEntry: `${baseOrigin}/api/auth/gmail`,
-    outlookAuthEntry: `${baseOrigin}/api/auth/outlook`
-  });
+router.get('/accounts/oauth-urls', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const baseOrigin = await resolveBackendOrigin(req, wsId);
+    const gmailRedirectUri = await resolveGmailRedirectUri(req, wsId);
+    res.json({
+      success: true,
+      gmailRedirectUri,
+      outlookRedirectUri: `${baseOrigin}/api/auth/outlook/callback`,
+      gmailAuthEntry: `${baseOrigin}/api/auth/gmail`,
+      outlookAuthEntry: `${baseOrigin}/api/auth/outlook`
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ============================================================================
-// GMAIL OAUTH CONFIGURATION (SEPARATE FROM YOUTUBE CREDENTIALS)
+// GMAIL OAUTH CONFIGURATION
 // ============================================================================
-router.get('/gmail/config', (req, res) => {
+router.get('/gmail/config', async (req, res) => {
   try {
-    const summary = getGmailOAuthConfigSummary();
-    const redirectUri = resolveGmailRedirectUri(req);
-    const baseOrigin = resolveBackendOrigin(req);
+    const wsId = req.user.workspaceId;
+    const summary = await getGmailOAuthConfigSummary(wsId);
+    const redirectUri = await resolveGmailRedirectUri(req, wsId);
+    const baseOrigin = await resolveBackendOrigin(req, wsId);
     res.json({
       success: true,
       config: {
@@ -111,28 +116,29 @@ router.get('/gmail/config', (req, res) => {
   }
 });
 
-router.post('/gmail/config', (req, res) => {
+router.post('/gmail/config', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { clientId, clientSecret, customRedirectUri } = req.body || {};
     if (clientId !== undefined) {
-      setSetting('GMAIL_CLIENT_ID', String(clientId).trim());
+      await setSetting('GMAIL_CLIENT_ID', String(clientId).trim(), wsId);
     }
     if (clientSecret !== undefined && String(clientSecret).trim() && !String(clientSecret).includes('••••')) {
-      setSetting('GMAIL_CLIENT_SECRET_ENC', encryptSecret(String(clientSecret).trim()));
-      setSetting('GMAIL_CLIENT_SECRET', '');
+      await setSetting('GMAIL_CLIENT_SECRET_ENC', encryptSecret(String(clientSecret).trim()), wsId);
+      await setSetting('GMAIL_CLIENT_SECRET', '', wsId);
     }
     if (customRedirectUri !== undefined) {
       const cleaned = String(customRedirectUri).trim();
       if (cleaned && !/^https?:\/\/.+/i.test(cleaned)) {
         return res.status(400).json({ success: false, error: 'Custom Redirect URI must start with http:// or https://' });
       }
-      setSetting('GMAIL_REDIRECT_URI', cleaned);
+      await setSetting('GMAIL_REDIRECT_URI', cleaned, wsId);
     }
-    setSetting('GMAIL_CONFIG_UPDATED_AT', new Date().toISOString());
+    await setSetting('GMAIL_CONFIG_UPDATED_AT', new Date().toISOString(), wsId);
 
-    const summary = getGmailOAuthConfigSummary();
-    const redirectUri = resolveGmailRedirectUri(req);
-    logEmailAudit(null, 'user', 'gmail_config_saved', 'settings', null, `Updated Gmail OAuth app configuration (${summary.status})`, 'success');
+    const summary = await getGmailOAuthConfigSummary(wsId);
+    const redirectUri = await resolveGmailRedirectUri(req, wsId);
+    await logEmailAudit(null, 'user', 'gmail_config_saved', 'settings', null, `Updated Gmail OAuth app configuration (${summary.status})`, 'success', wsId);
     res.json({ success: true, config: { ...summary, redirectUri } });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -140,26 +146,31 @@ router.post('/gmail/config', (req, res) => {
 });
 
 router.post('/gmail/config/test', async (req, res) => {
+  const wsId = req.user.workspaceId;
   try {
-    const redirectUri = resolveGmailRedirectUri(req);
-    const result = await testGmailOAuthConfiguration(redirectUri);
-    logEmailAudit(null, 'user', 'gmail_config_tested', 'settings', null, result.message, 'success');
+    const redirectUri = await resolveGmailRedirectUri(req, wsId);
+    const result = await testGmailOAuthConfiguration(redirectUri, wsId);
+    await logEmailAudit(null, 'user', 'gmail_config_tested', 'settings', null, result.message, 'success', wsId);
     res.json(result);
   } catch (err) {
-    logEmailAudit(null, 'user', 'gmail_config_tested', 'settings', null, err.message, 'failed');
+    await logEmailAudit(null, 'user', 'gmail_config_tested', 'settings', null, err.message, 'failed', wsId);
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
-router.delete('/gmail/config', (req, res) => {
+router.delete('/gmail/config', async (req, res) => {
   try {
-    setSetting('GMAIL_CLIENT_ID', '');
-    setSetting('GMAIL_CLIENT_SECRET_ENC', '');
-    setSetting('GMAIL_CLIENT_SECRET', '');
-    setSetting('GMAIL_REDIRECT_URI', '');
-    setSetting('GMAIL_CONFIG_UPDATED_AT', '');
-    logEmailAudit(null, 'user', 'gmail_config_cleared', 'settings', null, 'Cleared Gmail OAuth application credentials', 'info');
-    res.json({ success: true, config: { ...getGmailOAuthConfigSummary(), redirectUri: resolveGmailRedirectUri(req) } });
+    const wsId = req.user.workspaceId;
+    await setSetting('GMAIL_CLIENT_ID', '', wsId);
+    await setSetting('GMAIL_CLIENT_SECRET_ENC', '', wsId);
+    await setSetting('GMAIL_CLIENT_SECRET', '', wsId);
+    await setSetting('GMAIL_REDIRECT_URI', '', wsId);
+    await setSetting('GMAIL_CONFIG_UPDATED_AT', '', wsId);
+    await logEmailAudit(null, 'user', 'gmail_config_cleared', 'settings', null, 'Cleared Gmail OAuth application credentials', 'info', wsId);
+    res.json({
+      success: true,
+      config: { ...(await getGmailOAuthConfigSummary(wsId)), redirectUri: await resolveGmailRedirectUri(req, wsId) }
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -167,6 +178,7 @@ router.delete('/gmail/config', (req, res) => {
 
 router.post('/accounts/smtp', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const {
       email_address,
       custom_label = '',
@@ -193,7 +205,11 @@ router.post('/accounts/smtp', async (req, res) => {
     }
 
     const cleanEmail = String(email_address).trim().toLowerCase();
-    const accountId = `em_smtp_${crypto.createHash('md5').update(`${cleanEmail}:${smtp_host}`).digest('hex').slice(0, 12)}`;
+    await assertSafePublicHostname(smtp_host.trim(), { workspaceId: wsId, port: String(smtp_port || '') });
+    if (imap_host && String(imap_host).trim()) {
+      await assertSafePublicHostname(String(imap_host).trim(), { workspaceId: wsId, port: String(imap_port || '') });
+    }
+    const accountId = `em_smtp_${crypto.createHash('md5').update(`${wsId}:${cleanEmail}:${smtp_host}`).digest('hex').slice(0, 12)}`;
 
     if (verify) {
       await verifySmtpImapConnection({
@@ -211,101 +227,107 @@ router.post('/accounts/smtp', async (req, res) => {
     }
 
     if (is_default) {
-      db.prepare('UPDATE email_accounts SET is_default = 0').run();
+      await execute('UPDATE email_accounts SET is_default = 0 WHERE workspace_id = $1', [wsId]);
     }
 
-    const existingCount = db.prepare('SELECT COUNT(*) as c FROM email_accounts').get().c;
+    const countRow = await queryOne('SELECT COUNT(*)::int as c FROM email_accounts WHERE workspace_id = $1', [wsId]);
+    const existingCount = countRow?.c || 0;
 
-    db.prepare(`
-      INSERT INTO email_accounts (
-        id, provider, email_address, display_name, custom_label, sender_name, reply_to, signature_html,
-        is_default, daily_limit, smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc,
-        imap_host, imap_port, imap_secure, imap_user, imap_pass_enc, status, last_error, updated_at
-      ) VALUES (?, 'smtp_imap', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, CURRENT_TIMESTAMP)
-      ON CONFLICT(id) DO UPDATE SET
-        custom_label = COALESCE(NULLIF(excluded.custom_label, ''), email_accounts.custom_label),
-        sender_name = excluded.sender_name,
-        reply_to = excluded.reply_to,
-        signature_html = excluded.signature_html,
-        daily_limit = excluded.daily_limit,
-        smtp_host = excluded.smtp_host,
-        smtp_port = excluded.smtp_port,
-        smtp_secure = excluded.smtp_secure,
-        smtp_user = excluded.smtp_user,
-        smtp_pass_enc = excluded.smtp_pass_enc,
-        imap_host = excluded.imap_host,
-        imap_port = excluded.imap_port,
-        imap_secure = excluded.imap_secure,
-        imap_user = excluded.imap_user,
-        imap_pass_enc = excluded.imap_pass_enc,
-        status = 'active',
-        last_error = NULL,
-        updated_at = CURRENT_TIMESTAMP
-    `).run(
-      accountId,
-      cleanEmail,
-      custom_label.trim() || sender_name.trim() || cleanEmail,
-      custom_label.trim() || null,
-      sender_name.trim() || cleanEmail,
-      (reply_to || cleanEmail).trim(),
-      signature_html || '',
-      is_default || existingCount === 0 ? 1 : 0,
-      Number(daily_limit || 500),
-      smtp_host.trim(),
-      Number(smtp_port || 587),
-      smtp_secure ? 1 : 0,
-      smtp_user.trim(),
-      encryptSecret(smtp_pass),
-      imap_host ? imap_host.trim() : null,
-      imap_host ? Number(imap_port || 993) : null,
-      imap_secure ? 1 : 0,
-      imap_host ? (imap_user || smtp_user).trim() : null,
-      imap_host ? encryptSecret(imap_pass || smtp_pass) : null
+    await execute(
+      `INSERT INTO email_accounts (
+         id, workspace_id, provider, email_address, display_name, custom_label, sender_name, reply_to, signature_html,
+         is_default, daily_limit, smtp_host, smtp_port, smtp_secure, smtp_user, smtp_pass_enc,
+         imap_host, imap_port, imap_secure, imap_user, imap_pass_enc, status, last_error, updated_at
+       ) VALUES ($1,$2,'smtp_imap',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'active',NULL,NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         custom_label = COALESCE(NULLIF(EXCLUDED.custom_label, ''), email_accounts.custom_label),
+         sender_name = EXCLUDED.sender_name,
+         reply_to = EXCLUDED.reply_to,
+         signature_html = EXCLUDED.signature_html,
+         daily_limit = EXCLUDED.daily_limit,
+         smtp_host = EXCLUDED.smtp_host,
+         smtp_port = EXCLUDED.smtp_port,
+         smtp_secure = EXCLUDED.smtp_secure,
+         smtp_user = EXCLUDED.smtp_user,
+         smtp_pass_enc = EXCLUDED.smtp_pass_enc,
+         imap_host = EXCLUDED.imap_host,
+         imap_port = EXCLUDED.imap_port,
+         imap_secure = EXCLUDED.imap_secure,
+         imap_user = EXCLUDED.imap_user,
+         imap_pass_enc = EXCLUDED.imap_pass_enc,
+         status = 'active',
+         last_error = NULL,
+         updated_at = NOW()`,
+      [
+        accountId,
+        wsId,
+        cleanEmail,
+        custom_label.trim() || sender_name.trim() || cleanEmail,
+        custom_label.trim() || null,
+        sender_name.trim() || cleanEmail,
+        (reply_to || cleanEmail).trim(),
+        signature_html || '',
+        is_default || existingCount === 0 ? 1 : 0,
+        Number(daily_limit || 500),
+        smtp_host.trim(),
+        Number(smtp_port || 587),
+        smtp_secure ? 1 : 0,
+        smtp_user.trim(),
+        encryptSecret(smtp_pass),
+        imap_host ? imap_host.trim() : null,
+        imap_host ? Number(imap_port || 993) : null,
+        imap_secure ? 1 : 0,
+        imap_host ? (imap_user || smtp_user).trim() : null,
+        imap_host ? encryptSecret(imap_pass || smtp_pass) : null
+      ]
     );
 
-    logActivity('email', 'account_connect', 'success', `Connected SMTP/IMAP account ${cleanEmail}`);
-    logEmailAudit(accountId, 'user', 'account_connected', 'email_account', accountId, `Connected SMTP/IMAP (${cleanEmail})`, 'success');
+    await logActivity('email', 'account_connect', 'success', `Connected SMTP/IMAP account ${cleanEmail}`, wsId);
+    await logEmailAudit(accountId, 'user', 'account_connected', 'email_account', accountId, `Connected SMTP/IMAP (${cleanEmail})`, 'success', wsId);
 
-    const saved = db.prepare('SELECT * FROM email_accounts WHERE id = ?').get(accountId);
+    const saved = await queryOne('SELECT * FROM email_accounts WHERE id = $1', [accountId]);
     res.json({ success: true, account: sanitizeAccount(saved) });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
-router.put('/accounts/:id', (req, res) => {
+router.put('/accounts/:id', async (req, res) => {
   try {
-    const existing = db.prepare('SELECT * FROM email_accounts WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const existing = await queryOne('SELECT * FROM email_accounts WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Email account not found' });
 
     const { custom_label, sender_name, reply_to, signature_html, daily_limit, is_default, status } = req.body;
     if (is_default) {
-      db.prepare('UPDATE email_accounts SET is_default = 0').run();
+      await execute('UPDATE email_accounts SET is_default = 0 WHERE workspace_id = $1', [wsId]);
     }
 
-    db.prepare(`
-      UPDATE email_accounts
-      SET custom_label = ?,
-          sender_name = ?,
-          reply_to = ?,
-          signature_html = ?,
-          daily_limit = ?,
-          is_default = ?,
-          status = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      custom_label !== undefined ? (String(custom_label).trim() || null) : existing.custom_label,
-      sender_name !== undefined ? String(sender_name).trim() : existing.sender_name,
-      reply_to !== undefined ? String(reply_to).trim() : existing.reply_to,
-      signature_html !== undefined ? signature_html : existing.signature_html,
-      daily_limit !== undefined ? Number(daily_limit) : existing.daily_limit,
-      is_default !== undefined ? (is_default ? 1 : 0) : existing.is_default,
-      status || existing.status,
-      existing.id
+    await execute(
+      `UPDATE email_accounts
+       SET custom_label = $1,
+           sender_name = $2,
+           reply_to = $3,
+           signature_html = $4,
+           daily_limit = $5,
+           is_default = $6,
+           status = $7,
+           updated_at = NOW()
+       WHERE id = $8 AND workspace_id = $9`,
+      [
+        custom_label !== undefined ? String(custom_label).trim() || null : existing.custom_label,
+        sender_name !== undefined ? String(sender_name).trim() : existing.sender_name,
+        reply_to !== undefined ? String(reply_to).trim() : existing.reply_to,
+        signature_html !== undefined ? signature_html : existing.signature_html,
+        daily_limit !== undefined ? Number(daily_limit) : existing.daily_limit,
+        is_default !== undefined ? (is_default ? 1 : 0) : existing.is_default,
+        status || existing.status,
+        existing.id,
+        wsId
+      ]
     );
 
-    const updated = db.prepare('SELECT * FROM email_accounts WHERE id = ?').get(existing.id);
+    const updated = await queryOne('SELECT * FROM email_accounts WHERE id = $1', [existing.id]);
     res.json({ success: true, account: sanitizeAccount(updated) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -314,7 +336,7 @@ router.put('/accounts/:id', (req, res) => {
 
 router.post('/accounts/:id/test', async (req, res) => {
   try {
-    const out = await testEmailAccountConnection(req.params.id);
+    const out = await testEmailAccountConnection(req.params.id, req.user.workspaceId);
     res.json(out);
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -323,21 +345,25 @@ router.post('/accounts/:id/test', async (req, res) => {
 
 router.post('/accounts/:id/sync', async (req, res) => {
   try {
-    const out = await syncEmailAccount(req.params.id, { maxResults: Number(req.body?.maxResults || 30) });
+    const out = await syncEmailAccount(req.params.id, {
+      maxResults: Number(req.body?.maxResults || 30),
+      workspaceId: req.user.workspaceId
+    });
     res.json({ success: true, ...out });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
-router.delete('/accounts/:id', (req, res) => {
+router.delete('/accounts/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const id = req.params.id;
-    const acc = db.prepare('SELECT email_address FROM email_accounts WHERE id = ?').get(id);
+    const acc = await queryOne('SELECT email_address FROM email_accounts WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     if (!acc) return res.status(404).json({ success: false, error: 'Email account not found' });
 
-    db.prepare('DELETE FROM email_accounts WHERE id = ?').run(id);
-    logEmailAudit(id, 'user', 'account_disconnected', 'email_account', id, `Disconnected ${acc.email_address}`, 'success');
+    await execute('DELETE FROM email_accounts WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    await logEmailAudit(id, 'user', 'account_disconnected', 'email_account', id, `Disconnected ${acc.email_address}`, 'success', wsId);
     res.json({ success: true, message: `Disconnected ${acc.email_address}` });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -345,10 +371,11 @@ router.delete('/accounts/:id', (req, res) => {
 });
 
 // ============================================================================
-// UNIFIED INBOX, THREADS, DRAFTS, SCHEDULED, ATTACHMENTS, CONVERT TO TASK/LEAD
+// UNIFIED INBOX, THREADS, ATTACHMENTS
 // ============================================================================
-router.get('/messages', (req, res) => {
+router.get('/messages', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const {
       accountId = 'all',
       folder = 'inbox',
@@ -364,55 +391,59 @@ router.get('/messages', (req, res) => {
       SELECT m.*, a.email_address as account_email, COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label, a.provider as account_provider
       FROM email_messages m
       LEFT JOIN email_accounts a ON a.id = m.account_id
-      WHERE 1=1
+      WHERE m.workspace_id = $1
     `;
-    const params = [];
+    const params = [wsId];
+    let p = 2;
 
     if (accountId && accountId !== 'all') {
-      sql += ' AND m.account_id = ?';
+      sql += ` AND m.account_id = $${p++}`;
       params.push(String(accountId));
     }
     if (folder && folder !== 'all') {
-      sql += ' AND m.folder = ?';
+      sql += ` AND m.folder = $${p++}`;
       params.push(String(folder));
     }
     if (unread === '1' || unread === 'true') sql += ' AND m.is_read = 0';
     if (starred === '1' || starred === 'true') sql += ' AND m.is_starred = 1';
     if (urgent === '1' || urgent === 'true') sql += ' AND m.is_urgent = 1';
     if (category && category !== 'all') {
-      sql += ' AND m.ai_category = ?';
+      sql += ` AND m.ai_category = $${p++}`;
       params.push(String(category));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ' AND (m.subject LIKE ? OR m.from_email LIKE ? OR m.from_name LIKE ? OR m.to_json LIKE ? OR m.body_text LIKE ?)';
-      params.push(q, q, q, q, q);
+      sql += ` AND (m.subject ILIKE $${p} OR m.from_email ILIKE $${p} OR m.from_name ILIKE $${p} OR m.to_json::text ILIKE $${p} OR m.body_text ILIKE $${p})`;
+      params.push(q);
+      p++;
     }
 
-    sql += ' ORDER BY COALESCE(m.scheduled_at, m.received_at, m.sent_at, m.created_at) DESC LIMIT ?';
+    sql += ` ORDER BY COALESCE(m.scheduled_at, m.received_at, m.sent_at, m.created_at) DESC LIMIT $${p++}`;
     params.push(Math.min(Number(limit || 80), 200));
 
-    const messages = db.prepare(sql).all(...params);
+    const messages = await query(sql, params);
     res.json({ success: true, messages });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.get('/threads/:threadId', (req, res) => {
+router.get('/threads/:threadId', async (req, res) => {
   try {
-    const messages = db.prepare(`
-      SELECT m.*, a.email_address as account_email, COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label
-      FROM email_messages m
-      LEFT JOIN email_accounts a ON a.id = m.account_id
-      WHERE m.thread_id = ?
-      ORDER BY COALESCE(m.received_at, m.sent_at, m.created_at) ASC
-    `).all(req.params.threadId);
+    const wsId = req.user.workspaceId;
+    const messages = await query(
+      `SELECT m.*, a.email_address as account_email, COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label
+       FROM email_messages m
+       LEFT JOIN email_accounts a ON a.id = m.account_id
+       WHERE m.workspace_id = $1 AND m.thread_id = $2
+       ORDER BY COALESCE(m.received_at, m.sent_at, m.created_at) ASC`,
+      [wsId, req.params.threadId]
+    );
 
-    const firstInbound = messages.find(m => m.direction === 'inbound') || messages[0];
+    const firstInbound = messages.find((m) => m.direction === 'inbound') || messages[0];
     let contact = null;
     if (firstInbound?.contact_id) {
-      contact = db.prepare('SELECT * FROM email_contacts WHERE id = ?').get(firstInbound.contact_id);
+      contact = await queryOne('SELECT * FROM email_contacts WHERE id = $1 AND workspace_id = $2', [firstInbound.contact_id, wsId]);
     }
     res.json({ success: true, messages, contact });
   } catch (err) {
@@ -420,24 +451,39 @@ router.get('/threads/:threadId', (req, res) => {
   }
 });
 
-router.post('/upload-attachment', attachUpload.single('file'), (req, res) => {
+router.post('/upload-attachment', attachUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ success: false, error: 'Attachment file required' });
-  res.json({
-    success: true,
-    attachment: {
-      attachmentId: req.file.filename,
-      filename: req.file.originalname,
-      contentType: req.file.mimetype,
-      size: req.file.size,
-      localPath: req.file.path,
-      url: `/uploads/email_attachments/${req.file.filename}`
+  try {
+    const asset = await saveUploadedMedia({
+      workspaceId: req.user.workspaceId,
+      uploadedBy: req.user.id,
+      localFilePath: req.file.path,
+      originalName: req.file.originalname,
+      mimeType: req.file.mimetype,
+      sizeBytes: req.file.size
+    });
+    res.json({
+      success: true,
+      attachment: {
+        assetId: asset.id,
+        attachmentId: path.basename(asset.storage_key),
+        filename: asset.original_name,
+        contentType: asset.mime_type,
+        size: Number(asset.size_bytes),
+        url: asset.public_url
+      }
+    });
+  } catch (err) {
+    if (req.file?.path && fs.existsSync(req.file.path)) {
+      try { fs.unlinkSync(req.file.path); } catch {}
     }
-  });
+    res.status(400).json({ success: false, error: err.message });
+  }
 });
 
 router.get('/messages/:id/attachments/:attachmentId', async (req, res) => {
   try {
-    const file = await downloadMessageAttachment(Number(req.params.id), req.params.attachmentId);
+    const file = await downloadMessageAttachment(Number(req.params.id), req.params.attachmentId, req.user.workspaceId);
     res.setHeader('Content-Type', file.contentType);
     res.setHeader('Content-Disposition', `inline; filename="${file.filename.replace(/"/g, '')}"`);
     res.send(file.buffer);
@@ -469,7 +515,8 @@ router.post('/send', async (req, res) => {
       scheduledAt: req.body.scheduledAt || null,
       timezone: req.body.timezone || 'UTC',
       isDraft: Boolean(req.body.isDraft),
-      draftId: req.body.draftId || null
+      draftId: req.body.draftId || null,
+      workspaceId: req.user.workspaceId
     });
     res.json(out);
   } catch (err) {
@@ -479,35 +526,38 @@ router.post('/send', async (req, res) => {
 
 router.patch('/messages/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM email_messages WHERE id = ?').get(id);
+    const existing = await queryOne('SELECT * FROM email_messages WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Message not found' });
 
     const { is_read, is_starred, is_urgent, folder, assigned_to, internal_notes, scheduled_at } = req.body;
-    db.prepare(`
-      UPDATE email_messages
-      SET is_read = COALESCE(?, is_read),
-          is_starred = COALESCE(?, is_starred),
-          is_urgent = COALESCE(?, is_urgent),
-          folder = COALESCE(?, folder),
-          assigned_to = COALESCE(?, assigned_to),
-          internal_notes = COALESCE(?, internal_notes),
-          scheduled_at = COALESCE(?, scheduled_at),
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      is_read !== undefined ? (is_read ? 1 : 0) : null,
-      is_starred !== undefined ? (is_starred ? 1 : 0) : null,
-      is_urgent !== undefined ? (is_urgent ? 1 : 0) : null,
-      folder ?? null,
-      assigned_to !== undefined ? assigned_to : null,
-      internal_notes !== undefined ? internal_notes : null,
-      scheduled_at ?? null,
-      id
+    await execute(
+      `UPDATE email_messages
+       SET is_read = COALESCE($1, is_read),
+           is_starred = COALESCE($2, is_starred),
+           is_urgent = COALESCE($3, is_urgent),
+           folder = COALESCE($4, folder),
+           assigned_to = COALESCE($5, assigned_to),
+           internal_notes = COALESCE($6, internal_notes),
+           scheduled_at = COALESCE($7, scheduled_at),
+           updated_at = NOW()
+       WHERE id = $8 AND workspace_id = $9`,
+      [
+        is_read !== undefined ? (is_read ? 1 : 0) : null,
+        is_starred !== undefined ? (is_starred ? 1 : 0) : null,
+        is_urgent !== undefined ? (is_urgent ? 1 : 0) : null,
+        folder ?? null,
+        assigned_to !== undefined ? assigned_to : null,
+        internal_notes !== undefined ? internal_notes : null,
+        scheduled_at ?? null,
+        id,
+        wsId
+      ]
     );
 
     await syncMessageFlagsToProvider(id, req.body).catch(() => {});
-    res.json({ success: true, message: db.prepare('SELECT * FROM email_messages WHERE id = ?').get(id) });
+    res.json({ success: true, message: await queryOne('SELECT * FROM email_messages WHERE id = $1', [id]) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -515,23 +565,25 @@ router.patch('/messages/:id', async (req, res) => {
 
 router.post('/messages/:id/retry', async (req, res) => {
   try {
-    const msg = db.prepare('SELECT * FROM email_messages WHERE id = ?').get(Number(req.params.id));
+    const wsId = req.user.workspaceId;
+    const msg = await queryOne('SELECT * FROM email_messages WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!msg) return res.status(404).json({ success: false, error: 'Message not found' });
     const out = await sendEmailMessage({
       accountId: msg.account_id,
-      to: JSON.parse(msg.to_json || '[]'),
-      cc: JSON.parse(msg.cc_json || '[]'),
-      bcc: JSON.parse(msg.bcc_json || '[]'),
+      to: parseJsonField(msg.to_json, []),
+      cc: parseJsonField(msg.cc_json, []),
+      bcc: parseJsonField(msg.bcc_json, []),
       replyTo: msg.reply_to,
       subject: msg.subject,
       bodyHtml: msg.body_html,
       bodyText: msg.body_text,
-      attachments: JSON.parse(msg.attachments_json || '[]'),
+      attachments: parseJsonField(msg.attachments_json, []),
       inReplyTo: msg.in_reply_to,
       referencesHeader: msg.references_header,
       threadId: msg.thread_id,
       contactId: msg.contact_id,
-      draftId: msg.id
+      draftId: msg.id,
+      workspaceId: wsId
     });
     res.json(out);
   } catch (err) {
@@ -539,39 +591,46 @@ router.post('/messages/:id/retry', async (req, res) => {
   }
 });
 
-router.post('/messages/:id/convert', (req, res) => {
+router.post('/messages/:id/convert', async (req, res) => {
   try {
-    const msg = db.prepare('SELECT * FROM email_messages WHERE id = ?').get(Number(req.params.id));
+    const wsId = req.user.workspaceId;
+    const msg = await queryOne('SELECT * FROM email_messages WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!msg) return res.status(404).json({ success: false, error: 'Message not found' });
     const { target = 'contact', lead_status = 'interested', task_title = '', priority = 'high' } = req.body;
 
-    const targetEmail = msg.direction === 'inbound' ? msg.from_email : (JSON.parse(msg.to_json || '[]')[0]?.email || '');
-    const targetName = msg.direction === 'inbound' ? msg.from_name : (JSON.parse(msg.to_json || '[]')[0]?.name || '');
+    const toArr = parseJsonField(msg.to_json, []);
+    const targetEmail = msg.direction === 'inbound' ? msg.from_email : toArr[0]?.email || '';
+    const targetName = msg.direction === 'inbound' ? msg.from_name : toArr[0]?.name || '';
 
-    const { contact } = upsertEmailContact({
-      email: targetEmail,
-      name: targetName,
-      lead_status: target === 'lead' ? lead_status : 'new',
-      source: 'email_conversion',
-      notes: `Converted from email: "${msg.subject}"`
-    });
+    const { contact } = await upsertEmailContact(
+      {
+        email: targetEmail,
+        name: targetName,
+        lead_status: target === 'lead' ? lead_status : 'new',
+        source: 'email_conversion',
+        notes: `Converted from email: "${msg.subject}"`
+      },
+      wsId
+    );
 
-    db.prepare('UPDATE email_messages SET contact_id = ? WHERE id = ?').run(contact.id, msg.id);
+    await execute('UPDATE email_messages SET contact_id = $1 WHERE id = $2', [contact.id, msg.id]);
 
     let task = null;
     if (target === 'task') {
-      const info = db.prepare(`
-        INSERT INTO email_tasks (title, description, contact_id, email_message_id, priority, assigned_to)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        task_title || `Follow up: ${msg.subject || targetEmail}`,
-        msg.snippet || msg.body_text?.slice(0, 300) || '',
-        contact.id,
-        msg.id,
-        priority,
-        msg.assigned_to || null
+      task = await queryOne(
+        `INSERT INTO email_tasks (workspace_id, title, description, contact_id, email_message_id, priority, assigned_to)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [
+          wsId,
+          task_title || `Follow up: ${msg.subject || targetEmail}`,
+          msg.snippet || msg.body_text?.slice(0, 300) || '',
+          contact.id,
+          msg.id,
+          priority,
+          msg.assigned_to || null
+        ]
       );
-      task = db.prepare('SELECT * FROM email_tasks WHERE id = ?').get(Number(info.lastInsertRowid));
     }
 
     res.json({ success: true, contact, task });
@@ -580,16 +639,21 @@ router.post('/messages/:id/convert', (req, res) => {
   }
 });
 
-router.delete('/messages/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const msg = db.prepare('SELECT folder FROM email_messages WHERE id = ?').get(id);
-  if (!msg) return res.status(404).json({ success: false, error: 'Message not found' });
-  if (req.query.permanent === 'true' || msg.folder === 'trash' || msg.folder === 'drafts' || msg.folder === 'scheduled') {
-    db.prepare('DELETE FROM email_messages WHERE id = ?').run(id);
-  } else {
-    db.prepare("UPDATE email_messages SET folder = 'trash', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id);
+router.delete('/messages/:id', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const id = Number(req.params.id);
+    const msg = await queryOne('SELECT folder FROM email_messages WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    if (!msg) return res.status(404).json({ success: false, error: 'Message not found' });
+    if (req.query.permanent === 'true' || msg.folder === 'trash' || msg.folder === 'drafts' || msg.folder === 'scheduled') {
+      await execute('DELETE FROM email_messages WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    } else {
+      await execute("UPDATE email_messages SET folder = 'trash', updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [id, wsId]);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  res.json({ success: true });
 });
 
 // ============================================================================
@@ -597,21 +661,24 @@ router.delete('/messages/:id', (req, res) => {
 // ============================================================================
 router.post('/ai/assist', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     let contact = null;
     if (req.body.contactId) {
-      const row = db.prepare('SELECT * FROM email_contacts WHERE id = ?').get(Number(req.body.contactId));
-      if (row) contact = row;
+      contact = await queryOne('SELECT * FROM email_contacts WHERE id = $1 AND workspace_id = $2', [Number(req.body.contactId), wsId]);
     }
     let threadHistory = [];
     if (req.body.threadId) {
-      threadHistory = db.prepare('SELECT direction, from_name, from_email, subject, body_text, snippet FROM email_messages WHERE thread_id = ? ORDER BY COALESCE(received_at, sent_at, created_at) ASC LIMIT 12')
-        .all(req.body.threadId);
+      threadHistory = await query(
+        'SELECT direction, from_name, from_email, subject, body_text, snippet FROM email_messages WHERE workspace_id = $1 AND thread_id = $2 ORDER BY COALESCE(received_at, sent_at, created_at) ASC LIMIT 12',
+        [wsId, req.body.threadId]
+      );
     }
 
     const out = await generateOrTransformEmail({
       ...req.body,
       contact,
-      threadHistory
+      threadHistory,
+      workspaceId: wsId
     });
     res.json({ success: true, ...out });
   } catch (err) {
@@ -621,12 +688,15 @@ router.post('/ai/assist', async (req, res) => {
 
 router.post('/ai/analyze', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { messageId, threadId, createTasks = false } = req.body;
-    let targetMsg = messageId ? db.prepare('SELECT * FROM email_messages WHERE id = ?').get(Number(messageId)) : null;
+    let targetMsg = messageId ? await queryOne('SELECT * FROM email_messages WHERE id = $1 AND workspace_id = $2', [Number(messageId), wsId]) : null;
     const effectiveThreadId = threadId || targetMsg?.thread_id;
-    let threadMessages = effectiveThreadId
-      ? db.prepare('SELECT * FROM email_messages WHERE thread_id = ? ORDER BY COALESCE(received_at, sent_at, created_at) ASC').all(effectiveThreadId)
-      : (targetMsg ? [targetMsg] : []);
+    const threadMessages = effectiveThreadId
+      ? await query('SELECT * FROM email_messages WHERE workspace_id = $1 AND thread_id = $2 ORDER BY COALESCE(received_at, sent_at, created_at) ASC', [wsId, effectiveThreadId])
+      : targetMsg
+        ? [targetMsg]
+        : [];
 
     if (!targetMsg && threadMessages.length > 0) targetMsg = threadMessages[threadMessages.length - 1];
 
@@ -635,32 +705,36 @@ router.post('/ai/analyze', async (req, res) => {
       fromName: req.body.fromName || targetMsg?.from_name || '',
       fromEmail: req.body.fromEmail || targetMsg?.from_email || '',
       bodyText: req.body.bodyText || targetMsg?.body_text || targetMsg?.snippet || '',
-      threadMessages
+      threadMessages,
+      workspaceId: wsId
     });
 
     if (targetMsg) {
-      db.prepare(`
-        UPDATE email_messages
-        SET ai_category = ?, ai_intent = ?, ai_sentiment = ?, ai_summary = ?,
-            ai_urgency_score = ?, ai_extracted_json = ?,
-            is_urgent = CASE WHEN ? = 1 THEN 1 ELSE is_urgent END,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(
-        analysis.category,
-        analysis.intent,
-        analysis.sentiment,
-        analysis.summary,
-        analysis.urgencyScore,
-        JSON.stringify({ unansweredQuestions: analysis.unansweredQuestions, ...analysis.extracted, suggestedNextSteps: analysis.suggestedNextSteps }),
-        analysis.isUrgent ? 1 : 0,
-        targetMsg.id
+      await execute(
+        `UPDATE email_messages
+         SET ai_category = $1, ai_intent = $2, ai_sentiment = $3, ai_summary = $4,
+             ai_urgency_score = $5, ai_extracted_json = $6::jsonb,
+             is_urgent = CASE WHEN $7 = 1 THEN 1 ELSE is_urgent END,
+             updated_at = NOW()
+         WHERE id = $8`,
+        [
+          analysis.category,
+          analysis.intent,
+          analysis.sentiment,
+          analysis.summary,
+          analysis.urgencyScore,
+          JSON.stringify({ unansweredQuestions: analysis.unansweredQuestions, ...analysis.extracted, suggestedNextSteps: analysis.suggestedNextSteps }),
+          analysis.isUrgent ? 1 : 0,
+          targetMsg.id
+        ]
       );
 
       if (createTasks && analysis.extracted?.followUpActions?.length > 0) {
-        const stmt = db.prepare('INSERT INTO email_tasks (title, description, contact_id, email_message_id, priority) VALUES (?, ?, ?, ?, ?)');
         for (const actionText of analysis.extracted.followUpActions.slice(0, 3)) {
-          stmt.run(String(actionText).slice(0, 140), `AI extracted from "${targetMsg.subject}"`, targetMsg.contact_id || null, targetMsg.id, analysis.isUrgent ? 'high' : 'medium');
+          await execute(
+            'INSERT INTO email_tasks (workspace_id, title, description, contact_id, email_message_id, priority) VALUES ($1,$2,$3,$4,$5,$6)',
+            [wsId, String(actionText).slice(0, 140), `AI extracted from "${targetMsg.subject}"`, targetMsg.contact_id || null, targetMsg.id, analysis.isUrgent ? 'high' : 'medium']
+          );
         }
       }
     }
@@ -673,7 +747,7 @@ router.post('/ai/analyze', async (req, res) => {
 
 router.post('/ai/template', async (req, res) => {
   try {
-    const out = await generateResponsiveEmailTemplate(req.body || {});
+    const out = await generateResponsiveEmailTemplate({ ...(req.body || {}), workspaceId: req.user.workspaceId });
     res.json({ success: true, template: out });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -681,29 +755,32 @@ router.post('/ai/template', async (req, res) => {
 });
 
 // ============================================================================
-// TRACKING PIXEL, CLICK REDIRECT, UNSUBSCRIBE & WEBHOOKS
+// TRACKING PIXEL, CLICK REDIRECT, UNSUBSCRIBE & WEBHOOK OUTBOX
 // ============================================================================
-router.get('/track/open/:token.gif', (req, res) => {
+router.get('/track/open/:token.gif', async (req, res) => {
   try {
     const token = req.params.token;
-    const msg = db.prepare('SELECT id, contact_id, campaign_id FROM email_messages WHERE tracking_token = ?').get(token);
+    const msg = await queryOne('SELECT id, workspace_id, contact_id, campaign_id FROM email_messages WHERE tracking_token = $1', [token]);
     if (msg) {
-      db.prepare('UPDATE email_messages SET opened_at = COALESCE(opened_at, CURRENT_TIMESTAMP), open_count = COALESCE(open_count, 0) + 1 WHERE id = ?')
-        .run(msg.id);
+      await execute('UPDATE email_messages SET opened_at = COALESCE(opened_at, NOW()), open_count = COALESCE(open_count, 0) + 1 WHERE id = $1', [msg.id]);
       if (msg.contact_id) {
-        db.prepare('UPDATE email_contacts SET last_opened_at = CURRENT_TIMESTAMP WHERE id = ?').run(msg.contact_id);
-        recalculateContactScore(msg.contact_id);
+        await execute('UPDATE email_contacts SET last_opened_at = NOW() WHERE id = $1', [msg.contact_id]);
+        await recalculateContactScore(msg.contact_id);
       }
       if (msg.campaign_id) {
-        db.prepare('UPDATE email_campaign_recipients SET opened_at = COALESCE(opened_at, CURRENT_TIMESTAMP) WHERE tracking_token = ?').run(token);
-        recalculateCampaignMetrics(msg.campaign_id);
+        await execute('UPDATE email_campaign_recipients SET opened_at = COALESCE(opened_at, NOW()) WHERE tracking_token = $1', [token]);
+        await recalculateCampaignMetrics(msg.campaign_id);
       }
-      triggerAutomationsByEvent('email_opened', {
-        messageId: msg.id,
-        contactId: msg.contact_id,
-        campaignId: msg.campaign_id,
-        dedupKey: `open_${msg.id}`
-      }).catch(() => {});
+      triggerAutomationsByEvent(
+        'email_opened',
+        {
+          messageId: msg.id,
+          contactId: msg.contact_id,
+          campaignId: msg.campaign_id,
+          dedupKey: `open_${msg.id}`
+        },
+        msg.workspace_id
+      ).catch(() => {});
     }
   } catch {}
   res.setHeader('Content-Type', 'image/gif');
@@ -711,47 +788,54 @@ router.get('/track/open/:token.gif', (req, res) => {
   res.send(TRANSPARENT_GIF);
 });
 
-router.get('/track/click/:token', (req, res) => {
+router.get('/track/click/:token', async (req, res) => {
   const rawUrl = String(req.query.url || '');
   if (!/^https?:\/\//i.test(rawUrl)) {
     return res.status(400).send('Invalid destination URL');
   }
   try {
     const token = req.params.token;
-    const msg = db.prepare('SELECT id, contact_id, campaign_id FROM email_messages WHERE tracking_token = ?').get(token);
+    const msg = await queryOne('SELECT id, workspace_id, contact_id, campaign_id FROM email_messages WHERE tracking_token = $1', [token]);
     if (msg) {
-      db.prepare('UPDATE email_messages SET clicked_at = COALESCE(clicked_at, CURRENT_TIMESTAMP), click_count = COALESCE(click_count, 0) + 1 WHERE id = ?')
-        .run(msg.id);
+      await execute('UPDATE email_messages SET clicked_at = COALESCE(clicked_at, NOW()), click_count = COALESCE(click_count, 0) + 1 WHERE id = $1', [msg.id]);
       if (msg.contact_id) {
-        db.prepare('UPDATE email_contacts SET last_clicked_at = CURRENT_TIMESTAMP WHERE id = ?').run(msg.contact_id);
-        recalculateContactScore(msg.contact_id);
+        await execute('UPDATE email_contacts SET last_clicked_at = NOW() WHERE id = $1', [msg.contact_id]);
+        await recalculateContactScore(msg.contact_id);
       }
       if (msg.campaign_id) {
-        db.prepare('UPDATE email_campaign_recipients SET clicked_at = COALESCE(clicked_at, CURRENT_TIMESTAMP) WHERE tracking_token = ?').run(token);
-        recalculateCampaignMetrics(msg.campaign_id);
+        await execute('UPDATE email_campaign_recipients SET clicked_at = COALESCE(clicked_at, NOW()) WHERE tracking_token = $1', [token]);
+        await recalculateCampaignMetrics(msg.campaign_id);
       }
-      triggerAutomationsByEvent('email_clicked', {
-        messageId: msg.id,
-        contactId: msg.contact_id,
-        campaignId: msg.campaign_id,
-        url: rawUrl,
-        dedupKey: `click_${msg.id}_${crypto.createHash('md5').update(rawUrl).digest('hex').slice(0, 8)}`
-      }).catch(() => {});
+      triggerAutomationsByEvent(
+        'email_clicked',
+        {
+          messageId: msg.id,
+          contactId: msg.contact_id,
+          campaignId: msg.campaign_id,
+          url: rawUrl,
+          dedupKey: `click_${msg.id}_${crypto.createHash('md5').update(rawUrl).digest('hex').slice(0, 8)}`
+        },
+        msg.workspace_id
+      ).catch(() => {});
     }
   } catch {}
   res.redirect(302, rawUrl);
 });
 
-router.get('/unsubscribe/:token?', (req, res) => {
+router.get('/unsubscribe/:token?', async (req, res) => {
   const token = req.params.token;
   let email = String(req.query.email || '').trim().toLowerCase();
+  let wsId = DEFAULT_WORKSPACE_ID;
   if (token) {
-    const c = db.prepare('SELECT email FROM email_contacts WHERE unsubscribe_token = ?').get(token);
-    if (c) email = c.email;
+    const c = await queryOne('SELECT email, workspace_id FROM email_contacts WHERE unsubscribe_token = $1', [token]);
+    if (c) {
+      email = c.email;
+      wsId = c.workspace_id;
+    }
   }
   if (email) {
-    addEmailSuppression(email, 'unsubscribed', 'recipient_link');
-    logEmailAudit(null, email, 'unsubscribe', 'email_contact', email, 'Unsubscribed via compliance link', 'info');
+    await addEmailSuppression(email, 'unsubscribed', 'recipient_link', wsId);
+    await logEmailAudit(null, email, 'unsubscribe', 'email_contact', email, 'Unsubscribed via compliance link', 'info', wsId);
   }
   res.send(`<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;padding:40px;text-align:center;background:#f8fafc;color:#1e293b;">
     <div style="max-width:460px;margin:40px auto;background:#fff;padding:32px;border-radius:12px;border:1px solid #e2e8f0;">
@@ -761,41 +845,115 @@ router.get('/unsubscribe/:token?', (req, res) => {
   </body></html>`);
 });
 
-router.post('/unsubscribe', (req, res) => {
+router.post('/unsubscribe', async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
-  const added = addEmailSuppression(email, req.body.reason || 'unsubscribed', 'api_request');
+  const added = await addEmailSuppression(email, req.body.reason || 'unsubscribed', 'api_request', req.user?.workspaceId || DEFAULT_WORKSPACE_ID);
   if (!added) return res.status(400).json({ success: false, error: 'Valid email is required' });
   res.json({ success: true, ...added });
 });
 
 router.post('/webhooks/:source?', async (req, res) => {
   try {
-    const configuredSecret = (getSetting('WEBHOOK_SECRET') || process.env.WEBHOOK_SHARED_SECRET || '').trim();
+    const body = req.body || {};
     const provided = String(req.get('x-webhook-secret') || req.query.secret || '').trim();
-    if (configuredSecret) {
-      if (provided !== configuredSecret) {
-        return res.status(401).json({ success: false, error: 'Invalid webhook secret' });
+
+    // Resolve ownership strictly from verified, owned integration records (never trust query/body workspaceId)
+    let ownedWsId = null;
+    const rawAccountId = body.accountId || body.account_id || null;
+    const rawMessageId = body.messageId || body.message_id || body.providerMessageId || null;
+    const rawCampaignId = body.campaignId || body.campaign_id || null;
+    const rawAccountEmail = body.accountEmail || body.recipientAccountEmail || null;
+
+    if (rawAccountId) {
+      const acc = await queryOne('SELECT workspace_id FROM email_accounts WHERE id = $1 LIMIT 1', [String(rawAccountId)]);
+      if (acc?.workspace_id) ownedWsId = acc.workspace_id;
+    }
+    if (!ownedWsId && rawMessageId) {
+      const msg = await queryOne('SELECT workspace_id FROM email_messages WHERE provider_message_id = $1 OR id::text = $1 LIMIT 1', [String(rawMessageId)]);
+      if (msg?.workspace_id) ownedWsId = msg.workspace_id;
+    }
+    if (!ownedWsId && rawCampaignId && /^\d+$/.test(String(rawCampaignId))) {
+      const cmp = await queryOne('SELECT workspace_id FROM email_campaigns WHERE id = $1 LIMIT 1', [Number(rawCampaignId)]);
+      if (cmp?.workspace_id) ownedWsId = cmp.workspace_id;
+    }
+    if (!ownedWsId && rawAccountEmail) {
+      const accByEmail = await queryOne('SELECT workspace_id FROM email_accounts WHERE LOWER(email_address) = LOWER($1) LIMIT 1', [String(rawAccountEmail).trim()]);
+      if (accByEmail?.workspace_id) ownedWsId = accByEmail.workspace_id;
+    }
+
+    let verifiedWsId = null;
+
+    if (ownedWsId) {
+      const wsSecrets = [
+        await getSetting('WEBHOOK_SECRET', ownedWsId),
+        await getSetting('WEBHOOK_SHARED_SECRET', ownedWsId),
+        ...(ownedWsId === DEFAULT_WORKSPACE_ID ? [process.env.WEBHOOK_SHARED_SECRET] : [])
+      ].map((s) => decryptSecret(String(s || '')).trim()).filter(Boolean);
+
+      if (wsSecrets.length > 0) {
+        const matched = Boolean(provided) && wsSecrets.some((sec) => safeEqualStrings(provided, sec));
+        if (!matched) {
+          return res.status(401).json({ success: false, error: 'Invalid webhook secret' });
+        }
+      } else if (isWebhookStrictMode()) {
+        return res.status(401).json({ success: false, error: 'Email webhook secret is not configured.' });
       }
-    } else if (isWebhookStrictMode()) {
-      return res.status(401).json({ success: false, error: 'Email webhook secret is not configured.' });
+      verifiedWsId = ownedWsId;
+    } else {
+      // Custom/generic webhook: identify workspace strictly via constant-time match against stored workspace secrets
+      const settingRows = await query(
+        `SELECT workspace_id, value FROM settings WHERE key IN ('WEBHOOK_SECRET', 'WEBHOOK_SHARED_SECRET') AND value <> ''`
+      );
+      const matchedWsIds = new Set();
+      if (provided) {
+        for (const r of settingRows) {
+          const candidate = decryptSecret(String(r.value || '')).trim();
+          if (candidate && safeEqualStrings(provided, candidate)) {
+            matchedWsIds.add(r.workspace_id);
+          }
+        }
+        const envShared = String(process.env.WEBHOOK_SHARED_SECRET || '').trim();
+        if (envShared && safeEqualStrings(provided, envShared)) {
+          matchedWsIds.add(DEFAULT_WORKSPACE_ID);
+        }
+      }
+
+      if (matchedWsIds.size > 0) {
+        if (matchedWsIds.size > 1) {
+          return res.status(409).json({ success: false, error: 'Ambiguous webhook secret across multiple workspaces.' });
+        }
+        verifiedWsId = Array.from(matchedWsIds)[0];
+      } else if (isWebhookStrictMode() || settingRows.length > 0 || Boolean(String(process.env.WEBHOOK_SHARED_SECRET || '').trim())) {
+        return res.status(401).json({ success: false, error: provided ? 'Invalid webhook secret' : 'Email webhook secret is not configured.' });
+      } else {
+        verifiedWsId = DEFAULT_WORKSPACE_ID;
+      }
     }
-    const replayKey = `em_${req.params.source || 'generic'}_${req.body?.event_id || computeBodyHash(req.rawBody, req.body)}`;
-    if (!registerWebhookEvent('email_webhook', replayKey)) {
-      return res.json({ success: true, duplicate: true });
-    }
-    const { eventType = 'webhook_event', email, name, ...rest } = req.body || {};
-    if (email) {
-      upsertEmailContact({ email, name, source: req.params.source || 'webhook' });
-    }
-    const autoOut = await triggerAutomationsByEvent(eventType === 'webhook_event' ? 'webhook_event' : eventType, { email, name, source: req.params.source || 'webhook', ...rest });
-    const evtOut = await triggerEmailEvent(eventType, { email, name, ...rest });
-    res.json({ success: true, automations: autoOut.started, eventNotifications: evtOut.triggered });
+
+    const replayKey = `em_${req.params.source || 'generic'}_${body.event_id || computeBodyHash(req.rawBody, body)}`;
+    const outbox = await persistWebhookOutboxEvent({
+      workspaceId: verifiedWsId,
+      provider: 'email',
+      eventType: body.eventType || 'webhook_event',
+      eventKey: replayKey,
+      accountId: rawAccountId ? String(rawAccountId) : null,
+      headers: { source: req.params.source || 'webhook' },
+      payload: { source: req.params.source || 'webhook', ...body },
+      enqueue: true
+    });
+
+    res.status(200).json({
+      success: true,
+      queued: !outbox.duplicate,
+      duplicate: outbox.duplicate,
+      outboxId: outbox.outboxId,
+      jobId: outbox.jobId
+    });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
-// Mount campaigns, templates, contacts, automations, sequences, analytics & settings
 router.use('/', emailMarketingRouter);
 
 module.exports = router;

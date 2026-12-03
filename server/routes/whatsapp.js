@@ -1,9 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const { query, queryOne, execute, getSetting, setSetting, logActivity } = require('../db');
+const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
 const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/cryptoVault');
-const { verifyMetaHmacSignature, registerWebhookEvent, computeBodyHash } = require('../middleware/webhookSecurity');
-const { ensureWhatsAppSchema } = require('../services/whatsappSchema');
+const { verifyMetaHmacSignature, persistWebhookOutboxEvent, computeBodyHash } = require('../middleware/webhookSecurity');
 const {
   formatPhoneNumber,
   listWhatsAppAccounts,
@@ -13,54 +13,49 @@ const {
   updateAccountConfigs,
   testWhatsAppAccount,
   updateRemoteBusinessProfile,
-  verifyWebhookSignature,
   deleteWhatsAppAccount
 } = require('../services/whatsappAccounts');
 const {
   sendRichWhatsAppMessage,
   sendWhatsAppMessage,
   handleIncomingWhatsAppMessage,
-  handleWhatsAppStatusWebhook,
   isWithinCustomerServiceWindow
 } = require('../services/whatsapp');
-const {
-  suggestReplyForConversation,
-  qualifyLeadFromConversation
-} = require('../services/whatsappAi');
+const { suggestReplyForConversation, qualifyLeadFromConversation } = require('../services/whatsappAi');
 const { getAvailableAiProviders } = require('../services/ai');
 const baileys = require('../services/baileys');
-
-ensureWhatsAppSchema();
 
 // ============================================================================
 // 1. MULTI-ACCOUNT WHATSAPP BUSINESS MANAGEMENT
 // ============================================================================
-router.get('/accounts', (req, res) => {
+router.get('/accounts', async (req, res) => {
   try {
-    const accounts = listWhatsAppAccounts();
-    res.json({ success: true, accounts, aiProviders: getAvailableAiProviders() });
+    const wsId = req.user.workspaceId;
+    const accounts = await listWhatsAppAccounts(wsId);
+    res.json({ success: true, accounts, aiProviders: await getAvailableAiProviders(wsId) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.post('/accounts', (req, res) => {
+router.post('/accounts', async (req, res) => {
   try {
-    const account = saveWhatsAppAccount(req.body || {});
+    const account = await saveWhatsAppAccount(req.body || {}, req.user.workspaceId);
     res.json({ success: true, account });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
-router.put('/accounts/:id', (req, res) => {
+router.put('/accounts/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const body = req.body || {};
     if (body.access_token !== undefined || body.app_secret !== undefined) {
-      const account = saveWhatsAppAccount({ ...body, id: req.params.id });
+      const account = await saveWhatsAppAccount({ ...body, id: req.params.id }, wsId);
       return res.json({ success: true, account });
     }
-    const account = updateAccountConfigs(req.params.id, body);
+    const account = await updateAccountConfigs(req.params.id, body, wsId);
     res.json({ success: true, account });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -69,7 +64,7 @@ router.put('/accounts/:id', (req, res) => {
 
 router.post('/accounts/:id/test', async (req, res) => {
   try {
-    const result = await testWhatsAppAccount(req.params.id);
+    const result = await testWhatsAppAccount(req.params.id, req.user.workspaceId);
     res.json(result);
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -78,7 +73,7 @@ router.post('/accounts/:id/test', async (req, res) => {
 
 router.post('/accounts/:id/profile', async (req, res) => {
   try {
-    const account = await updateRemoteBusinessProfile(req.params.id, req.body || {});
+    const account = await updateRemoteBusinessProfile(req.params.id, req.body || {}, req.user.workspaceId);
     res.json({ success: true, account });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -87,7 +82,7 @@ router.post('/accounts/:id/profile', async (req, res) => {
 
 router.delete('/accounts/:id', async (req, res) => {
   try {
-    await deleteWhatsAppAccount(req.params.id);
+    await deleteWhatsAppAccount(req.params.id, req.user.workspaceId);
     res.json({ success: true });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -95,8 +90,10 @@ router.delete('/accounts/:id', async (req, res) => {
 });
 
 // Multi-account QR endpoints
-router.get('/accounts/:id/web/status', (req, res) => {
+router.get('/accounts/:id/web/status', async (req, res) => {
   try {
+    const acct = await getWhatsAppAccount(req.params.id, { workspaceId: req.user.workspaceId });
+    if (!acct) return res.status(404).json({ success: false, error: 'Account not found.' });
     res.json({ success: true, ...baileys.getStatus(req.params.id) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -105,6 +102,8 @@ router.get('/accounts/:id/web/status', (req, res) => {
 
 router.post('/accounts/:id/web/connect', async (req, res) => {
   try {
+    const acct = await getWhatsAppAccount(req.params.id, { workspaceId: req.user.workspaceId });
+    if (!acct) return res.status(404).json({ success: false, error: 'Account not found.' });
     const st = await baileys.startWhatsAppWeb(req.params.id);
     res.json({ success: true, ...st });
   } catch (err) {
@@ -114,6 +113,8 @@ router.post('/accounts/:id/web/connect', async (req, res) => {
 
 router.post('/accounts/:id/web/disconnect', async (req, res) => {
   try {
+    const acct = await getWhatsAppAccount(req.params.id, { workspaceId: req.user.workspaceId });
+    if (!acct) return res.status(404).json({ success: false, error: 'Account not found.' });
     const ok = await baileys.disconnectWhatsAppWeb(req.params.id);
     res.json({ success: ok });
   } catch (err) {
@@ -122,19 +123,18 @@ router.post('/accounts/:id/web/disconnect', async (req, res) => {
 });
 
 // ============================================================================
-// 2. OFFICIAL META CLOUD API WEBHOOK (SIGNATURE VALIDATION + STATUS + INBOUND)
+// 2. OFFICIAL META CLOUD API WEBHOOK (SIGNATURE VALIDATION + DURABLE OUTBOX)
 // ============================================================================
-router.get('/webhook', (req, res) => {
+router.get('/webhook', async (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  const accounts = listWhatsAppAccounts();
-  const globalVerify = getSetting('WHATSAPP_VERIFY_TOKEN') || 'social_manager_wa_token';
+  const accounts = await query('SELECT verify_token FROM whatsapp_accounts');
+  const globalVerify = (await getSetting('WHATSAPP_VERIFY_TOKEN', DEFAULT_WORKSPACE_ID)) || 'social_manager_wa_token';
   const matched = token && (token === globalVerify || accounts.some((a) => a.verify_token === token));
 
   if (mode === 'subscribe' && matched) {
-    console.log('[WhatsApp Webhook Verified Successfully]');
     return res.status(200).send(challenge);
   }
   return res.sendStatus(mode ? 403 : 400);
@@ -145,22 +145,42 @@ router.post('/webhook', async (req, res) => {
     const body = req.body;
     const entries = Array.isArray(body?.entry) ? body.entry : [];
 
-    // Gather candidate App Secrets across matched accounts & global settings
-    const secretSet = new Set(
-      [
-        getSetting('META_APP_SECRET'),
-        getSetting('WHATSAPP_APP_SECRET'),
-        process.env.META_APP_SECRET,
-        process.env.WHATSAPP_APP_SECRET
-      ].filter(Boolean)
-    );
+    // Resolve owning workspace strictly from registered whatsapp_accounts (never trust query/body workspaceId)
+    const matchedWsIds = new Set();
+    const accountSecrets = [];
     for (const entry of entries) {
-      for (const ch of (Array.isArray(entry.changes) ? entry.changes : [])) {
+      const entryWabaId = entry?.id ? String(entry.id).trim() : '';
+      for (const ch of Array.isArray(entry.changes) ? entry.changes : []) {
         const pid = ch?.value?.metadata?.phone_number_id || '';
-        const acct = pid ? resolveWhatsAppAccount(null, pid) : null;
-        if (acct?.appSecret) secretSet.add(acct.appSecret);
+        let acct = pid ? await resolveWhatsAppAccount(null, pid) : null;
+        if (!acct && entryWabaId) {
+          const wabaRow = await queryOne('SELECT id, workspace_id FROM whatsapp_accounts WHERE waba_id = $1 LIMIT 1', [entryWabaId]);
+          if (wabaRow?.id) acct = await resolveWhatsAppAccount(wabaRow.id, null, wabaRow.workspace_id);
+        }
+        if (acct?.workspace_id) {
+          matchedWsIds.add(acct.workspace_id);
+          if (acct.appSecret) accountSecrets.push(acct.appSecret);
+        }
       }
     }
+
+    if (matchedWsIds.size > 1) {
+      return res.status(400).json({ success: false, error: 'Cross-workspace webhook batch is not permitted.' });
+    }
+
+    const detectedWsId = matchedWsIds.size === 1 ? Array.from(matchedWsIds)[0] : DEFAULT_WORKSPACE_ID;
+
+    // Only verify against secrets belonging to detectedWsId; default env fallback applies strictly to DEFAULT_WORKSPACE_ID
+    const secretSet = new Set(
+      [
+        ...accountSecrets,
+        await getSetting('META_APP_SECRET', detectedWsId),
+        await getSetting('WHATSAPP_APP_SECRET', detectedWsId),
+        ...(detectedWsId === DEFAULT_WORKSPACE_ID
+          ? [process.env.META_APP_SECRET, process.env.WHATSAPP_APP_SECRET]
+          : [])
+      ].filter(Boolean)
+    );
 
     const sigCheck = verifyMetaHmacSignature(req, Array.from(secretSet));
     if (!sigCheck.valid) {
@@ -172,7 +192,6 @@ router.post('/webhook', async (req, res) => {
       return res.sendStatus(404);
     }
 
-    // Replay check when payload carries explicit message/status IDs or raw body hash
     let anyFresh = false;
     let totalEvents = 0;
 
@@ -181,21 +200,28 @@ router.post('/webhook', async (req, res) => {
       for (const ch of changes) {
         const value = ch?.value || {};
         const phoneNumberId = value.metadata?.phone_number_id || '';
-        const matchedAccount = resolveWhatsAppAccount(null, phoneNumberId);
+        const matchedAccount = phoneNumberId ? await resolveWhatsAppAccount(null, phoneNumberId) : null;
+        const eventWsId = matchedAccount?.workspace_id || detectedWsId;
 
-        // Delivery / Read / Failed status updates
         const statuses = Array.isArray(value.statuses) ? value.statuses : [];
         for (const st of statuses) {
           totalEvents++;
           const stKey = st.id ? `wa_st_${st.id}_${st.status || ''}` : `wa_st_${computeBodyHash(null, st)}`;
-          if (!registerWebhookEvent('whatsapp_status', stKey)) continue;
-          anyFresh = true;
-          handleWhatsAppStatusWebhook(st, matchedAccount);
+          const outbox = await persistWebhookOutboxEvent({
+            workspaceId: eventWsId,
+            provider: 'whatsapp',
+            eventType: 'status',
+            eventKey: stKey,
+            accountId: matchedAccount?.id || null,
+            headers: { phoneNumberId },
+            payload: { kind: 'status', accountId: matchedAccount?.id || null, statusObj: st },
+            enqueue: true
+          });
+          if (!outbox.duplicate) anyFresh = true;
         }
 
-        // Incoming messages (text, media, interactive buttons/lists, WhatsApp Flows nfm_reply)
         const contactsMap = new Map();
-        for (const c of (Array.isArray(value.contacts) ? value.contacts : [])) {
+        for (const c of Array.isArray(value.contacts) ? value.contacts : []) {
           contactsMap.set(c.wa_id, c.profile?.name || '');
         }
 
@@ -203,8 +229,6 @@ router.post('/webhook', async (req, res) => {
         for (const msg of messages) {
           totalEvents++;
           const msgKey = msg.id ? `wa_msg_${msg.id}` : `wa_msg_${computeBodyHash(null, msg)}`;
-          if (!registerWebhookEvent('whatsapp_msg', msgKey)) continue;
-          anyFresh = true;
           const from = msg.from;
           const senderName = contactsMap.get(from) || '';
           let text = '';
@@ -236,27 +260,49 @@ router.post('/webhook', async (req, res) => {
             text = msg[msg.type]?.caption || `[${msg.type.toUpperCase()} Attachment]`;
           }
 
-          await handleIncomingWhatsAppMessage({
+          const outbox = await persistWebhookOutboxEvent({
+            workspaceId: eventWsId,
+            provider: 'whatsapp',
+            eventType: 'message',
+            eventKey: msgKey,
             accountId: matchedAccount?.id || null,
-            phoneNumberId,
-            from,
-            senderName,
-            text,
-            messageType,
-            mediaFilename: msg.document?.filename || null,
-            mediaMime: msg[msg.type]?.mime_type || null,
-            interactiveReplyId,
-            interactiveReplyTitle,
-            flowResponseJson,
-            messageId: msg.id
+            headers: { phoneNumberId },
+            payload: {
+              kind: 'message',
+              messagePayload: {
+                accountId: matchedAccount?.id || null,
+                phoneNumberId,
+                from,
+                senderName,
+                text,
+                messageType,
+                mediaFilename: msg.document?.filename || null,
+                mediaMime: msg[msg.type]?.mime_type || null,
+                interactiveReplyId,
+                interactiveReplyTitle,
+                flowResponseJson,
+                messageId: msg.id,
+                workspaceId: eventWsId
+              }
+            },
+            enqueue: true
           });
+          if (!outbox.duplicate) anyFresh = true;
         }
       }
     }
 
     if (totalEvents === 0) {
-      const rawOk = registerWebhookEvent('whatsapp_body', computeBodyHash(req.rawBody, body));
-      if (!rawOk) {
+      const bodyKey = `wa_body_${computeBodyHash(req.rawBody, body)}`;
+      const outbox = await persistWebhookOutboxEvent({
+        workspaceId: detectedWsId,
+        provider: 'whatsapp',
+        eventType: 'raw',
+        eventKey: bodyKey,
+        payload: { kind: 'raw', body },
+        enqueue: false
+      });
+      if (outbox.duplicate) {
         return res.status(200).json({ received: true, duplicate: true });
       }
       anyFresh = true;
@@ -276,28 +322,29 @@ router.post('/webhook', async (req, res) => {
 // ============================================================================
 // 3. UNIFIED 3-COLUMN INBOX & CONVERSATION MANAGEMENT
 // ============================================================================
-router.get('/conversations', (req, res) => {
+router.get('/conversations', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { accountId = 'all', filter = 'all', search = '' } = req.query;
     let sql = `
       SELECT c.*,
              a.account_name,
              a.phone_number as account_phone,
-             (SELECT m.message_text FROM whatsapp_messages m WHERE m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY datetime(m.created_at) DESC, m.rowid DESC LIMIT 1) as last_message,
-             (SELECT m.direction FROM whatsapp_messages m WHERE m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY datetime(m.created_at) DESC, m.rowid DESC LIMIT 1) as last_direction,
-             (SELECT m.status FROM whatsapp_messages m WHERE m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY datetime(m.created_at) DESC, m.rowid DESC LIMIT 1) as last_msg_status,
-             (SELECT m.created_at FROM whatsapp_messages m WHERE m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY datetime(m.created_at) DESC, m.rowid DESC LIMIT 1) as last_message_at
+             (SELECT m.message_text FROM whatsapp_messages m WHERE m.workspace_id = c.workspace_id AND m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY m.created_at DESC LIMIT 1) as last_message,
+             (SELECT m.direction FROM whatsapp_messages m WHERE m.workspace_id = c.workspace_id AND m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY m.created_at DESC LIMIT 1) as last_direction,
+             (SELECT m.status FROM whatsapp_messages m WHERE m.workspace_id = c.workspace_id AND m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY m.created_at DESC LIMIT 1) as last_msg_status,
+             (SELECT m.created_at FROM whatsapp_messages m WHERE m.workspace_id = c.workspace_id AND m.account_id = c.account_id AND m.phone_number = c.phone_number ORDER BY m.created_at DESC LIMIT 1) as last_message_at
       FROM whatsapp_contacts c
       LEFT JOIN whatsapp_accounts a ON a.id = c.account_id
-      WHERE 1=1
+      WHERE c.workspace_id = $1
     `;
-    const params = [];
+    const params = [wsId];
+    let p = 2;
 
     if (accountId && accountId !== 'all') {
-      sql += ' AND c.account_id = ?';
+      sql += ` AND c.account_id = $${p++}`;
       params.push(accountId);
     }
-
     if (filter === 'unread') sql += ' AND COALESCE(c.unread_count, 0) > 0';
     else if (filter === 'pending') sql += " AND (c.conversation_status = 'pending' OR c.status = 'escalated')";
     else if (filter === 'resolved') sql += " AND c.conversation_status = 'resolved'";
@@ -307,15 +354,14 @@ router.get('/conversations', (req, res) => {
 
     if (search && search.trim()) {
       const q = `%${search.trim()}%`;
-      sql += ' AND (c.name LIKE ? OR c.phone_number LIKE ? OR COALESCE(c.tags, \'\') LIKE ? OR EXISTS (SELECT 1 FROM whatsapp_messages m2 WHERE m2.account_id = c.account_id AND m2.phone_number = c.phone_number AND m2.message_text LIKE ?))';
-      params.push(q, q, q, q);
+      sql += ` AND (c.name ILIKE $${p} OR c.phone_number ILIKE $${p} OR COALESCE(c.tags, '') ILIKE $${p} OR EXISTS (SELECT 1 FROM whatsapp_messages m2 WHERE m2.workspace_id = c.workspace_id AND m2.account_id = c.account_id AND m2.phone_number = c.phone_number AND m2.message_text ILIKE $${p}))`;
+      params.push(q);
+      p++;
     }
 
-    sql += ' ORDER BY COALESCE(last_message_at, c.last_contacted_at, c.created_at) DESC';
-    const rows = db.prepare(sql).all(...params).map((c) => ({
-      ...c,
-      within_24h_window: isWithinCustomerServiceWindow(c)
-    }));
+    sql += ' ORDER BY COALESCE(c.last_contacted_at, c.created_at) DESC';
+    const rawRows = await query(sql, params);
+    const rows = rawRows.map((c) => ({ ...c, within_24h_window: isWithinCustomerServiceWindow(c) }));
 
     res.json({ success: true, conversations: rows });
   } catch (err) {
@@ -323,34 +369,36 @@ router.get('/conversations', (req, res) => {
   }
 });
 
-router.get('/conversations/:id', (req, res) => {
+router.get('/conversations/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { id } = req.params;
     const { accountId, markRead } = req.query;
     const contact = /^\d+$/.test(String(id))
-      ? db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(Number(id))
-      : db.prepare('SELECT * FROM whatsapp_contacts WHERE phone_number = ? AND (? IS NULL OR account_id = ?)').get(formatPhoneNumber(id), accountId || null, accountId || null);
+      ? await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [Number(id), wsId])
+      : await queryOne(
+          'SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND phone_number = $2 AND ($3::text IS NULL OR account_id = $3)',
+          [wsId, formatPhoneNumber(id), accountId || null]
+        );
 
     if (!contact) return res.status(404).json({ success: false, error: 'Conversation not found.' });
 
     if (markRead !== '0' && contact.unread_count > 0) {
-      db.prepare('UPDATE whatsapp_contacts SET unread_count = 0 WHERE id = ?').run(contact.id);
+      await execute('UPDATE whatsapp_contacts SET unread_count = 0 WHERE id = $1', [contact.id]);
       contact.unread_count = 0;
     }
 
-    const messages = db.prepare(`
-      SELECT * FROM whatsapp_messages
-      WHERE account_id = ? AND phone_number = ?
-      ORDER BY datetime(created_at) ASC, rowid ASC
-    `).all(contact.account_id, contact.phone_number);
+    const messages = await query(
+      'SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 ORDER BY created_at ASC',
+      [wsId, contact.account_id, contact.phone_number]
+    );
 
-    const notes = db.prepare(`
-      SELECT * FROM whatsapp_conversation_notes
-      WHERE account_id = ? AND phone_number = ?
-      ORDER BY datetime(created_at) DESC
-    `).all(contact.account_id, contact.phone_number);
+    const notes = await query(
+      'SELECT * FROM whatsapp_conversation_notes WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 ORDER BY created_at DESC',
+      [wsId, contact.account_id, contact.phone_number]
+    );
 
-    const account = getWhatsAppAccount(contact.account_id);
+    const account = await getWhatsAppAccount(contact.account_id, { workspaceId: wsId });
     res.json({
       success: true,
       contact: { ...contact, within_24h_window: isWithinCustomerServiceWindow(contact) },
@@ -363,26 +411,13 @@ router.get('/conversations/:id', (req, res) => {
   }
 });
 
-router.post('/conversations/:id/state', (req, res) => {
+router.post('/conversations/:id/state', async (req, res) => {
   try {
-    const contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const contact = await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
     if (!contact) return res.status(404).json({ success: false, error: 'Conversation not found.' });
 
-    const {
-      conversation_status,
-      ai_paused,
-      ai_pause_minutes,
-      is_important,
-      assigned_to,
-      owner,
-      status,
-      lead_quality,
-      tags,
-      notes,
-      name,
-      email,
-      location
-    } = req.body;
+    const { conversation_status, ai_paused, ai_pause_minutes, is_important, assigned_to, owner, status, lead_quality, tags, notes, name, email, location } = req.body;
 
     let pausedUntil = contact.ai_paused_until;
     if (ai_paused === true && ai_pause_minutes) {
@@ -391,60 +426,61 @@ router.post('/conversations/:id/state', (req, res) => {
       pausedUntil = null;
     }
 
-    db.prepare(`
-      UPDATE whatsapp_contacts
-      SET conversation_status = COALESCE(?, conversation_status),
-          ai_paused = COALESCE(?, ai_paused),
-          ai_paused_until = ?,
-          is_important = COALESCE(?, is_important),
-          assigned_to = COALESCE(?, assigned_to),
-          owner = COALESCE(?, owner),
-          status = COALESCE(?, status),
-          lead_quality = COALESCE(?, lead_quality),
-          tags = COALESCE(?, tags),
-          notes = COALESCE(?, notes),
-          name = COALESCE(?, name),
-          email = COALESCE(?, email),
-          location = COALESCE(?, location),
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      conversation_status ?? null,
-      ai_paused !== undefined ? (ai_paused ? 1 : 0) : null,
-      pausedUntil,
-      is_important !== undefined ? (is_important ? 1 : 0) : null,
-      assigned_to ?? null,
-      owner ?? null,
-      status ?? null,
-      lead_quality ?? null,
-      tags ?? null,
-      notes ?? null,
-      name ?? null,
-      email ?? null,
-      location ?? null,
-      contact.id
+    await execute(
+      `UPDATE whatsapp_contacts
+       SET conversation_status = COALESCE($1, conversation_status),
+           ai_paused = COALESCE($2, ai_paused),
+           ai_paused_until = $3,
+           is_important = COALESCE($4, is_important),
+           assigned_to = COALESCE($5, assigned_to),
+           owner = COALESCE($6, owner),
+           status = COALESCE($7, status),
+           lead_quality = COALESCE($8, lead_quality),
+           tags = COALESCE($9, tags),
+           notes = COALESCE($10, notes),
+           name = COALESCE($11, name),
+           email = COALESCE($12, email),
+           location = COALESCE($13, location),
+           updated_at = NOW()
+       WHERE id = $14`,
+      [
+        conversation_status ?? null,
+        ai_paused !== undefined ? (ai_paused ? 1 : 0) : null,
+        pausedUntil,
+        is_important !== undefined ? (is_important ? 1 : 0) : null,
+        assigned_to ?? null,
+        owner ?? null,
+        status ?? null,
+        lead_quality ?? null,
+        tags ?? null,
+        notes ?? null,
+        name ?? null,
+        email ?? null,
+        location ?? null,
+        contact.id
+      ]
     );
 
-    const updated = db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(contact.id);
+    const updated = await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1', [contact.id]);
     res.json({ success: true, contact: { ...updated, within_24h_window: isWithinCustomerServiceWindow(updated) } });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.post('/conversations/:id/notes', (req, res) => {
+router.post('/conversations/:id/notes', async (req, res) => {
   try {
-    const contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const contact = await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
     if (!contact) return res.status(404).json({ success: false, error: 'Conversation not found.' });
     const { note_text, author = 'Team' } = req.body;
     if (!note_text || !note_text.trim()) return res.status(400).json({ success: false, error: 'Note text is required.' });
 
-    const info = db.prepare(`
-      INSERT INTO whatsapp_conversation_notes (account_id, contact_id, phone_number, author, note_text)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(contact.account_id, contact.id, contact.phone_number, author, note_text.trim());
-
-    res.json({ success: true, note: db.prepare('SELECT * FROM whatsapp_conversation_notes WHERE id = ?').get(Number(info.lastInsertRowid)) });
+    const note = await queryOne(
+      'INSERT INTO whatsapp_conversation_notes (workspace_id, account_id, contact_id, phone_number, author, note_text) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
+      [wsId, contact.account_id, contact.id, contact.phone_number, author, note_text.trim()]
+    );
+    res.json({ success: true, note });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -452,11 +488,12 @@ router.post('/conversations/:id/notes', (req, res) => {
 
 router.post('/conversations/:id/suggest-reply', async (req, res) => {
   try {
-    const contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const contact = await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
     if (!contact) return res.status(404).json({ success: false, error: 'Conversation not found.' });
-    const account = resolveWhatsAppAccount(contact.account_id);
-    const history = db.prepare('SELECT * FROM whatsapp_messages WHERE account_id = ? AND phone_number = ? ORDER BY datetime(created_at) ASC').all(contact.account_id, contact.phone_number);
-    const result = await suggestReplyForConversation({ account, contact, conversationHistory: history });
+    const account = await resolveWhatsAppAccount(contact.account_id, null, wsId);
+    const history = await query('SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 ORDER BY created_at ASC', [wsId, contact.account_id, contact.phone_number]);
+    const result = await suggestReplyForConversation({ account, contact, conversationHistory: history, workspaceId: wsId });
     res.json({ success: true, ...result });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -465,150 +502,124 @@ router.post('/conversations/:id/suggest-reply', async (req, res) => {
 
 router.post('/conversations/:id/qualify', async (req, res) => {
   try {
-    const contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const contact = await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
     if (!contact) return res.status(404).json({ success: false, error: 'Conversation not found.' });
-    const account = resolveWhatsAppAccount(contact.account_id);
-    const history = db.prepare('SELECT * FROM whatsapp_messages WHERE account_id = ? AND phone_number = ? ORDER BY datetime(created_at) ASC').all(contact.account_id, contact.phone_number);
-    const qual = await qualifyLeadFromConversation({ account, contact, conversationHistory: history });
+    const account = await resolveWhatsAppAccount(contact.account_id, null, wsId);
+    const history = await query('SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 ORDER BY created_at ASC', [wsId, contact.account_id, contact.phone_number]);
+    const qual = await qualifyLeadFromConversation({ account, contact, conversationHistory: history, workspaceId: wsId });
     if (!qual) return res.status(400).json({ success: false, error: 'Could not extract AI qualification (verify AI API key and messages).' });
 
     const mergedTags = [...new Set([...String(contact.tags || '').split(',').map((t) => t.trim()).filter(Boolean), ...qual.tags])].join(',');
-    db.prepare(`
-      UPDATE whatsapp_contacts
-      SET intent = COALESCE(?, intent),
-          budget = COALESCE(?, budget),
-          requirements = COALESCE(?, requirements),
-          urgency = COALESCE(?, urgency),
-          lead_quality = ?,
-          lead_score = ?,
-          ai_last_summary = COALESCE(?, ai_last_summary),
-          tags = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(qual.intent, qual.budget, qual.requirements, qual.urgency, qual.lead_quality, qual.lead_score, qual.summary, mergedTags, contact.id);
+    await execute(
+      `UPDATE whatsapp_contacts
+       SET intent = COALESCE($1, intent),
+           budget = COALESCE($2, budget),
+           requirements = COALESCE($3, requirements),
+           urgency = COALESCE($4, urgency),
+           lead_quality = $5,
+           lead_score = $6,
+           ai_last_summary = COALESCE($7, ai_last_summary),
+           tags = $8,
+           updated_at = NOW()
+       WHERE id = $9`,
+      [qual.intent, qual.budget, qual.requirements, qual.urgency, qual.lead_quality, qual.lead_score, qual.summary, mergedTags, contact.id]
+    );
 
-    res.json({ success: true, qualification: qual, contact: db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(contact.id) });
+    res.json({ success: true, qualification: qual, contact: await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1', [contact.id]) });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
 // ============================================================================
-// 4. CONTACTS CRUD (MULTI-ACCOUNT ISOLATED + BACKWARD COMPATIBLE)
+// 4. CONTACTS CRUD
 // ============================================================================
-router.get('/contacts', (req, res) => {
+router.get('/contacts', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { accountId, status, leadQuality, optInStatus, search } = req.query;
-    let query = 'SELECT * FROM whatsapp_contacts WHERE 1=1';
-    const params = [];
+    let sql = 'SELECT * FROM whatsapp_contacts WHERE workspace_id = $1';
+    const params = [wsId];
+    let p = 2;
 
     if (accountId && accountId !== 'all') {
-      query += ' AND account_id = ?';
+      sql += ` AND account_id = $${p++}`;
       params.push(accountId);
     }
     if (status && status !== 'all') {
-      query += ' AND status = ?';
+      sql += ` AND status = $${p++}`;
       params.push(status);
     }
     if (leadQuality && leadQuality !== 'all') {
-      query += ' AND lead_quality = ?';
+      sql += ` AND lead_quality = $${p++}`;
       params.push(leadQuality);
     }
     if (optInStatus && optInStatus !== 'all') {
-      query += ' AND opt_in_status = ?';
+      sql += ` AND opt_in_status = $${p++}`;
       params.push(optInStatus);
     }
     if (search) {
-      query += ' AND (name LIKE ? OR phone_number LIKE ? OR COALESCE(tags,\'\') LIKE ? OR COALESCE(email,\'\') LIKE ?)';
-      const term = `%${search}%`;
-      params.push(term, term, term, term);
+      sql += ` AND (name ILIKE $${p} OR phone_number ILIKE $${p} OR COALESCE(tags,'') ILIKE $${p} OR COALESCE(email,'') ILIKE $${p})`;
+      params.push(`%${search}%`);
+      p++;
     }
 
-    query += ' ORDER BY COALESCE(last_contacted_at, created_at) DESC';
-    const contacts = db.prepare(query).all(...params).map((c) => ({
-      ...c,
-      within_24h_window: isWithinCustomerServiceWindow(c)
-    }));
-
+    sql += ' ORDER BY COALESCE(last_contacted_at, created_at) DESC';
+    const rows = await query(sql, params);
+    const contacts = rows.map((c) => ({ ...c, within_24h_window: isWithinCustomerServiceWindow(c) }));
     res.json({ success: true, contacts });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.post('/contacts', (req, res) => {
+router.post('/contacts', async (req, res) => {
   try {
-    const {
-      account_id,
-      phone_number,
-      name,
-      email = null,
-      location = null,
-      source = 'manual',
-      status = 'new',
-      lead_quality = 'warm',
-      tags = '',
-      notes = '',
-      opt_in_status = 'opted_in',
-      owner = null,
-      assigned_to = null,
-      custom_fields = {}
-    } = req.body;
+    const wsId = req.user.workspaceId;
+    const { account_id, phone_number, name, email = null, location = null, source = 'manual', status = 'new', lead_quality = 'warm', tags = '', notes = '', opt_in_status = 'opted_in', owner = null, assigned_to = null, custom_fields = {} } = req.body;
 
     const cleanPhone = formatPhoneNumber(phone_number);
     if (!cleanPhone) return res.status(400).json({ success: false, error: 'Valid phone number is required.' });
 
-    const acct = resolveWhatsAppAccount(account_id);
-    const targetAcctId = acct ? acct.id : (account_id || '');
+    const acct = await resolveWhatsAppAccount(account_id, null, wsId);
+    const targetAcctId = acct ? acct.id : account_id || '';
 
-    db.prepare(`
-      INSERT INTO whatsapp_contacts (
-        account_id, phone_number, name, email, location, source, status, lead_quality,
-        tags, notes, opt_in_status, owner, assigned_to, custom_fields_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(account_id, phone_number) DO UPDATE SET
-        name = COALESCE(NULLIF(excluded.name, ''), whatsapp_contacts.name),
-        email = COALESCE(excluded.email, whatsapp_contacts.email),
-        location = COALESCE(excluded.location, whatsapp_contacts.location),
-        source = COALESCE(excluded.source, whatsapp_contacts.source),
-        status = COALESCE(excluded.status, whatsapp_contacts.status),
-        lead_quality = COALESCE(excluded.lead_quality, whatsapp_contacts.lead_quality),
-        tags = COALESCE(excluded.tags, whatsapp_contacts.tags),
-        notes = COALESCE(excluded.notes, whatsapp_contacts.notes),
-        opt_in_status = COALESCE(excluded.opt_in_status, whatsapp_contacts.opt_in_status),
-        owner = COALESCE(excluded.owner, whatsapp_contacts.owner),
-        assigned_to = COALESCE(excluded.assigned_to, whatsapp_contacts.assigned_to),
-        custom_fields_json = COALESCE(excluded.custom_fields_json, whatsapp_contacts.custom_fields_json),
-        updated_at = CURRENT_TIMESTAMP
-    `).run(
-      targetAcctId,
-      cleanPhone,
-      name ? name.trim() : 'New Lead',
-      email,
-      location,
-      source,
-      status,
-      lead_quality,
-      tags,
-      notes,
-      opt_in_status,
-      owner,
-      assigned_to,
-      JSON.stringify(custom_fields || {})
+    const contact = await queryOne(
+      `INSERT INTO whatsapp_contacts (
+         workspace_id, account_id, phone_number, name, email, location, source, status, lead_quality,
+         tags, notes, opt_in_status, owner, assigned_to, custom_fields_json
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)
+       ON CONFLICT (workspace_id, account_id, phone_number) DO UPDATE SET
+         name = COALESCE(NULLIF(EXCLUDED.name, ''), whatsapp_contacts.name),
+         email = COALESCE(EXCLUDED.email, whatsapp_contacts.email),
+         location = COALESCE(EXCLUDED.location, whatsapp_contacts.location),
+         source = COALESCE(EXCLUDED.source, whatsapp_contacts.source),
+         status = COALESCE(EXCLUDED.status, whatsapp_contacts.status),
+         lead_quality = COALESCE(EXCLUDED.lead_quality, whatsapp_contacts.lead_quality),
+         tags = COALESCE(EXCLUDED.tags, whatsapp_contacts.tags),
+         notes = COALESCE(EXCLUDED.notes, whatsapp_contacts.notes),
+         opt_in_status = COALESCE(EXCLUDED.opt_in_status, whatsapp_contacts.opt_in_status),
+         owner = COALESCE(EXCLUDED.owner, whatsapp_contacts.owner),
+         assigned_to = COALESCE(EXCLUDED.assigned_to, whatsapp_contacts.assigned_to),
+         custom_fields_json = COALESCE(EXCLUDED.custom_fields_json, whatsapp_contacts.custom_fields_json),
+         updated_at = NOW()
+       RETURNING *`,
+      [wsId, targetAcctId, cleanPhone, name ? name.trim() : 'New Lead', email, location, source, status, lead_quality, tags, notes, opt_in_status, owner, assigned_to, JSON.stringify(custom_fields || {})]
     );
 
-    const contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE account_id = ? AND phone_number = ?').get(targetAcctId, cleanPhone);
-    logActivity('whatsapp', 'lead_created', 'success', `Added/Updated lead: ${name || cleanPhone}`);
+    await logActivity('whatsapp', 'lead_created', 'success', `Added/Updated lead: ${name || cleanPhone}`, wsId);
     res.json({ success: true, phone_number: cleanPhone, contact });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.delete('/contacts/:id', (req, res) => {
+router.delete('/contacts/:id', async (req, res) => {
   try {
-    db.prepare('DELETE FROM whatsapp_list_members WHERE contact_id = ?').run(req.params.id);
-    db.prepare('DELETE FROM whatsapp_contacts WHERE id = ?').run(req.params.id);
+    const wsId = req.user.workspaceId;
+    await execute('DELETE FROM whatsapp_list_members WHERE contact_id = $1 AND workspace_id = $2', [req.params.id, wsId]);
+    await execute('DELETE FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
     res.json({ success: true, message: 'Contact removed' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -618,17 +629,20 @@ router.delete('/contacts/:id', (req, res) => {
 // ============================================================================
 // 5. MESSAGES, RICH SEND, SIMULATOR & LEGACY SETTINGS/WEB ROUTES
 // ============================================================================
-router.get('/messages/:phone', (req, res) => {
+router.get('/messages/:phone', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const cleanPhone = formatPhoneNumber(req.params.phone);
     const { accountId } = req.query;
-    const messages = accountId && accountId !== 'all'
-      ? db.prepare('SELECT * FROM whatsapp_messages WHERE account_id = ? AND phone_number = ? ORDER BY datetime(created_at) ASC, rowid ASC').all(accountId, cleanPhone)
-      : db.prepare('SELECT * FROM whatsapp_messages WHERE phone_number = ? ORDER BY datetime(created_at) ASC, rowid ASC').all(cleanPhone);
+    const messages =
+      accountId && accountId !== 'all'
+        ? await query('SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 ORDER BY created_at ASC', [wsId, accountId, cleanPhone])
+        : await query('SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND phone_number = $2 ORDER BY created_at ASC', [wsId, cleanPhone]);
 
-    const contact = accountId && accountId !== 'all'
-      ? db.prepare('SELECT * FROM whatsapp_contacts WHERE account_id = ? AND phone_number = ?').get(accountId, cleanPhone)
-      : db.prepare('SELECT * FROM whatsapp_contacts WHERE phone_number = ? LIMIT 1').get(cleanPhone);
+    const contact =
+      accountId && accountId !== 'all'
+        ? await queryOne('SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3', [wsId, accountId, cleanPhone])
+        : await queryOne('SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND phone_number = $2 LIMIT 1', [wsId, cleanPhone]);
 
     res.json({ success: true, contact, messages });
   } catch (err) {
@@ -638,19 +652,8 @@ router.get('/messages/:phone', (req, res) => {
 
 router.post('/send', async (req, res) => {
   try {
-    const {
-      accountId = null,
-      phone_number,
-      message = '',
-      message_type = 'text',
-      media_url = null,
-      media_mime = 'application/octet-stream',
-      media_filename = null,
-      interactive = null,
-      template = null,
-      pause_ai = false,
-      allow_simulated = false
-    } = req.body;
+    const wsId = req.user.workspaceId;
+    const { accountId = null, phone_number, message = '', message_type = 'text', media_url = null, media_mime = 'application/octet-stream', media_filename = null, interactive = null, template = null, pause_ai = false, allow_simulated = false } = req.body;
 
     if (!phone_number || (!message && !media_url && !interactive && !template)) {
       return res.status(400).json({ success: false, error: 'Phone number and message content/media are required.' });
@@ -667,17 +670,21 @@ router.post('/send', async (req, res) => {
       interactive,
       template,
       allowSimulated: Boolean(allow_simulated),
-      senderName: 'Agent Desk'
+      senderName: 'Agent Desk',
+      workspaceId: wsId
     });
 
-    // If human agent replies manually and account pauses AI on takeover
     if (pause_ai) {
       const cleanPhone = formatPhoneNumber(phone_number);
-      const acct = resolveWhatsAppAccount(result.accountId);
+      const acct = await resolveWhatsAppAccount(result.accountId, null, wsId);
       const pauseMins = Number(acct?.aiConfig?.resumeAfterMinutes || 120);
       const until = pauseMins > 0 ? new Date(Date.now() + pauseMins * 60000).toISOString() : null;
-      db.prepare('UPDATE whatsapp_contacts SET ai_paused = 1, ai_paused_until = ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ? AND phone_number = ?')
-        .run(until, result.accountId, cleanPhone);
+      await execute('UPDATE whatsapp_contacts SET ai_paused = 1, ai_paused_until = $1, updated_at = NOW() WHERE workspace_id = $2 AND account_id = $3 AND phone_number = $4', [
+        until,
+        wsId,
+        result.accountId,
+        cleanPhone
+      ]);
     }
 
     res.json({ success: true, ...result });
@@ -688,44 +695,41 @@ router.post('/send', async (req, res) => {
 
 router.post('/broadcast', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { accountId, message_template, filter_status, filter_tag, allow_simulated = false } = req.body;
-    if (!message_template) {
-      return res.status(400).json({ success: false, error: 'Message template is required' });
-    }
+    if (!message_template) return res.status(400).json({ success: false, error: 'Message template is required' });
 
-    let query = "SELECT * FROM whatsapp_contacts WHERE COALESCE(opt_in_status, 'opted_in') != 'opted_out'";
-    const params = [];
+    let sql = "SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND COALESCE(opt_in_status, 'opted_in') != 'opted_out'";
+    const params = [wsId];
+    let p = 2;
     if (accountId && accountId !== 'all') {
-      query += ' AND account_id = ?';
+      sql += ` AND account_id = $${p++}`;
       params.push(accountId);
     }
     if (filter_status && filter_status !== 'all') {
-      query += ' AND status = ?';
+      sql += ` AND status = $${p++}`;
       params.push(filter_status);
     }
     if (filter_tag) {
-      query += ' AND tags LIKE ?';
+      sql += ` AND tags ILIKE $${p++}`;
       params.push(`%${filter_tag}%`);
     }
 
-    const contacts = db.prepare(query).all(...params);
+    const contacts = await query(sql, params);
     let sentCount = 0;
     let failedCount = 0;
 
     for (const c of contacts) {
       const personalized = message_template.replace(/\{\{?name\}?\}/gi, c.name || 'Friend');
       try {
-        await sendWhatsAppMessage(c.phone_number, personalized, {
-          accountId: accountId || c.account_id,
-          allowSimulated: Boolean(allow_simulated)
-        });
+        await sendWhatsAppMessage(c.phone_number, personalized, { accountId: accountId || c.account_id, allowSimulated: Boolean(allow_simulated) }, wsId);
         sentCount++;
       } catch {
         failedCount++;
       }
     }
 
-    logActivity('whatsapp', 'broadcast_sent', 'success', `Sent automated broadcast to ${sentCount} leads (${failedCount} failed)`);
+    await logActivity('whatsapp', 'broadcast_sent', 'success', `Sent automated broadcast to ${sentCount} leads (${failedCount} failed)`, wsId);
     res.json({ success: true, sentCount, failedCount, total: contacts.length });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -734,6 +738,7 @@ router.post('/broadcast', async (req, res) => {
 
 router.post('/simulate', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { accountId, phone_number, sender_name, message } = req.body;
     const testPhone = formatPhoneNumber(phone_number) || '919876543210';
 
@@ -743,16 +748,17 @@ router.post('/simulate', async (req, res) => {
       senderName: sender_name || 'Test Lead',
       text: message,
       messageId: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      isSimulation: true
+      isSimulation: true,
+      workspaceId: wsId
     });
 
-    const targetAcct = resolveWhatsAppAccount(accountId);
+    const targetAcct = await resolveWhatsAppAccount(accountId, null, wsId);
     const messages = targetAcct
-      ? db.prepare('SELECT * FROM whatsapp_messages WHERE account_id = ? AND phone_number = ? ORDER BY datetime(created_at) ASC, rowid ASC').all(targetAcct.id, testPhone)
-      : db.prepare('SELECT * FROM whatsapp_messages WHERE phone_number = ? ORDER BY datetime(created_at) ASC, rowid ASC').all(testPhone);
+      ? await query('SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 ORDER BY created_at ASC', [wsId, targetAcct.id, testPhone])
+      : await query('SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND phone_number = $2 ORDER BY created_at ASC', [wsId, testPhone]);
     const contact = targetAcct
-      ? db.prepare('SELECT * FROM whatsapp_contacts WHERE account_id = ? AND phone_number = ?').get(targetAcct.id, testPhone)
-      : db.prepare('SELECT * FROM whatsapp_contacts WHERE phone_number = ? LIMIT 1').get(testPhone);
+      ? await queryOne('SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3', [wsId, targetAcct.id, testPhone])
+      : await queryOne('SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND phone_number = $2 LIMIT 1', [wsId, testPhone]);
 
     res.json({ success: true, result, contact, messages });
   } catch (err) {
@@ -760,18 +766,19 @@ router.post('/simulate', async (req, res) => {
   }
 });
 
-router.get('/settings', (req, res) => {
+router.get('/settings', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const settings = {
-      WHATSAPP_AUTO_REPLY_ENABLED: getSetting('WHATSAPP_AUTO_REPLY_ENABLED') || '1',
-      WHATSAPP_PHONE_NUMBER_ID: getSetting('WHATSAPP_PHONE_NUMBER_ID') || '',
-      WHATSAPP_ACCESS_TOKEN: getSetting('WHATSAPP_ACCESS_TOKEN') ? '••••••••••••••••' : '',
-      WHATSAPP_VERIFY_TOKEN: getSetting('WHATSAPP_VERIFY_TOKEN') || 'social_manager_wa_token',
-      WHATSAPP_HUMAN_HELP_NAME: getSetting('WHATSAPP_HUMAN_HELP_NAME') || '',
-      WHATSAPP_HUMAN_HELP_PHONE: getSetting('WHATSAPP_HUMAN_HELP_PHONE') || '',
-      WHATSAPP_HUMAN_HELP_EMAIL: getSetting('WHATSAPP_HUMAN_HELP_EMAIL') || '',
-      WHATSAPP_WELCOME_MESSAGE: getSetting('WHATSAPP_WELCOME_MESSAGE') || '',
-      WHATSAPP_KNOWLEDGE_BASE: getSetting('WHATSAPP_KNOWLEDGE_BASE') || ''
+      WHATSAPP_AUTO_REPLY_ENABLED: (await getSetting('WHATSAPP_AUTO_REPLY_ENABLED', wsId)) || '1',
+      WHATSAPP_PHONE_NUMBER_ID: (await getSetting('WHATSAPP_PHONE_NUMBER_ID', wsId)) || '',
+      WHATSAPP_ACCESS_TOKEN: (await getSetting('WHATSAPP_ACCESS_TOKEN', wsId)) ? '••••••••••••••••' : '',
+      WHATSAPP_VERIFY_TOKEN: (await getSetting('WHATSAPP_VERIFY_TOKEN', wsId)) || 'social_manager_wa_token',
+      WHATSAPP_HUMAN_HELP_NAME: (await getSetting('WHATSAPP_HUMAN_HELP_NAME', wsId)) || '',
+      WHATSAPP_HUMAN_HELP_PHONE: (await getSetting('WHATSAPP_HUMAN_HELP_PHONE', wsId)) || '',
+      WHATSAPP_HUMAN_HELP_EMAIL: (await getSetting('WHATSAPP_HUMAN_HELP_EMAIL', wsId)) || '',
+      WHATSAPP_WELCOME_MESSAGE: (await getSetting('WHATSAPP_WELCOME_MESSAGE', wsId)) || '',
+      WHATSAPP_KNOWLEDGE_BASE: (await getSetting('WHATSAPP_KNOWLEDGE_BASE', wsId)) || ''
     };
     res.json({ success: true, settings });
   } catch (err) {
@@ -779,21 +786,21 @@ router.get('/settings', (req, res) => {
   }
 });
 
-router.post('/settings', (req, res) => {
+router.post('/settings', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const settings = req.body || {};
     for (const [key, val] of Object.entries(settings)) {
       if (PROTECTED_SYSTEM_SETTINGS.has(key) || isMaskedPlaceholder(val)) continue;
-      setSetting(key, val);
+      await setSetting(key, val, wsId);
     }
-    logActivity('whatsapp', 'settings_update', 'success', 'Updated WhatsApp global settings');
+    await logActivity('whatsapp', 'settings_update', 'success', 'Updated WhatsApp global settings', wsId);
     res.json({ success: true, message: 'Settings saved successfully' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Legacy single-session QR aliases delegating to multi-session manager
 router.get('/web/status', (req, res) => {
   try {
     const accountId = req.query.accountId || 'wa_default';
@@ -823,7 +830,6 @@ router.post('/web/disconnect', async (req, res) => {
   }
 });
 
-// Mount extended capabilities: knowledge, templates, lists, segments, campaigns, scheduled, followups, workflows, flows, ecommerce, analytics
 router.use('/', require('./whatsappExtended'));
 
 module.exports = router;

@@ -1,27 +1,29 @@
 const BaseCallingProvider = require('./baseProvider');
 const { NormalizedCallStatus, buildUnifiedBusinessContext } = require('./types');
-const { db, getSetting, logActivity } = require('../../db');
+const { queryOne, execute, getSetting, logActivity } = require('../../db');
+const { getCurrentWorkspaceId } = require('../requestContext');
 const { formatPhoneNumber, isNumberSuppressed, addToDoNotContact } = require('../vapi');
+const { safeFetch } = require('../ssrfGuard');
 
 class OmniDimensionProvider extends BaseCallingProvider {
   constructor() {
     super('omnidimension', 'OmniDimension');
   }
 
-  getBaseUrl() {
-    return getSetting('OMNIDIMENSION_BASE_URL') || 'https://omnidim.io/api/v1';
+  async getBaseUrl(wsId = null) {
+    return (await getSetting('OMNIDIMENSION_BASE_URL', getCurrentWorkspaceId(wsId))) || 'https://omnidim.io/api/v1';
   }
 
-  getApiKey() {
-    return getSetting('OMNIDIMENSION_API_KEY') || process.env.OMNIDIMENSION_API_KEY || '';
+  async getApiKey(wsId = null) {
+    return (await getSetting('OMNIDIMENSION_API_KEY', getCurrentWorkspaceId(wsId))) || process.env.OMNIDIMENSION_API_KEY || '';
   }
 
-  getAgentId() {
-    return getSetting('OMNIDIMENSION_AGENT_ID') || '';
+  async getAgentId(wsId = null) {
+    return (await getSetting('OMNIDIMENSION_AGENT_ID', getCurrentWorkspaceId(wsId))) || '';
   }
 
-  getPhoneNumber() {
-    return getSetting('OMNIDIMENSION_PHONE_NUMBER') || '';
+  async getPhoneNumber(wsId = null) {
+    return (await getSetting('OMNIDIMENSION_PHONE_NUMBER', getCurrentWorkspaceId(wsId))) || '';
   }
 
   normalizeStatus(omniStatus) {
@@ -45,8 +47,9 @@ class OmniDimensionProvider extends BaseCallingProvider {
   }
 
   async validateConfig() {
-    const apiKey = this.getApiKey();
-    const agentId = this.getAgentId();
+    const apiKey = await this.getApiKey();
+    const agentId = await this.getAgentId();
+    const phoneNumber = await this.getPhoneNumber();
 
     const missing = [];
     if (!apiKey) missing.push('OMNIDIMENSION_API_KEY');
@@ -58,23 +61,23 @@ class OmniDimensionProvider extends BaseCallingProvider {
       details: {
         hasApiKey: Boolean(apiKey),
         hasAgentId: Boolean(agentId),
-        hasPhoneNumber: Boolean(this.getPhoneNumber()),
+        hasPhoneNumber: Boolean(phoneNumber),
         agentId: agentId || '',
-        phoneNumber: this.getPhoneNumber() || '',
+        phoneNumber: phoneNumber || '',
         assistantName: agentId ? `Agent (${agentId.slice(0, 8)}...)` : ''
       }
     };
   }
 
   async testConnection() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) {
       return { success: false, message: 'OmniDimension API Key is missing. Configure it in Provider Settings.' };
     }
 
     try {
-      const baseUrl = this.getBaseUrl();
-      const res = await fetch(`${baseUrl}/agents`, {
+      const baseUrl = (await this.getBaseUrl()).replace(/\/+$/, '');
+      const res = await safeFetch(`${baseUrl}/agents`, {
         headers: { 'Authorization': `Bearer ${apiKey}` }
       });
 
@@ -96,12 +99,12 @@ class OmniDimensionProvider extends BaseCallingProvider {
   }
 
   async listAssistants() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) return [];
 
     try {
-      const baseUrl = this.getBaseUrl();
-      const res = await fetch(`${baseUrl}/agents`, {
+      const baseUrl = (await this.getBaseUrl()).replace(/\/+$/, '');
+      const res = await safeFetch(`${baseUrl}/agents`, {
         headers: { 'Authorization': `Bearer ${apiKey}` }
       });
       if (!res.ok) return [];
@@ -121,7 +124,7 @@ class OmniDimensionProvider extends BaseCallingProvider {
   }
 
   async listPhoneNumbers() {
-    const configuredPhone = this.getPhoneNumber();
+    const configuredPhone = await this.getPhoneNumber();
     if (configuredPhone) {
       return [{
         id: configuredPhone,
@@ -135,9 +138,10 @@ class OmniDimensionProvider extends BaseCallingProvider {
   }
 
   async dispatchCall({ lead, campaign, customOpeningMessage, assistantId: overrideAgentId, fromNumber: overrideFromNumber }) {
-    const apiKey = this.getApiKey();
-    const agentId = overrideAgentId || this.getAgentId();
-    const fromNumber = overrideFromNumber || this.getPhoneNumber();
+    const wsId = getCurrentWorkspaceId(lead?.workspace_id || campaign?.workspace_id);
+    const apiKey = await this.getApiKey(wsId);
+    const agentId = overrideAgentId || (await this.getAgentId(wsId));
+    const fromNumber = overrideFromNumber || (await this.getPhoneNumber(wsId));
 
     if (!apiKey) {
       throw new Error('OmniDimension API Key is missing. Please configure it in Provider Settings.');
@@ -147,9 +151,9 @@ class OmniDimensionProvider extends BaseCallingProvider {
     }
 
     // 1. Consent and DND verification
-    const dndEntry = isNumberSuppressed(lead.phone_number);
+    const dndEntry = await isNumberSuppressed(lead.phone_number, wsId);
     if (dndEntry || lead.do_not_contact === 1) {
-      db.prepare("UPDATE calling_leads SET call_status = 'dnc' WHERE id = ?").run(lead.id);
+      await execute("UPDATE calling_leads SET call_status = 'dnc' WHERE id = $1 AND workspace_id = $2", [lead.id, wsId]);
       throw new Error(`Call blocked: Number ${lead.phone_number} is on the Do Not Contact list (${dndEntry?.reason || 'Opted out'}).`);
     }
 
@@ -157,7 +161,7 @@ class OmniDimensionProvider extends BaseCallingProvider {
     const cleanFrom = fromNumber ? formatPhoneNumber(fromNumber) : undefined;
 
     // 2. Build unified business context
-    const context = buildUnifiedBusinessContext(lead, customOpeningMessage || campaign?.call_script);
+    const context = await buildUnifiedBusinessContext(lead, customOpeningMessage || campaign?.call_script, wsId);
 
     const payload = {
       agent_id: isNaN(Number(agentId)) ? agentId : Number(agentId),
@@ -166,15 +170,15 @@ class OmniDimensionProvider extends BaseCallingProvider {
       prompt_variables: context.dynamicVariables
     };
 
-    const baseUrl = this.getBaseUrl();
-    const res = await fetch(`${baseUrl}/calls/dispatch`, {
+    const baseUrl = (await this.getBaseUrl(wsId)).replace(/\/+$/, '');
+    const res = await safeFetch(`${baseUrl}/calls/dispatch`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload)
-    });
+    }, { workspaceId: wsId });
 
     const resJson = await res.json();
     if (!res.ok) {
@@ -195,12 +199,12 @@ class OmniDimensionProvider extends BaseCallingProvider {
   }
 
   async syncCallDetails(callId) {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey || !callId) return null;
 
     try {
-      const baseUrl = this.getBaseUrl();
-      const res = await fetch(`${baseUrl}/calls/${callId}`, {
+      const baseUrl = (await this.getBaseUrl()).replace(/\/+$/, '');
+      const res = await safeFetch(`${baseUrl}/calls/${callId}`, {
         headers: { 'Authorization': `Bearer ${apiKey}` }
       });
       if (!res.ok) return null;
@@ -232,8 +236,8 @@ class OmniDimensionProvider extends BaseCallingProvider {
         if (lower.includes('do not call') || lower.includes('stop calling')) {
           leadStatus = 'dnc';
           outcomeText = 'Customer requested Do Not Contact.';
-          const lead = db.prepare('SELECT phone_number FROM calling_leads WHERE external_call_id = ?').get(callId);
-          if (lead) addToDoNotContact(lead.phone_number, 'Customer opt-out via OmniDimension', 'omnidimension');
+          const lead = await queryOne('SELECT workspace_id, phone_number FROM calling_leads WHERE external_call_id = $1', [callId]);
+          if (lead) await addToDoNotContact(lead.phone_number, 'Customer opt-out via OmniDimension', 'omnidimension', lead.workspace_id);
         } else if (lower.includes('interested') || lower.includes('trial lesson')) {
           leadStatus = 'interested';
           outcomeText = 'Interested in services.';
@@ -264,15 +268,19 @@ class OmniDimensionProvider extends BaseCallingProvider {
   }
 
   async endCall(callId) {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey || !callId) return false;
 
     try {
-      const baseUrl = this.getBaseUrl();
-      const res = await fetch(`${baseUrl}/calls/${callId}/terminate`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${apiKey}` }
-      });
+      const baseUrl = (await this.getBaseUrl()).replace(/\/+$/, '');
+      const res = await safeFetch(
+        `${baseUrl}/calls/${callId}/terminate`,
+        {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${apiKey}` }
+        },
+        { workspaceId: this.workspaceId || null, timeoutMs: 15000 }
+      );
       return res.ok;
     } catch (err) {
       console.error(`OmniDimension endCall error for ${callId}:`, err.message);

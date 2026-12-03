@@ -1,4 +1,6 @@
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const { queryOne, execute, getSetting, logActivity } = require('../db');
+const { getCurrentWorkspaceId } = require('./requestContext');
+const { QUEUES, enqueueJob } = require('../jobs/boss');
 
 const VAPI_BASE_URL = 'https://api.vapi.ai';
 
@@ -47,32 +49,36 @@ function formatPhoneNumber(phone) {
 /**
  * Check if a phone number is on the Do Not Contact list
  */
-function isNumberSuppressed(phoneNumber) {
+async function isNumberSuppressed(phoneNumber, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
   const formatted = formatPhoneNumber(phoneNumber);
-  const row = db.prepare('SELECT id, reason FROM do_not_contact WHERE phone_number = ?').get(formatted);
+  const row = await queryOne('SELECT id, reason FROM do_not_contact WHERE workspace_id = $1 AND phone_number = $2', [wsId, formatted]);
   return row || null;
 }
 
 /**
  * Add a phone number to the Do Not Contact list
  */
-function addToDoNotContact(phoneNumber, reason = 'Customer requested opt-out during call', source = 'call_optout') {
+async function addToDoNotContact(phoneNumber, reason = 'Customer requested opt-out during call', source = 'call_optout', workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
   const formatted = formatPhoneNumber(phoneNumber);
   try {
-    db.prepare(`
-      INSERT INTO do_not_contact (phone_number, reason, source)
-      VALUES (?, ?, ?)
-      ON CONFLICT(phone_number) DO UPDATE SET reason = excluded.reason, source = excluded.source
-    `).run(formatted, reason, source);
+    await execute(
+      `INSERT INTO do_not_contact (workspace_id, phone_number, reason, source)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (workspace_id, phone_number) DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source`,
+      [wsId, formatted, reason, source]
+    );
 
     // Also mark in calling_leads
-    db.prepare(`
-      UPDATE calling_leads 
-      SET do_not_contact = 1, call_status = 'dnc'
-      WHERE phone_number = ? OR phone_number LIKE ?
-    `).run(formatted, `%${formatted.slice(-10)}`);
+    await execute(
+      `UPDATE calling_leads
+       SET do_not_contact = 1, call_status = 'dnc', updated_at = NOW()
+       WHERE workspace_id = $1 AND (phone_number = $2 OR phone_number LIKE $3)`,
+      [wsId, formatted, `%${formatted.slice(-10)}`]
+    );
 
-    logActivity('calling', 'dnc_added', 'success', `Added ${formatted} to Do Not Contact list (${reason})`);
+    await logActivity('calling', 'dnc_added', 'success', `Added ${formatted} to Do Not Contact list (${reason})`, wsId);
   } catch (err) {
     console.error('Failed to add to DNC:', err.message);
   }
@@ -81,22 +87,23 @@ function addToDoNotContact(phoneNumber, reason = 'Customer requested opt-out dur
 /**
  * Build dynamic assistant prompt & variables combining all user business settings
  */
-function buildAssistantOverrides(lead, campaign) {
-  const companyName = getSetting('CALLING_COMPANY_NAME') || 'Sneharmony Music Academy';
-  const callerName = getSetting('CALLING_AGENT_NAME') || 'Aria';
-  const businessDesc = getSetting('CALLING_BUSINESS_DESCRIPTION') || '';
-  const productDetails = getSetting('CALLING_PRODUCT_DETAILS') || '';
-  const pricing = getSetting('CALLING_PRICING') || '';
-  const offers = getSetting('CALLING_OFFERS') || '';
-  const eligibility = getSetting('CALLING_ELIGIBILITY') || '';
-  const faqs = getSetting('CALLING_FAQS') || '';
-  const salesObjectives = getSetting('CALLING_SALES_OBJECTIVES') || '';
-  const qualQuestions = getSetting('CALLING_QUALIFICATION_QUESTIONS') || '';
-  const objections = getSetting('CALLING_OBJECTION_HANDLING') || '';
-  const handoff = getSetting('CALLING_HUMAN_HANDOFF_CONTACT') || '';
-  const closingMsg = getSetting('CALLING_CLOSING_MESSAGE') || '';
+async function buildAssistantOverrides(lead, campaign, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId || lead?.workspace_id || campaign?.workspace_id);
+  const companyName = (await getSetting('CALLING_COMPANY_NAME', wsId)) || 'Sneharmony Music Academy';
+  const callerName = (await getSetting('CALLING_AGENT_NAME', wsId)) || 'Aria';
+  const businessDesc = (await getSetting('CALLING_BUSINESS_DESCRIPTION', wsId)) || '';
+  const productDetails = (await getSetting('CALLING_PRODUCT_DETAILS', wsId)) || '';
+  const pricing = (await getSetting('CALLING_PRICING', wsId)) || '';
+  const offers = (await getSetting('CALLING_OFFERS', wsId)) || '';
+  const eligibility = (await getSetting('CALLING_ELIGIBILITY', wsId)) || '';
+  const faqs = (await getSetting('CALLING_FAQS', wsId)) || '';
+  const salesObjectives = (await getSetting('CALLING_SALES_OBJECTIVES', wsId)) || '';
+  const qualQuestions = (await getSetting('CALLING_QUALIFICATION_QUESTIONS', wsId)) || '';
+  const objections = (await getSetting('CALLING_OBJECTION_HANDLING', wsId)) || '';
+  const handoff = (await getSetting('CALLING_HUMAN_HANDOFF_CONTACT', wsId)) || '';
+  const closingMsg = (await getSetting('CALLING_CLOSING_MESSAGE', wsId)) || '';
 
-  const rawScript = campaign?.call_script || getSetting('CALLING_DEFAULT_SCRIPT') || `Hello {name}! This is Aria calling on behalf of ${companyName}.`;
+  const rawScript = campaign?.call_script || (await getSetting('CALLING_DEFAULT_SCRIPT', wsId)) || `Hello {name}! This is Aria calling on behalf of ${companyName}.`;
   
   const greeting = rawScript
     .replace(/\{name\}/gi, lead.name || 'there')
@@ -181,11 +188,12 @@ IMPORTANT CONVERSATION RULES:
 /**
  * Run comprehensive diagnostics on the Vapi account, credentials, phone numbers, and assistants
  */
-async function diagnoseVapi() {
-  const apiKey = getSetting('VAPI_API_KEY') || process.env.VAPI_API_KEY || '';
-  const selectedPhoneNumberId = getSetting('VAPI_PHONE_NUMBER_ID') || '';
-  const selectedAssistantId = getSetting('VAPI_ASSISTANT_ID') || '';
-  const callingMode = getSetting('CALLING_MODE') || 'live';
+async function diagnoseVapi(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const apiKey = (await getSetting('VAPI_API_KEY', wsId)) || process.env.VAPI_API_KEY || '';
+  const selectedPhoneNumberId = (await getSetting('VAPI_PHONE_NUMBER_ID', wsId)) || '';
+  const selectedAssistantId = (await getSetting('VAPI_ASSISTANT_ID', wsId)) || '';
+  const callingMode = (await getSetting('CALLING_MODE', wsId)) || 'live';
 
   const result = {
     timestamp: new Date().toISOString(),
@@ -352,25 +360,26 @@ async function diagnoseVapi() {
 /**
  * Dispatch a live outbound AI phone call to a single lead
  */
-async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) {
-  const apiKey = getSetting('VAPI_API_KEY') || process.env.VAPI_API_KEY;
-  const phoneNumberId = getSetting('VAPI_PHONE_NUMBER_ID');
-  const assistantId = getSetting('VAPI_ASSISTANT_ID');
-  const callingMode = getSetting('CALLING_MODE') || 'live';
+async function dispatchVapiCall({ leadId, customOpeningMessage, customScript, workspaceId = null }) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const apiKey = (await getSetting('VAPI_API_KEY', wsId)) || process.env.VAPI_API_KEY;
+  const phoneNumberId = await getSetting('VAPI_PHONE_NUMBER_ID', wsId);
+  const assistantId = await getSetting('VAPI_ASSISTANT_ID', wsId);
+  const callingMode = (await getSetting('CALLING_MODE', wsId)) || 'live';
 
   if (!apiKey) {
     throw new Error('Vapi API Key is missing. Configure it in Agent Settings.');
   }
 
-  const lead = db.prepare('SELECT * FROM calling_leads WHERE id = ?').get(leadId);
+  const lead = await queryOne('SELECT * FROM calling_leads WHERE id = $1 AND workspace_id = $2', [leadId, wsId]);
   if (!lead) {
     throw new Error(`Lead #${leadId} not found in database.`);
   }
 
   // 1. Consent and DND verification
-  const dndEntry = isNumberSuppressed(lead.phone_number);
+  const dndEntry = await isNumberSuppressed(lead.phone_number, wsId);
   if (dndEntry || lead.do_not_contact === 1) {
-    db.prepare("UPDATE calling_leads SET call_status = 'dnc' WHERE id = ?").run(leadId);
+    await execute("UPDATE calling_leads SET call_status = 'dnc', updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [leadId, wsId]);
     throw new Error(`Call blocked: Number ${lead.phone_number} is on the Do Not Contact list (${dndEntry?.reason || 'Opted out'}).`);
   }
 
@@ -382,12 +391,12 @@ async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) 
   // 3. Format destination number
   const e164Phone = formatPhoneNumber(lead.phone_number);
   if (!e164Phone || e164Phone.length < 10) {
-    db.prepare("UPDATE calling_leads SET call_status = 'failed', last_call_outcome = 'Invalid phone number' WHERE id = ?").run(leadId);
+    await execute("UPDATE calling_leads SET call_status = 'failed', last_call_outcome = 'Invalid phone number', updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [leadId, wsId]);
     throw new Error(`Invalid destination phone number: ${lead.phone_number}. Must be in valid telephone format.`);
   }
 
-  const campaign = lead.campaign_id ? db.prepare('SELECT * FROM calling_campaigns WHERE id = ?').get(lead.campaign_id) : null;
-  const overrides = buildAssistantOverrides(lead, campaign);
+  const campaign = lead.campaign_id ? await queryOne('SELECT * FROM calling_campaigns WHERE id = $1 AND workspace_id = $2', [lead.campaign_id, wsId]) : null;
+  const overrides = await buildAssistantOverrides(lead, campaign, wsId);
 
   if (customOpeningMessage && customOpeningMessage.trim()) {
     overrides.firstMessage = customOpeningMessage.trim();
@@ -407,7 +416,7 @@ async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) 
   // If no assistant ID is chosen on Vapi, provide full assistant specification
   if (!assistantId) {
     payload.assistant = {
-      name: getSetting('CALLING_AGENT_NAME') || 'Aria',
+      name: (await getSetting('CALLING_AGENT_NAME', wsId)) || 'Aria',
       firstMessage: overrides.firstMessage,
       model: overrides.model,
       voice: {
@@ -419,14 +428,15 @@ async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) 
   }
 
   // Mark status as 'calling' in DB before network call
-  db.prepare(`
-    UPDATE calling_leads 
-    SET call_status = 'calling',
-        call_attempts = call_attempts + 1,
-        last_called_at = CURRENT_TIMESTAMP,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(leadId);
+  await execute(
+    `UPDATE calling_leads
+     SET call_status = 'calling',
+         call_attempts = call_attempts + 1,
+         last_called_at = NOW(),
+         updated_at = NOW()
+     WHERE id = $1 AND workspace_id = $2`,
+    [leadId, wsId]
+  );
 
   let vapiRes;
   let resJson;
@@ -443,34 +453,37 @@ async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) 
 
     resJson = await vapiRes.json();
   } catch (netErr) {
-    db.prepare(`
-      UPDATE calling_leads 
-      SET call_status = 'failed', 
-          last_call_outcome = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(`Network dispatch failure: ${netErr.message}`, leadId);
+    await execute(
+      `UPDATE calling_leads
+       SET call_status = 'failed',
+           last_call_outcome = $1,
+           updated_at = NOW()
+       WHERE id = $2 AND workspace_id = $3`,
+      [`Network dispatch failure: ${netErr.message}`, leadId, wsId]
+    );
 
     throw new Error(`Failed to reach Vapi API: ${netErr.message}`);
   }
 
   if (!vapiRes.ok) {
     const errorMsg = resJson.message || resJson.error || 'Vapi call dispatch rejected';
-    db.prepare(`
-      UPDATE calling_leads 
-      SET call_status = 'failed', 
-          last_call_outcome = ?,
-          end_reason = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(errorMsg, 'dispatch_rejected', leadId);
+    await execute(
+      `UPDATE calling_leads
+       SET call_status = 'failed',
+           last_call_outcome = $1,
+           end_reason = $2,
+           updated_at = NOW()
+       WHERE id = $3 AND workspace_id = $4`,
+      [errorMsg, 'dispatch_rejected', leadId, wsId]
+    );
 
     // Also record failed attempt in call_logs
     const logId = `call_err_${Date.now()}`;
-    db.prepare(`
-      INSERT INTO call_logs (id, lead_id, phone_number, lead_name, direction, status, transcript, outcome, end_reason)
-      VALUES (?, ?, ?, ?, 'outbound', 'failed', ?, ?, ?)
-    `).run(logId, leadId, e164Phone, lead.name, `[Vapi Dispatch Error]: ${errorMsg}`, errorMsg, 'dispatch_rejected');
+    await execute(
+      `INSERT INTO call_logs (id, workspace_id, lead_id, phone_number, lead_name, direction, status, transcript, outcome, end_reason, provider)
+       VALUES ($1, $2, $3, $4, $5, 'outbound', 'failed', $6, $7, $8, 'vapi')`,
+      [logId, wsId, leadId, e164Phone, lead.name, `[Vapi Dispatch Error]: ${errorMsg}`, errorMsg, 'dispatch_rejected']
+    );
 
     throw new Error(`Vapi Outbound Call Error: ${errorMsg}`);
   }
@@ -479,37 +492,41 @@ async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) 
   const initialStatus = resJson.status || 'queued';
 
   // Store external call ID
-  db.prepare(`
-    UPDATE calling_leads 
-    SET external_call_id = ?,
-        call_status = 'calling',
-        last_call_outcome = 'Outbound call initiated via Vapi',
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(callId, leadId);
+  await execute(
+    `UPDATE calling_leads
+     SET external_call_id = $1,
+         call_status = 'calling',
+         last_call_outcome = 'Outbound call initiated via Vapi',
+         updated_at = NOW()
+     WHERE id = $2 AND workspace_id = $3`,
+    [callId, leadId, wsId]
+  );
 
   // Create initial record in call_logs
   const logId = `call_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  db.prepare(`
-    INSERT INTO call_logs (id, lead_id, phone_number, lead_name, direction, status, transcript, outcome, external_call_id, campaign_id)
-    VALUES (?, ?, ?, ?, 'outbound', 'calling', ?, 'Real-time AI voice call dispatched', ?, ?)
-  `).run(
-    logId,
-    leadId,
-    e164Phone,
-    lead.name,
-    `[Vapi Outbound AI]: Dialing ${e164Phone} via Vapi...`,
-    callId,
-    lead.campaign_id || null
+  await execute(
+    `INSERT INTO call_logs (id, workspace_id, lead_id, phone_number, lead_name, direction, status, transcript, outcome, external_call_id, campaign_id, provider)
+     VALUES ($1, $2, $3, $4, $5, 'outbound', 'calling', $6, 'Real-time AI voice call dispatched', $7, $8, 'vapi')`,
+    [
+      logId,
+      wsId,
+      leadId,
+      e164Phone,
+      lead.name,
+      `[Vapi Outbound AI]: Dialing ${e164Phone} via Vapi...`,
+      callId,
+      lead.campaign_id || null
+    ]
   );
 
-  logActivity('calling', 'vapi_call_dispatched', 'success', `Dispatched Vapi call to ${lead.name} (${e164Phone}) [Call ID: ${callId}]`);
+  await logActivity('calling', 'vapi_call_dispatched', 'success', `Dispatched Vapi call to ${lead.name} (${e164Phone}) [Call ID: ${callId}]`, wsId);
 
-  // Asynchronous quick verification after 3 seconds:
-  // Catches immediate rejections (like international number blocks) so the UI doesn't spin endlessly
-  setTimeout(() => {
-    syncCallDetails(callId).catch(() => {});
-  }, 3500);
+  // Enqueue durable post-dispatch verification instead of setTimeout
+  enqueueJob(
+    QUEUES.CALLING_CAMPAIGN,
+    { type: 'calling_sync_call', callId, workspaceId: wsId },
+    { startAfter: 4, singletonKey: `calling_sync_${callId}` }
+  ).catch(() => {});
 
   return {
     success: true,
@@ -524,9 +541,10 @@ async function dispatchVapiCall({ leadId, customOpeningMessage, customScript }) 
 /**
  * Sync live call results, transcript, duration, and analysis directly from Vapi REST API
  */
-async function syncCallDetails(callId) {
+async function syncCallDetails(callId, workspaceId = null) {
   if (!callId) return null;
-  const apiKey = getSetting('VAPI_API_KEY') || process.env.VAPI_API_KEY;
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const apiKey = (await getSetting('VAPI_API_KEY', wsId)) || process.env.VAPI_API_KEY;
   if (!apiKey) return null;
 
   try {
@@ -567,9 +585,9 @@ async function syncCallDetails(callId) {
       if (lower.includes('do not call') || lower.includes('stop calling') || lower.includes('remove my number') || lower.includes('not interested at all')) {
         leadStatus = 'dnc';
         outcomeText = 'Customer requested Do Not Contact. Suppressed from future calls.';
-        const lead = db.prepare('SELECT phone_number FROM calling_leads WHERE external_call_id = ?').get(callId);
+        const lead = await queryOne('SELECT workspace_id, phone_number FROM calling_leads WHERE external_call_id = $1', [callId]);
         if (lead) {
-          addToDoNotContact(lead.phone_number, 'Customer opt-out during call', 'vapi_call');
+          await addToDoNotContact(lead.phone_number, 'Customer opt-out during call', 'vapi_call', lead.workspace_id);
         }
       } else if (lower.includes('interested') || lower.includes('send brochure') || lower.includes('whatsapp details') || lower.includes('trial lesson') || lower.includes('sign up')) {
         leadStatus = 'interested';
@@ -577,16 +595,15 @@ async function syncCallDetails(callId) {
       } else if (lower.includes('call back') || lower.includes('callback') || lower.includes('busy right now') || lower.includes('driving') || lower.includes('tomorrow')) {
         leadStatus = 'needs_follow_up';
         outcomeText = 'Customer requested callback.';
-        // Auto-schedule callback 24 hours later if none set
         const d = new Date();
         d.setHours(d.getHours() + 24);
-        const fDate = d.toISOString().slice(0, 19).replace('T', ' ');
-        db.prepare(`
-          UPDATE calling_leads 
-          SET follow_up_date = COALESCE(follow_up_date, ?),
-              follow_up_notes = COALESCE(follow_up_notes, 'Customer requested callback during call.')
-          WHERE external_call_id = ?
-        `).run(fDate, callId);
+        await execute(
+          `UPDATE calling_leads
+           SET follow_up_date = COALESCE(follow_up_date, $1),
+               follow_up_notes = COALESCE(follow_up_notes, 'Customer requested callback during call.')
+           WHERE external_call_id = $2`,
+          [d.toISOString(), callId]
+        );
       } else if (lower.includes('not interested')) {
         leadStatus = 'not_interested';
         outcomeText = 'Not interested in current offer.';
@@ -597,43 +614,46 @@ async function syncCallDetails(callId) {
     }
 
     // Update calling_leads
-    db.prepare(`
-      UPDATE calling_leads 
-      SET call_status = ?,
-          call_duration = ?,
-          call_transcript = COALESCE(?, call_transcript),
-          recording_url = COALESCE(?, recording_url),
-          last_call_outcome = ?,
-          end_reason = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE external_call_id = ?
-    `).run(leadStatus, duration, transcript || null, recordingUrl || null, outcomeText, endedReason, callId);
+    await execute(
+      `UPDATE calling_leads
+       SET call_status = $1,
+           call_duration = $2,
+           call_transcript = COALESCE($3, call_transcript),
+           recording_url = COALESCE($4, recording_url),
+           last_call_outcome = $5,
+           end_reason = $6,
+           updated_at = NOW()
+       WHERE external_call_id = $7`,
+      [leadStatus, duration, transcript || null, recordingUrl || null, outcomeText, endedReason, callId]
+    );
 
     // Update call_logs
-    db.prepare(`
-      UPDATE call_logs 
-      SET status = ?,
-          duration = ?,
-          transcript = COALESCE(?, transcript),
-          outcome = ?,
-          recording_url = COALESCE(?, recording_url),
-          end_reason = ?,
-          ai_summary = ?,
-          cost = ?
-      WHERE external_call_id = ?
-    `).run(leadStatus, duration, transcript || null, outcomeText, recordingUrl || null, endedReason, summary || null, cost, callId);
+    await execute(
+      `UPDATE call_logs
+       SET status = $1,
+           duration = $2,
+           transcript = COALESCE($3, transcript),
+           outcome = $4,
+           recording_url = COALESCE($5, recording_url),
+           end_reason = $6,
+           ai_summary = $7,
+           cost = $8
+       WHERE external_call_id = $9`,
+      [leadStatus, duration, transcript || null, outcomeText, recordingUrl || null, endedReason, summary || null, cost, callId]
+    );
 
     // Update campaign counts
-    const lead = db.prepare('SELECT campaign_id FROM calling_leads WHERE external_call_id = ?').get(callId);
+    const lead = await queryOne('SELECT campaign_id FROM calling_leads WHERE external_call_id = $1', [callId]);
     if (lead?.campaign_id) {
-      db.prepare(`
-        UPDATE calling_campaigns 
-        SET completed_calls = (SELECT COUNT(*) FROM calling_leads WHERE campaign_id = ? AND call_status NOT IN ('pending', 'queued', 'calling')),
-            interested_count = (SELECT COUNT(*) FROM calling_leads WHERE campaign_id = ? AND call_status = 'interested'),
-            failed_count = (SELECT COUNT(*) FROM calling_leads WHERE campaign_id = ? AND call_status IN ('failed', 'dnc')),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(lead.campaign_id, lead.campaign_id, lead.campaign_id, lead.campaign_id);
+      await execute(
+        `UPDATE calling_campaigns
+         SET completed_calls = (SELECT COUNT(*)::int FROM calling_leads WHERE campaign_id = $1 AND call_status NOT IN ('pending', 'queued', 'calling')),
+             interested_count = (SELECT COUNT(*)::int FROM calling_leads WHERE campaign_id = $1 AND call_status = 'interested'),
+             failed_count = (SELECT COUNT(*)::int FROM calling_leads WHERE campaign_id = $1 AND call_status IN ('failed', 'dnc')),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [lead.campaign_id]
+      );
     }
 
     return {
@@ -656,8 +676,9 @@ async function syncCallDetails(callId) {
 /**
  * End an ongoing live call on Vapi
  */
-async function endVapiCall(callId) {
-  const apiKey = getSetting('VAPI_API_KEY') || process.env.VAPI_API_KEY;
+async function endVapiCall(callId, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const apiKey = (await getSetting('VAPI_API_KEY', wsId)) || process.env.VAPI_API_KEY;
   if (!apiKey || !callId) return false;
 
   try {
@@ -665,19 +686,21 @@ async function endVapiCall(callId) {
       method: 'DELETE',
       headers: { 'Authorization': `Bearer ${apiKey}` }
     });
-    const data = await res.json().catch(() => ({}));
+    await res.json().catch(() => ({}));
 
-    db.prepare(`
-      UPDATE calling_leads 
-      SET call_status = 'completed', last_call_outcome = 'Manually terminated by agent' 
-      WHERE external_call_id = ?
-    `).run(callId);
+    await execute(
+      `UPDATE calling_leads
+       SET call_status = 'completed', last_call_outcome = 'Manually terminated by agent', updated_at = NOW()
+       WHERE external_call_id = $1`,
+      [callId]
+    );
 
-    db.prepare(`
-      UPDATE call_logs 
-      SET status = 'completed', outcome = 'Manually terminated by agent', end_reason = 'agent_manual_hangup' 
-      WHERE external_call_id = ?
-    `).run(callId);
+    await execute(
+      `UPDATE call_logs
+       SET status = 'completed', outcome = 'Manually terminated by agent', end_reason = 'agent_manual_hangup'
+       WHERE external_call_id = $1`,
+      [callId]
+    );
 
     return true;
   } catch (err) {
