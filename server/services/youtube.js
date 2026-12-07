@@ -8,8 +8,8 @@ const { getSetting } = require('../db');
  */
 
 // Generate OAuth URL for Google YouTube login
-async function getYouTubeAuthUrl(redirectUri, state) {
-  const clientId = await getSetting('GOOGLE_CLIENT_ID');
+async function getYouTubeAuthUrl(redirectUri, state, workspaceId = null) {
+  const clientId = await getSetting('GOOGLE_CLIENT_ID', workspaceId);
   if (!clientId) {
     throw new Error('GOOGLE_CLIENT_ID is not configured in Settings');
   }
@@ -36,9 +36,9 @@ async function getYouTubeAuthUrl(redirectUri, state) {
 }
 
 // Exchange authorization code for tokens
-async function exchangeYouTubeCode(code, redirectUri) {
-  const clientId = await getSetting('GOOGLE_CLIENT_ID');
-  const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET');
+async function exchangeYouTubeCode(code, redirectUri, workspaceId = null) {
+  const clientId = await getSetting('GOOGLE_CLIENT_ID', workspaceId);
+  const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET', workspaceId);
 
   if (!clientId || !clientSecret) {
     throw new Error('Google Client ID and Client Secret must be configured');

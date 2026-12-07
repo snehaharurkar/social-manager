@@ -351,13 +351,13 @@ describe('Phase 3 Comprehensive Evaluation (55+ Scenarios) & E2E AI Training Acc
     expect(blindRetry.ok).toBe(false);
     expect(blindRetry.status).toBe('delivery_unconfirmed');
 
-    // (21) AI runtime error escalates safely rather than replying with garbage
+    // (21) AI runtime errors remain visibly failed and never produce a synthetic reply
     mswServer.use(
       http.post('https://api.openai.com/v1/chat/completions', () =>
         HttpResponse.json({ error: { message: 'Service overloaded' } }, { status: 503 })
       )
     );
-    const aiDown = await ingestAndProcessComment({
+    await expect(ingestAndProcessComment({
       workspaceId: defaultWsId,
       channel: channelObj,
       autoExecute: false,
@@ -369,8 +369,19 @@ describe('Phase 3 Comprehensive Evaluation (55+ Scenarios) & E2E AI Training Acc
         authorName: 'AI Down User',
         commentText: 'Tell me about weekend clinics'
       }
-    });
-    expect(aiDown.socialComment.status).toBe('escalated');
+    })).rejects.toMatchObject({ statusCode: 502, code: 'COMMENT_ANALYSIS_UNAVAILABLE' });
+    const failedAnalysisComment = await queryOne(
+      'SELECT status FROM social_comments WHERE workspace_id = $1 AND platform = $2 AND platform_comment_id = $3',
+      [defaultWsId, 'facebook', 'fb_ai_down_1']
+    );
+    expect(failedAnalysisComment.status).toBe('failed');
+    expect(await queryOne(
+      `SELECT id FROM comment_reply_drafts
+       WHERE workspace_id = $1 AND social_comment_id = (
+         SELECT id FROM social_comments WHERE workspace_id = $1 AND platform_comment_id = $2
+       ) LIMIT 1`,
+      [defaultWsId, 'fb_ai_down_1']
+    )).toBeNull();
 
     // (22) pg-boss worker handler (`handleCommentEngagementJob`) processes queued webhook comment cleanly
     mswServer.use(

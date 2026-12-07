@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Download,
   Filter,
@@ -6,15 +6,24 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Send,
   ShieldOff,
   Trash2,
   Upload,
   UserPlus
 } from 'lucide-react';
 import { api, getApiBase } from '../../api';
-import type { EmailContact } from '../../types';
+import type { EmailAccount, EmailContact } from '../../types';
+import {
+  eligibleContactRecipients,
+  normalizeRecipientEmail,
+  pruneContactSelection,
+  setContactSelection
+} from './recipientSelection';
+import { BulkEmailComposerModal } from './BulkEmailComposerModal';
 
 interface EmailContactsTabProps {
+  accounts: EmailAccount[];
   contacts: EmailContact[];
   lists: any[];
   segments: any[];
@@ -24,6 +33,7 @@ interface EmailContactsTabProps {
 }
 
 export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
+  accounts,
   contacts,
   lists,
   segments,
@@ -36,6 +46,8 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
   const [segmentFilter, setSegmentFilter] = useState('all');
   const [filteredContacts, setFilteredContacts] = useState<EmailContact[]>(contacts);
   const [suppressions, setSuppressions] = useState<any[]>([]);
+  const [selectedContactIds, setSelectedContactIds] = useState<Set<number>>(new Set());
+  const [bulkComposerOpen, setBulkComposerOpen] = useState(false);
   const [newListName, setNewListName] = useState('');
   const [showImportModal, setShowImportModal] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -83,8 +95,33 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
   };
 
   useEffect(() => {
-    loadFiltered();
-  }, [contacts, listFilter, segmentFilter]);
+    const timer = window.setTimeout(() => loadFiltered(), 200);
+    return () => window.clearTimeout(timer);
+  }, [contacts, listFilter, segmentFilter, search]);
+
+  const suppressedEmails = useMemo(
+    () => new Set(suppressions.map((item) => normalizeRecipientEmail(item.email || ''))),
+    [suppressions]
+  );
+  const eligibleFilteredContacts = useMemo(
+    () => eligibleContactRecipients(filteredContacts, suppressedEmails),
+    [filteredContacts, suppressedEmails]
+  );
+  const eligibleFilteredIds = useMemo(
+    () => new Set(eligibleFilteredContacts.map((contact) => contact.id)),
+    [eligibleFilteredContacts]
+  );
+  const selectedRecipients = useMemo(
+    () => eligibleContactRecipients(contacts.filter((contact) => selectedContactIds.has(contact.id)), suppressedEmails),
+    [contacts, selectedContactIds, suppressedEmails]
+  );
+  const excludedFilteredCount = Math.max(0, filteredContacts.length - eligibleFilteredContacts.length);
+  const allFilteredEligibleSelected = eligibleFilteredContacts.length > 0
+    && eligibleFilteredContacts.every((contact) => selectedContactIds.has(contact.id));
+
+  useEffect(() => {
+    setSelectedContactIds((current) => pruneContactSelection(current, contacts, suppressedEmails));
+  }, [contacts, suppressedEmails]);
 
   const handleSaveContact = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,8 +195,8 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
             <input
               value={search}
               onChange={e => setSearch(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && loadFiltered()}
               placeholder="Search email, name, company, tag..."
+              aria-label="Search contacts"
               className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 outline-none w-56"
             />
           </div>
@@ -211,12 +248,70 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs">
+        <p className="text-slate-600">
+          <strong className="text-emerald-700">{eligibleFilteredContacts.length} eligible</strong>
+          <span className="mx-1.5">·</span>
+          <strong className="text-rose-700">{excludedFilteredCount} excluded</strong>
+          <span className="ml-1">in the current filtered view</span>
+        </p>
+        <span className="text-slate-500">{filteredContacts.length} contacts shown</span>
+      </div>
+
+      {selectedContactIds.size > 0 && (
+        <div role="toolbar" aria-label="Bulk contact actions" className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-indigo-50 p-3">
+          <div className="font-semibold text-indigo-900">
+            {selectedContactIds.size} eligible contact(s) selected
+            {selectedContactIds.size > eligibleFilteredContacts.length && (
+              <span className="ml-1 font-normal text-indigo-700">({selectedContactIds.size - eligibleFilteredContacts.filter((contact) => selectedContactIds.has(contact.id)).length} selected outside this filter)</span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedContactIds(new Set())}
+              className="rounded-lg border border-indigo-200 bg-white px-3 py-1.5 font-semibold text-indigo-800 hover:bg-indigo-100"
+            >
+              Deselect All
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!selectedRecipients.length) {
+                  onNotify('err', 'No eligible selected recipients remain. Refresh contacts and select subscribed addresses.');
+                  return;
+                }
+                setBulkComposerOpen(true);
+              }}
+              className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 font-bold text-white hover:bg-indigo-700"
+            >
+              <Send className="h-3.5 w-3.5" /> Send Bulk Email
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Contacts Table */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase text-slate-500">
               <tr>
+                <th className="py-2.5 px-3">
+                  <label className="flex items-center gap-2 normal-case">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all eligible contacts in current view"
+                      checked={allFilteredEligibleSelected}
+                      disabled={eligibleFilteredContacts.length === 0}
+                      onChange={(event) => setSelectedContactIds((current) =>
+                        setContactSelection(current, eligibleFilteredContacts, event.target.checked)
+                      )}
+                      className="h-3.5 w-3.5 accent-indigo-600"
+                    />
+                    <span>Select all</span>
+                  </label>
+                </th>
                 <th className="py-2.5 px-4">Contact</th>
                 <th className="py-2.5 px-3">Company / Source</th>
                 <th className="py-2.5 px-3">Lead Status</th>
@@ -229,11 +324,23 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
             <tbody className="divide-y divide-slate-100">
               {filteredContacts.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-400">No contacts found. Add contacts or import a CSV/Excel file.</td>
+                  <td colSpan={8} className="py-10 text-center text-slate-400">No contacts found. Add contacts or import a CSV/Excel file.</td>
                 </tr>
               ) : (
                 filteredContacts.map(c => (
                   <tr key={c.id} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 px-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select contact ${c.email}`}
+                        checked={selectedContactIds.has(c.id)}
+                        disabled={!eligibleFilteredIds.has(c.id)}
+                        onChange={(event) => setSelectedContactIds((current) =>
+                          setContactSelection(current, [c], event.target.checked)
+                        )}
+                        className="h-3.5 w-3.5 accent-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      />
+                    </td>
                     <td className="py-2.5 px-4">
                       <div className="font-bold text-slate-900">{c.name || c.email}</div>
                       <div className="text-[11px] text-slate-500 font-mono">{c.email}</div>
@@ -292,8 +399,13 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
                       {c.consent_status === 'subscribed' && (
                         <button
                           onClick={async () => {
-                            await api.addEmailSuppression(c.email, 'manual');
-                            onRefresh();
+                            try {
+                              await api.addEmailSuppression(c.email, 'manual');
+                              setSelectedContactIds((current) => setContactSelection(current, [c], false));
+                              await onRefresh();
+                            } catch (error: any) {
+                              onNotify('err', error.message || 'Could not suppress this contact.');
+                            }
                           }}
                           className="p-1 text-slate-400 hover:text-amber-600"
                           title="Suppress / Unsubscribe"
@@ -303,8 +415,13 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
                       )}
                       <button
                         onClick={async () => {
-                          await api.deleteEmailContact(c.id);
-                          onRefresh();
+                          try {
+                            await api.deleteEmailContact(c.id);
+                            setSelectedContactIds((current) => setContactSelection(current, [c], false));
+                            await onRefresh();
+                          } catch (error: any) {
+                            onNotify('err', error.message || 'Could not delete this contact.');
+                          }
                         }}
                         className="p-1 text-slate-400 hover:text-rose-600"
                         title="Delete Contact"
@@ -505,6 +622,18 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
           </div>
         </div>
       )}
+
+      <BulkEmailComposerModal
+        open={bulkComposerOpen}
+        accounts={accounts}
+        recipients={selectedRecipients}
+        excludedCount={excludedFilteredCount}
+        onClose={() => {
+          setBulkComposerOpen(false);
+          setSelectedContactIds(new Set());
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

@@ -22,7 +22,9 @@ const QUEUES = {
   AGENT_MISSIONS: 'agent.missions',
   AGENT_MISSIONS_DLQ: 'agent.missions.dlq',
   COMMENT_ENGAGEMENT: 'comment.engagement',
-  COMMENT_ENGAGEMENT_DLQ: 'comment.engagement.dlq'
+  COMMENT_ENGAGEMENT_DLQ: 'comment.engagement.dlq',
+  KNOWLEDGE_INGESTION: 'knowledge.ingestion',
+  KNOWLEDGE_INGESTION_DLQ: 'knowledge.ingestion.dlq'
 };
 
 const QUEUE_DEFINITIONS = [
@@ -174,6 +176,18 @@ const QUEUE_DEFINITIONS = [
       expireInSeconds: 300,
       retentionDays: 14,
       deadLetter: QUEUES.COMMENT_ENGAGEMENT_DLQ
+    }
+  },
+  { name: QUEUES.KNOWLEDGE_INGESTION_DLQ, options: { retentionDays: 14 } },
+  {
+    name: QUEUES.KNOWLEDGE_INGESTION,
+    options: {
+      retryLimit: 3,
+      retryDelay: 10,
+      retryBackoff: true,
+      expireInSeconds: 900,
+      retentionDays: 14,
+      deadLetter: QUEUES.KNOWLEDGE_INGESTION_DLQ
     }
   }
 ];

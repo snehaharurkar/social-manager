@@ -12,7 +12,13 @@ const { getUplikaInstagramAccount } = require('../services/uplika');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
 const baileys = require('../services/baileys');
 const providerManager = require('../services/calling/providerManager');
-const { resolveBackendOrigin, resolveGmailRedirectUri } = require('../services/emailProviders');
+const {
+  resolveBackendOrigin,
+  resolveGmailRedirectUri,
+  resolveYouTubeRedirectUri,
+  resolveInstagramRedirectUri,
+  resolveOutlookRedirectUri
+} = require('../services/emailProviders');
 const { getQueueHealth } = require('../jobs/boss');
 const { storageHealthCheck } = require('../services/mediaStorage');
 const { assertSafeTargetUrl, safeFetch } = require('../services/ssrfGuard');
@@ -244,17 +250,31 @@ router.post('/backup/verify', (req, res) => {
   }
 });
 
-router.get('/integration-urls', (req, res) => {
+router.get('/integration-urls', async (req, res) => {
   try {
-    const baseOrigin = resolveBackendOrigin(req);
+    const wsId = req.user?.workspaceId || null;
+    const [
+      baseOrigin,
+      youtubeRedirectUri,
+      instagramRedirectUri,
+      gmailRedirectUri,
+      outlookRedirectUri
+    ] = await Promise.all([
+      resolveBackendOrigin(req, wsId),
+      resolveYouTubeRedirectUri(req, wsId),
+      resolveInstagramRedirectUri(req, wsId),
+      resolveGmailRedirectUri(req, wsId),
+      resolveOutlookRedirectUri(req, wsId)
+    ]);
     res.json({
       success: true,
       baseOrigin,
-      youtubeRedirectUri: `${baseOrigin}/api/auth/youtube/callback`,
-      instagramRedirectUri: `${baseOrigin}/api/auth/instagram/callback`,
-      gmailRedirectUri: resolveGmailRedirectUri(req),
-      outlookRedirectUri: `${baseOrigin}/api/auth/outlook/callback`,
+      youtubeRedirectUri,
+      instagramRedirectUri,
+      gmailRedirectUri,
+      outlookRedirectUri,
       instagramWebhookUrl: `${baseOrigin}/api/instagram/webhook`,
+      metaCommentWebhookUrl: `${baseOrigin}/api/comment-engagement/webhook/meta`,
       whatsappWebhookUrl: `${baseOrigin}/api/whatsapp/webhook`,
       vapiWebhookUrl: `${baseOrigin}/api/calling/webhook/vapi`,
       retellWebhookUrl: `${baseOrigin}/api/calling/webhook/retell`,

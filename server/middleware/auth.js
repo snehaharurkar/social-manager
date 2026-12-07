@@ -491,6 +491,9 @@ function resolveRequiredPermission(method, reqPath) {
   if (p.startsWith('/settings')) return 'admin:settings';
   if (p.startsWith('/auth/users') || p.startsWith('/auth/api-keys')) return 'admin:users';
   if (!isRead && /^\/auth\/workspaces\/[^/]+\/members/.test(p)) return 'admin:users';
+  if (p === '/knowledge' || p.startsWith('/knowledge/')) {
+    return isRead ? 'read:content' : 'write:content';
+  }
 
   // Credential / provider / external account configuration mutations -> administrator only (write:credentials)
   if (!isRead) {

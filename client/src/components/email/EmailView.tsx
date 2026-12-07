@@ -210,6 +210,7 @@ export const EmailView: React.FC<{ initialTab?: 'inbox' | 'campaigns' | 'contact
 
       {activeTab === 'contacts' && (
         <EmailContactsTab
+          accounts={accounts}
           contacts={contacts}
           lists={lists}
           segments={segments}

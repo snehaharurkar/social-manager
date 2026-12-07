@@ -18,9 +18,11 @@ import { WhatsAppView } from './components/WhatsAppView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ActivityLogView } from './components/ActivityLogView';
 import { NotificationsView } from './components/NotificationsView';
+import { KnowledgeHubView } from './components/KnowledgeHubView';
 import { CopilotDrawer } from './components/CopilotDrawer';
 import { AuthGateModal } from './components/AuthGateModal';
-import { api } from './api';
+import { api, checkBackendHealth } from './api';
+import type { BackendHealthState } from './api';
 import type { DashboardStats, ActivityLog, Channel, Rule, ScheduledPost, CommentItem } from './types';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 
@@ -28,6 +30,7 @@ export const App: React.FC = () => {
   const [currentTab, setCurrentTab] = useState('overview');
   const [emailSubTab, setEmailSubTab] = useState<'inbox' | 'campaigns' | 'contacts' | 'automations' | 'calendar' | 'analytics' | 'settings'>('inbox');
   const [loading, setLoading] = useState(true);
+  const [backendHealth, setBackendHealth] = useState<BackendHealthState | 'checking'>('checking');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
 
@@ -89,6 +92,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     let active = true;
     let sessionReady = false;
+    const checkBackendConnection = async () => {
+      try {
+        const health = await checkBackendHealth();
+        if (active) setBackendHealth(health);
+      } catch {
+        if (active) setBackendHealth('disconnected');
+      }
+    };
+
     const checkSessionAndBoot = async () => {
       try {
         const session = await api.getAuthSession();
@@ -108,6 +120,7 @@ export const App: React.FC = () => {
       }
     };
 
+    void checkBackendConnection();
     checkSessionAndBoot();
 
     const onAuthRequired = () => {
@@ -155,6 +168,7 @@ export const App: React.FC = () => {
 
     // Auto-refresh stats every 30 seconds when authenticated
     const interval = setInterval(() => {
+      void checkBackendConnection();
       if (sessionReady) {
         refreshAllData();
       }
@@ -176,6 +190,8 @@ export const App: React.FC = () => {
       case 'scheduler':
       case 'content-studio':
         return { title: 'Content & Publishing', subtitle: 'Unified multi-platform publishing, scheduled posts, drafts, and calendar' };
+      case 'knowledge':
+        return { title: 'Knowledge Hub', subtitle: 'Manage the information your AI agents use across connected platforms.' };
       case 'inbox':
         return { title: 'Unified Inbox', subtitle: 'Cross-platform conversation stream, sentiment analysis, and AI replies' };
       case 'crm':
@@ -250,6 +266,35 @@ export const App: React.FC = () => {
           onNavigate={setCurrentTab}
         />
 
+        <div
+          role={backendHealth === 'disconnected' ? 'alert' : 'status'}
+          aria-live="polite"
+          className={`px-6 py-2 text-xs font-semibold flex items-center gap-2 border-b ${
+            backendHealth === 'connected'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : backendHealth === 'degraded'
+                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                : backendHealth === 'disconnected'
+                  ? 'bg-rose-50 text-rose-800 border-rose-200'
+                  : 'bg-slate-50 text-slate-600 border-slate-200'
+          }`}
+        >
+          {backendHealth === 'connected' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          ) : backendHealth === 'disconnected' ? (
+            <AlertCircle className="w-4 h-4 text-rose-600" />
+          ) : null}
+          <span>
+            {backendHealth === 'connected'
+              ? 'Backend Connected'
+              : backendHealth === 'degraded'
+                ? 'Backend is connected, but its health check is degraded.'
+                : backendHealth === 'disconnected'
+                  ? 'Backend server is not connected.'
+                  : 'Checking backend connection…'}
+          </span>
+        </div>
+
         {/* Global Notification Banner */}
         {notification && (
           <div className={`px-6 py-2.5 text-xs font-semibold flex items-center justify-between border-b ${
@@ -300,6 +345,8 @@ export const App: React.FC = () => {
                   onCloseCreateModal={() => setShowCreatePostModal(false)}
                 />
               )}
+
+              {currentTab === 'knowledge' && <KnowledgeHubView />}
 
               {currentTab === 'inbox' && (
                 <InboxView

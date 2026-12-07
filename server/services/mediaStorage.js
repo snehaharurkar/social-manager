@@ -46,7 +46,7 @@ function inferMediaType(filename) {
   const ext = path.extname(filename).toLowerCase();
   if (['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v'].includes(ext)) return 'video';
   if (['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext)) return 'image';
-  if (['.xlsx', '.xls', '.csv', '.pdf', '.doc', '.docx'].includes(ext)) return 'document';
+  if (['.xlsx', '.xls', '.csv', '.pdf', '.doc', '.docx', '.txt', '.md', '.markdown'].includes(ext)) return 'document';
   return 'other';
 }
 

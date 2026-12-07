@@ -190,15 +190,13 @@ function rewriteTrackingLinksAndPixel(html = '', token, { trackOpens = true, tra
 
 function isRetryableNetworkError(err) {
   const msg = String(err?.message || '').toLowerCase();
-  return (
-    msg.includes('econnreset') ||
-    msg.includes('etimedout') ||
-    msg.includes('rate limit') ||
-    msg.includes('429') ||
-    msg.includes('temporarily') ||
-    msg.includes('try again') ||
-    msg.includes('503')
-  );
+  const status = Number(err?.statusCode || err?.status || err?.response?.status || 0);
+  const code = String(err?.code || '').toUpperCase();
+  if (status === 429 || /\b429\b/.test(msg) || msg.includes('rate limit')) return true;
+
+  // These failures happen before the provider can accept a send. Timeouts and
+  // connection resets are intentionally excluded because delivery may be unknown.
+  return ['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED'].includes(code);
 }
 
 async function dispatchThroughProvider(account, mailOptions, maxRetries = 2) {
@@ -856,6 +854,7 @@ async function syncMessageFlagsToProvider(messageId, patch = {}) {
 
 module.exports = {
   sanitizeAccount,
+  isRetryableNetworkError,
   logEmailAudit,
   resolveEmailAccount,
   checkAndResetAccountDailyLimit,

@@ -18,7 +18,8 @@ import {
   Bot,
   Send,
   Mail,
-  Rocket
+  Rocket,
+  Database
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -59,6 +60,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Share2,
       badge: pendingPostsCount > 0 ? pendingPostsCount : undefined,
       badgeColor: 'bg-purple-100 text-purple-800'
+    },
+    {
+      id: 'knowledge',
+      label: 'Knowledge Hub',
+      icon: Database
     },
     { 
       id: 'inbox', 

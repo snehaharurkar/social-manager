@@ -76,6 +76,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
   const [conversations, setConversations] = useState<any[]>([]);
   const [chatSearch, setChatSearch] = useState('');
   const [selectedChatId, setSelectedChatId] = useState<string>('');
+  const [selectedConvUserId, setSelectedConvUserId] = useState<string>('');
   const [selectedConvBotId, setSelectedConvBotId] = useState<string>('');
   const [chatMessages, setChatMessages] = useState<any[]>([]);
   const [replyText, setReplyText] = useState('');
@@ -169,6 +170,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
 
       if (!selectedChatId && convsRes.length > 0) {
         setSelectedChatId(convsRes[0].chat_id);
+        setSelectedConvUserId(convsRes[0].telegram_user_id || '');
         setSelectedConvBotId(convsRes[0].bot_channel_id || '');
       }
     } finally {
@@ -205,11 +207,11 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
       setChatMessages([]);
       return;
     }
-    const botKey = selectedConvBotId || (selectedBotId !== 'all' ? selectedBotId : undefined);
-    api.getTelegramMessages(selectedChatId, botKey)
+    const botKey = selectedConvBotId || (selectedChatId ? 'legacy' : selectedBotId !== 'all' ? selectedBotId : undefined);
+    api.getTelegramMessages(selectedChatId, botKey, selectedConvUserId || undefined)
       .then(msgs => setChatMessages(msgs))
       .catch(() => setChatMessages([]));
-  }, [selectedChatId, selectedConvBotId, selectedBotId]);
+  }, [selectedChatId, selectedConvUserId, selectedConvBotId, selectedBotId]);
 
   const effectiveBotId = useMemo(
     () => (selectedBotId && selectedBotId !== 'all' ? selectedBotId : configBotId || bots[0]?.id || ''),
@@ -363,10 +365,10 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
     if (!selectedChatId || !replyText.trim()) return;
     setSendingReply(true);
     try {
-      const botKey = selectedConvBotId || effectiveBotId || undefined;
-      await api.sendTelegramMessage(selectedChatId, replyText.trim(), botKey);
+      const botKey = selectedConvBotId || undefined;
+      await api.sendTelegramMessage(selectedChatId, replyText.trim(), botKey, selectedConvUserId || undefined);
       setReplyText('');
-      const msgs = await api.getTelegramMessages(selectedChatId, botKey);
+      const msgs = await api.getTelegramMessages(selectedChatId, botKey || 'legacy', selectedConvUserId || undefined);
       setChatMessages(msgs);
       await loadAll();
     } catch (err: any) {
@@ -379,7 +381,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
   const handleToggleBotPause = async (conv: any) => {
     try {
       const nextPaused = conv.bot_paused !== 1;
-      await api.toggleTelegramLeadBot(conv.chat_id, nextPaused, conv.bot_channel_id || '');
+      await api.toggleTelegramLeadBot(conv.chat_id, nextPaused, conv.bot_channel_id || '', conv.telegram_user_id || undefined);
       showToast('ok', nextPaused ? 'AI Bot paused for this user (Human Takeover active).' : 'AI Auto-Reply resumed for this chat.');
       await loadAll();
     } catch (err: any) {
@@ -402,9 +404,10 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
       );
       setSimMsg('');
       setSelectedChatId(simChatId.trim() || 'sim_user_101');
+      setSelectedConvUserId('');
       setSelectedConvBotId(targetBot || '');
       await loadAll();
-      const msgs = await api.getTelegramMessages(simChatId.trim() || 'sim_user_101', targetBot);
+      const msgs = await api.getTelegramMessages(simChatId.trim() || 'sim_user_101', targetBot || 'legacy');
       setChatMessages(msgs);
       showToast('ok', `Bot processed message (${res.result?.type || res.result?.status || 'done'})`);
     } catch (err: any) {
@@ -498,8 +501,9 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
   const activeConversation = conversations.find(
     c =>
       String(c.chat_id) === String(selectedChatId) &&
+      String(c.telegram_user_id || '') === String(selectedConvUserId || '') &&
       (!selectedConvBotId || String(c.bot_channel_id || '') === String(selectedConvBotId))
-  ) || conversations.find(c => String(c.chat_id) === String(selectedChatId));
+  );
 
   const visibleDestinations =
     selectedBotId && selectedBotId !== 'all'
@@ -1143,13 +1147,15 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
                 ) : (
                   filteredConversations.map(c => (
                     <button
-                      key={`${c.bot_channel_id || 'legacy'}_${c.chat_id}`}
+                      key={`${c.bot_channel_id || 'legacy'}_${c.chat_id}_${c.telegram_user_id || 'legacy_user'}`}
                       onClick={() => {
                         setSelectedChatId(c.chat_id);
+                        setSelectedConvUserId(c.telegram_user_id || '');
                         setSelectedConvBotId(c.bot_channel_id || '');
                       }}
                       className={`w-full text-left p-3.5 hover:bg-slate-50 transition ${
                         String(selectedChatId) === String(c.chat_id) &&
+                        String(selectedConvUserId || '') === String(c.telegram_user_id || '') &&
                         String(selectedConvBotId || '') === String(c.bot_channel_id || '')
                           ? 'bg-sky-50/70 border-l-4 border-sky-600'
                           : ''

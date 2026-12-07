@@ -465,7 +465,7 @@ router.post('/leads', async (req, res) => {
     const lead = await queryOne(
       `INSERT INTO telegram_leads (workspace_id, chat_id, bot_channel_id, username, first_name, last_name, source, status, tags, notes)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       ON CONFLICT (workspace_id, bot_channel_id, chat_id) DO UPDATE SET
+       ON CONFLICT (workspace_id, bot_channel_id, chat_id) WHERE telegram_user_id IS NULL DO UPDATE SET
          username = COALESCE(EXCLUDED.username, telegram_leads.username),
          first_name = COALESCE(EXCLUDED.first_name, telegram_leads.first_name),
          status = COALESCE(EXCLUDED.status, telegram_leads.status),
@@ -517,9 +517,14 @@ router.delete('/leads/:id', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { id } = req.params;
-    const lead = await queryOne('SELECT chat_id, bot_channel_id FROM telegram_leads WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    const lead = await queryOne('SELECT chat_id, bot_channel_id, telegram_user_id FROM telegram_leads WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     if (lead) {
-      await execute("DELETE FROM telegram_messages WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3", [wsId, lead.chat_id, lead.bot_channel_id || '']);
+      await execute(
+        `DELETE FROM telegram_messages
+         WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3
+           AND telegram_user_id IS NOT DISTINCT FROM $4`,
+        [wsId, lead.chat_id, lead.bot_channel_id || '', lead.telegram_user_id || null]
+      );
       await execute('DELETE FROM telegram_leads WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     }
     res.json({ success: true, message: 'Lead and messages deleted' });
@@ -531,11 +536,26 @@ router.delete('/leads/:id', async (req, res) => {
 router.get('/messages/:chatId', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const { botChannelId } = req.query;
-    const messages =
-      botChannelId !== undefined && botChannelId !== '' && botChannelId !== 'all'
-        ? await query("SELECT * FROM telegram_messages WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3 ORDER BY created_at ASC", [wsId, String(req.params.chatId), String(botChannelId)])
-        : await query('SELECT * FROM telegram_messages WHERE workspace_id = $1 AND chat_id = $2 ORDER BY created_at ASC', [wsId, String(req.params.chatId)]);
+    const { botChannelId, telegramUserId } = req.query;
+    const botFilter =
+      botChannelId === 'legacy'
+        ? ''
+        : botChannelId !== undefined && botChannelId !== '' && botChannelId !== 'all'
+          ? String(botChannelId)
+          : null;
+    const messages = await query(
+      `SELECT * FROM telegram_messages
+       WHERE workspace_id = $1 AND chat_id = $2
+         AND ($3::text IS NULL OR COALESCE(bot_channel_id, '') = $3)
+         AND ($4::text IS NULL OR telegram_user_id IS NOT DISTINCT FROM $4)
+       ORDER BY created_at ASC`,
+      [
+        wsId,
+        String(req.params.chatId),
+        botFilter,
+        telegramUserId ? String(telegramUserId) : null
+      ]
+    );
     res.json({ success: true, messages });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -544,11 +564,15 @@ router.get('/messages/:chatId', async (req, res) => {
 
 router.post('/messages/send', async (req, res) => {
   try {
-    const { chatId, text, botChannelId } = req.body;
+    const { chatId, text, botChannelId, telegramUserId } = req.body;
     if (!chatId || !text) {
       return res.status(400).json({ success: false, error: 'Chat ID and message text are required' });
     }
-    const result = await sendTelegramMessage(chatId, text, null, { botChannelId, workspaceId: req.user.workspaceId });
+    const result = await sendTelegramMessage(chatId, text, null, {
+      botChannelId,
+      telegramUserId: telegramUserId || null,
+      workspaceId: req.user.workspaceId
+    });
     res.json({ success: true, result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -558,13 +582,14 @@ router.post('/messages/send', async (req, res) => {
 router.post('/simulate', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const { chatId, username, firstName, messageText, botChannelId } = req.body;
+    const { chatId, username, firstName, messageText, botChannelId, telegramUserId } = req.body;
     if (!messageText) return res.status(400).json({ success: false, error: 'Message text is required' });
 
     const targetChatId = chatId || '987654321';
     const result = await handleIncomingTelegramMessage({
       chatId: targetChatId,
       botChannelId: botChannelId || '',
+      telegramUserId: telegramUserId || null,
       username: username || 'telegram_fan',
       firstName: firstName || 'Interested Fan',
       text: messageText,
@@ -572,9 +597,14 @@ router.post('/simulate', async (req, res) => {
       workspaceId: wsId
     });
 
-    const history = botChannelId
-      ? await query("SELECT * FROM telegram_messages WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3 ORDER BY created_at DESC LIMIT 10", [wsId, targetChatId, botChannelId])
-      : await query('SELECT * FROM telegram_messages WHERE workspace_id = $1 AND chat_id = $2 ORDER BY created_at DESC LIMIT 10', [wsId, targetChatId]);
+    const history = await query(
+      `SELECT * FROM telegram_messages
+       WHERE workspace_id = $1 AND chat_id = $2
+         AND ($3::text IS NULL OR COALESCE(bot_channel_id, '') = $3)
+         AND ($4::text IS NULL OR telegram_user_id IS NOT DISTINCT FROM $4)
+       ORDER BY created_at DESC LIMIT 10`,
+      [wsId, targetChatId, botChannelId || null, telegramUserId ? String(telegramUserId) : null]
+    );
 
     res.json({
       success: true,
@@ -864,10 +894,10 @@ router.get('/conversations', async (req, res) => {
     const leads = await query(
       `SELECT l.*,
         COALESCE(NULLIF(b.custom_label, ''), b.display_name) as bot_name,
-        (SELECT m.message_text FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') ORDER BY m.created_at DESC LIMIT 1) as last_message,
-        (SELECT m.direction FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') ORDER BY m.created_at DESC LIMIT 1) as last_direction,
-        (SELECT COUNT(*)::int FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '')) as message_count,
-        (SELECT COUNT(*)::int FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.is_escalated = 1) as escalated_count
+        (SELECT m.message_text FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.telegram_user_id IS NOT DISTINCT FROM l.telegram_user_id ORDER BY m.created_at DESC LIMIT 1) as last_message,
+        (SELECT m.direction FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.telegram_user_id IS NOT DISTINCT FROM l.telegram_user_id ORDER BY m.created_at DESC LIMIT 1) as last_direction,
+        (SELECT COUNT(*)::int FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.telegram_user_id IS NOT DISTINCT FROM l.telegram_user_id) as message_count,
+        (SELECT COUNT(*)::int FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.telegram_user_id IS NOT DISTINCT FROM l.telegram_user_id AND m.is_escalated = 1) as escalated_count
        FROM telegram_leads l
        LEFT JOIN channels b ON l.bot_channel_id = b.id
        WHERE l.workspace_id = $1 ${whereClause}
@@ -884,9 +914,14 @@ router.post('/leads/:chatId/toggle-bot', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { chatId } = req.params;
-    const { bot_paused, botChannelId } = req.body;
+    const { bot_paused, botChannelId, telegramUserId } = req.body;
     const nextPaused = bot_paused ? 1 : 0;
-    if (botChannelId !== undefined && botChannelId !== null) {
+    if (telegramUserId) {
+      await execute(
+        "UPDATE telegram_leads SET bot_paused = $1, updated_at = NOW() WHERE workspace_id = $2 AND chat_id = $3 AND COALESCE(bot_channel_id, '') = $4 AND telegram_user_id = $5",
+        [nextPaused, wsId, String(chatId), String(botChannelId || ''), String(telegramUserId)]
+      );
+    } else if (botChannelId !== undefined && botChannelId !== null) {
       await execute(
         "UPDATE telegram_leads SET bot_paused = $1, updated_at = NOW() WHERE workspace_id = $2 AND chat_id = $3 AND COALESCE(bot_channel_id, '') = $4",
         [nextPaused, wsId, String(chatId), String(botChannelId)]

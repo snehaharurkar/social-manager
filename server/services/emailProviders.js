@@ -73,14 +73,50 @@ async function resolveBackendOrigin(req, workspaceId = null) {
   return `${reqProto}://${host}`;
 }
 
-async function resolveGmailRedirectUri(req, workspaceId = null) {
+async function resolveProviderRedirectUri(req, { envKey, settingKey, callbackPath, workspaceId = null }) {
   const wsId = getCurrentWorkspaceId(workspaceId || req?.user?.workspaceId);
-  const explicit = (process.env.GMAIL_REDIRECT_URI || (await getSetting('GMAIL_REDIRECT_URI', wsId)) || '').trim();
+  const explicit = ((envKey && process.env[envKey]) || (settingKey && (await getSetting(settingKey, wsId))) || '').trim();
   if (explicit && /^https?:\/\//i.test(explicit)) {
     return explicit;
   }
   const origin = await resolveBackendOrigin(req, wsId);
-  return `${origin}/api/auth/gmail/callback`;
+  return `${origin}${callbackPath}`;
+}
+
+async function resolveGmailRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'GMAIL_REDIRECT_URI',
+    settingKey: 'GMAIL_REDIRECT_URI',
+    callbackPath: '/api/auth/gmail/callback',
+    workspaceId
+  });
+}
+
+async function resolveYouTubeRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'YOUTUBE_REDIRECT_URI',
+    settingKey: 'YOUTUBE_REDIRECT_URI',
+    callbackPath: '/api/auth/youtube/callback',
+    workspaceId
+  });
+}
+
+async function resolveInstagramRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'INSTAGRAM_REDIRECT_URI',
+    settingKey: 'INSTAGRAM_REDIRECT_URI',
+    callbackPath: '/api/auth/instagram/callback',
+    workspaceId
+  });
+}
+
+async function resolveOutlookRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'OUTLOOK_REDIRECT_URI',
+    settingKey: 'OUTLOOK_REDIRECT_URI',
+    callbackPath: '/api/auth/outlook/callback',
+    workspaceId
+  });
 }
 
 async function getMicrosoftCredentials(workspaceId = null) {
@@ -1035,7 +1071,11 @@ module.exports = {
   getGmailOAuthCredentials,
   getGmailOAuthConfigSummary,
   resolveBackendOrigin,
+  resolveProviderRedirectUri,
   resolveGmailRedirectUri,
+  resolveYouTubeRedirectUri,
+  resolveInstagramRedirectUri,
+  resolveOutlookRedirectUri,
   testGmailOAuthConfiguration,
   getGmailAuthUrl,
   exchangeGmailCode,

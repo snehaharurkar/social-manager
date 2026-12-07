@@ -9,6 +9,7 @@ const { QUEUES, enqueueJob } = require('../jobs/boss');
 const {
   upsertEmailContact,
   filterContactsBySegment,
+  isValidEmailAddress,
   importContactsFromSpreadsheet,
   exportContactsToXlsxBuffer,
   syncCallingAndExternalLeadsToEmailContacts,
@@ -50,7 +51,7 @@ const sheetUpload = multer({
 router.get('/contacts', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const { listId, segmentId, lead_status, consent_status, tag, search } = req.query;
+    const { listId, segmentId, lead_status, consent_status, tag, search, campaignEligible } = req.query;
     let rules = {};
     if (segmentId) {
       const seg = await queryOne('SELECT * FROM email_segments WHERE id = $1 AND workspace_id = $2', [Number(segmentId), wsId]);
@@ -63,10 +64,20 @@ router.get('/contacts', async (req, res) => {
     const contacts = await filterContactsBySegment({
       listId: listId ? Number(listId) : null,
       segmentRules: rules,
-      excludeUnsubscribed: false,
+      excludeUnsubscribed: campaignEligible === 'true',
       search: search || '',
       workspaceId: wsId
     });
+
+    if (campaignEligible === 'true') {
+      const suppressions = await query('SELECT LOWER(email) AS email FROM email_suppressions WHERE workspace_id = $1', [wsId]);
+      const suppressedEmails = new Set(suppressions.map((row) => row.email));
+      res.json({
+        success: true,
+        contacts: contacts.filter((contact) => isValidEmailAddress(contact.email) && !suppressedEmails.has(String(contact.email).toLowerCase()))
+      });
+      return;
+    }
 
     res.json({ success: true, contacts });
   } catch (err) {
@@ -428,7 +439,11 @@ router.get('/campaigns', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const campaigns = await query(
-      `SELECT c.*, a.email_address as account_email, COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label
+      `SELECT c.*,
+              a.email_address as account_email,
+              COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label,
+              (SELECT COUNT(*)::int FROM email_campaign_recipients r
+               WHERE r.campaign_id = c.id AND r.workspace_id = c.workspace_id AND r.status = 'suppressed') AS suppressed_count
        FROM email_campaigns c
        LEFT JOIN email_accounts a ON a.id = c.account_id
        WHERE c.workspace_id = $1
@@ -468,6 +483,12 @@ router.post('/campaigns', async (req, res) => {
     if (!name || !subject || !body_html) {
       return res.status(400).json({ success: false, error: 'Campaign name, subject, and body_html are required.' });
     }
+    if (explicit_recipients !== null && !Array.isArray(explicit_recipients)) {
+      return res.status(400).json({ success: false, error: 'explicit_recipients must be an array of email addresses.' });
+    }
+    if (scheduled_at && Array.isArray(explicit_recipients) && explicit_recipients.length === 0) {
+      return res.status(400).json({ success: false, error: 'Select at least one recipient before scheduling this campaign.' });
+    }
 
     const status = scheduled_at ? 'scheduled' : 'draft';
     const created = await queryOne(
@@ -501,7 +522,7 @@ router.post('/campaigns', async (req, res) => {
     );
 
     const campId = Number(created.id);
-    if (explicit_recipients || list_id || segment_id || segment_rules) {
+    if (Array.isArray(explicit_recipients) || list_id || segment_id || segment_rules) {
       await prepareCampaignRecipients(campId, explicit_recipients, wsId);
     }
 
@@ -525,7 +546,13 @@ router.put('/campaigns/:id', async (req, res) => {
     const existing = await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Campaign not found' });
 
-    const { name, campaign_type, account_id, subject, preheader, body_html, body_text, list_id, segment_id, segment_rules, exclude_unsubscribed, scheduled_at, repeat_interval, timezone } = req.body;
+    const { name, campaign_type, account_id, subject, preheader, body_html, body_text, list_id, segment_id, segment_rules, exclude_unsubscribed, scheduled_at, repeat_interval, timezone, explicit_recipients } = req.body;
+    if (explicit_recipients !== undefined && !Array.isArray(explicit_recipients)) {
+      return res.status(400).json({ success: false, error: 'explicit_recipients must be an array of email addresses.' });
+    }
+    if (scheduled_at && Array.isArray(explicit_recipients) && explicit_recipients.length === 0) {
+      return res.status(400).json({ success: false, error: 'Select at least one recipient before scheduling this campaign.' });
+    }
     await execute(
       `UPDATE email_campaigns
        SET name = $1, campaign_type = $2, account_id = $3, subject = $4, preheader = $5, body_html = $6, body_text = $7,
@@ -551,6 +578,9 @@ router.put('/campaigns/:id', async (req, res) => {
         wsId
       ]
     );
+    if (Array.isArray(explicit_recipients)) {
+      await prepareCampaignRecipients(existing.id, explicit_recipients, wsId);
+    }
     res.json({ success: true, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [existing.id]) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -625,15 +655,34 @@ router.post('/campaigns/:id/send', async (req, res) => {
     if (!camp) return res.status(404).json({ success: false, error: 'Campaign not found' });
 
     const { action = 'send_now', scheduled_at = null, explicit_recipients = null } = req.body || {};
-    await prepareCampaignRecipients(campId, explicit_recipients || null, wsId);
+    if (explicit_recipients !== null && !Array.isArray(explicit_recipients)) {
+      return res.status(400).json({ success: false, error: 'explicit_recipients must be an array of email addresses.' });
+    }
+    await prepareCampaignRecipients(campId, explicit_recipients, wsId);
+    const pending = await queryOne(
+      "SELECT COUNT(*)::int AS count FROM email_campaign_recipients WHERE campaign_id = $1 AND workspace_id = $2 AND status = 'pending'",
+      [campId, wsId]
+    );
+    if (!pending?.count) {
+      return res.status(400).json({
+        success: false,
+        error: 'No eligible selected recipients. Select at least one valid, subscribed email address before sending.'
+      });
+    }
 
     if (action === 'schedule' && scheduled_at) {
       await execute("UPDATE email_campaigns SET status = 'scheduled', scheduled_at = $1, updated_at = NOW() WHERE id = $2", [scheduled_at, campId]);
-      const jobId = await enqueueJob(
-        QUEUES.EMAIL_CAMPAIGN,
-        { workspaceId: wsId, campaignId: campId, batchSize: 100, onlyFailed: false },
-        { startAfter: new Date(scheduled_at), singletonKey: `email-camp-${campId}` }
-      ).catch(() => null);
+      let jobId;
+      try {
+        jobId = await enqueueJob(
+          QUEUES.EMAIL_CAMPAIGN,
+          { workspaceId: wsId, campaignId: campId, batchSize: 100, onlyFailed: false },
+          { startAfter: new Date(scheduled_at), singletonKey: `email-camp-${campId}` }
+        );
+      } catch (error) {
+        await execute("UPDATE email_campaigns SET status = 'draft', scheduled_at = NULL, updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [campId, wsId]);
+        throw error;
+      }
       return res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campId]) });
     }
 
@@ -699,11 +748,19 @@ router.post('/campaigns/:id/retry-failed', async (req, res) => {
 
 router.get('/campaigns/:id/recipients', async (req, res) => {
   try {
-    const recipients = await query(
-      'SELECT * FROM email_campaign_recipients WHERE campaign_id = $1 AND workspace_id = $2 ORDER BY id DESC LIMIT 500',
-      [Number(req.params.id), req.user.workspaceId]
+    const campaignId = Number(req.params.id);
+    const workspaceId = req.user.workspaceId;
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 500));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const total = await queryOne(
+      'SELECT COUNT(*)::int AS count FROM email_campaign_recipients WHERE campaign_id = $1 AND workspace_id = $2',
+      [campaignId, workspaceId]
     );
-    res.json({ success: true, recipients });
+    const recipients = await query(
+      'SELECT * FROM email_campaign_recipients WHERE campaign_id = $1 AND workspace_id = $2 ORDER BY id ASC LIMIT $3 OFFSET $4',
+      [campaignId, workspaceId, limit, offset]
+    );
+    res.json({ success: true, recipients, total: total?.count || 0, limit, offset });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

@@ -227,6 +227,37 @@ describe('Phase 2.1 Production AI Runtime & Unified LLM Gateway', () => {
     expect(localRes.usage.estimatedCostUsd).toBe(0);
   });
 
+  it('uses the selected provider default when an auto model is not valid for that provider', async () => {
+    let geminiUrl = '';
+    const result = await runAiTask({
+      workspaceId: defaultWsId,
+      taskType: 'telegram_reply',
+      preferredProvider: 'auto',
+      preferredModel: 'gpt oss 120b',
+      fallbackOrder: ['gemini'],
+      systemPrompt: 'Use only the supplied knowledge.',
+      userMessage: 'What is prompt engineering?',
+      fetchImpl: async (url) => {
+        geminiUrl = String(url);
+        return new Response(
+          JSON.stringify({
+            candidates: [{
+              content: { parts: [{ text: 'Prompt engineering creates effective AI instructions.' }] },
+              finishReason: 'STOP'
+            }],
+            usageMetadata: { promptTokenCount: 30, candidatesTokenCount: 9 }
+          }),
+          { status: 200 }
+        );
+      }
+    });
+
+    expect(result.status).toBe('ok');
+    expect(result.provider).toBe('gemini');
+    expect(geminiUrl).toContain('/models/gemini-2.5-flash:generateContent');
+    expect(geminiUrl).not.toContain('gpt%20oss%20120b');
+  });
+
   it('executes multi-turn structured tool calling safely and handles invalid tool arguments', async () => {
     const tools = [
       {

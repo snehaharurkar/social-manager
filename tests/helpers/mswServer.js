@@ -1,8 +1,9 @@
 const { setupServer } = require('msw/node');
-const { http, HttpResponse } = require('msw');
+const { http, HttpResponse, passthrough } = require('msw');
 
 // External HTTP mocks so tests never hit live Meta/Telegram/Google/Vapi/OpenAI/SMTP APIs
 const defaultHandlers = [
+  http.all(/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//, () => passthrough()),
   http.post('https://graph.facebook.com/*', () => {
     return HttpResponse.json({
       messaging_product: 'whatsapp',

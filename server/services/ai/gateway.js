@@ -456,7 +456,11 @@ function buildProviderChain(cfg, preferredProvider = 'auto', explicitFallbackOrd
 function resolveModelForProvider(provider, cfg, preferredProvider, preferredModel) {
   const prefModel = String(preferredModel || '').trim();
   const prefProv = String(preferredProvider || '').trim().toLowerCase();
-  if (prefModel && (!prefProv || prefProv === 'auto' || prefProv === provider)) {
+  const providerSupportsPreferredModel = PROVIDER_CATALOG[provider]?.models.includes(prefModel);
+  if (
+    prefModel
+    && (prefProv === provider || ((prefProv === '' || prefProv === 'auto') && providerSupportsPreferredModel))
+  ) {
     return prefModel;
   }
   return cfg.providers[provider]?.defaultModel || PROVIDER_CATALOG[provider]?.defaultModel || 'gpt-4o-mini';
@@ -955,6 +959,7 @@ async function runAiTask({
       toolCalls: [],
       toolResults: [],
       errors: [sanitizeForLogs(err?.message || 'AI gateway failure')],
+      errorCode: err?.code ? String(err.code).slice(0, 48) : null,
       metadata: {
         provider: err?.provider || 'none',
         model: 'none',

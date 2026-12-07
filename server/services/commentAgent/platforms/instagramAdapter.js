@@ -81,6 +81,17 @@ async function syncInstagramChannelComments({ workspaceId, channel, limitMedia =
   const wsId = getCurrentWorkspaceId(workspaceId || channel.workspace_id);
   const decrypted = decryptChannelRow(channel);
   const meta = parseJsonField(decrypted.metadata, {});
+  if (String(meta.provider || '').toLowerCase() === 'uplika') {
+    const error = new Error(
+      'Instagram comment sync is unavailable for Uplika connections because no Uplika comment retrieval adapter is configured.'
+    );
+    error.name = 'UnsupportedCommentSyncProviderError';
+    error.code = 'UNSUPPORTED_COMMENT_SYNC_PROVIDER';
+    error.stage = 'provider_selection';
+    error.statusCode = 501;
+    throw error;
+  }
+
   const igUserId = meta.igUserId || decrypted.platform_id;
   if (!decrypted.access_token || !igUserId) {
     throw new Error('Instagram channel is missing access token or IG User ID.');

@@ -235,14 +235,39 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ on
     try {
       setBusyAction('sync');
       let totalSynced = 0;
+      const failures: string[] = [];
       for (const item of channelConfigs) {
         try {
           const r = await api.syncCommentChannel(item.channel.id);
           totalSynced += r.synced || 0;
-        } catch {}
+        } catch (err: any) {
+          failures.push(`${item.channel.display_name || item.channel.platform}: ${err.message || 'sync failed'}`);
+        }
       }
-      setBanner({ type: 'ok', text: `Synchronized ${totalSynced} comments across connected channels.` });
+      setBanner(failures.length > 0
+        ? { type: 'err', text: `Synchronized ${totalSynced} comments; ${failures.length} channel sync(s) failed. ${failures.join('; ')}` }
+        : { type: 'ok', text: `Synchronized ${totalSynced} comments across connected channels.` });
       await loadAll();
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err.message || 'Failed to synchronize comments.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRetryAnalysis = async () => {
+    if (!detail?.comment?.id) return;
+    try {
+      setBusyAction('retry_analysis');
+      const result = await api.retryCommentAnalysis(detail.comment.id);
+      setBanner({
+        type: 'ok',
+        text: `Analysis retry completed (intent=${result.analysis?.intent || 'unknown'}). The retry will not publish automatically.`
+      });
+      await loadAll();
+      setDetail(await api.getCommentEngagementDetail(detail.comment.id));
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err.message || 'Comment analysis retry failed.' });
     } finally {
       setBusyAction(null);
     }
@@ -289,11 +314,14 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ on
         postCaption: simPostCaption,
         commentText: simCommentText.trim()
       });
+      if (res.aiError || !res.analysis) {
+        throw new Error('AI analysis did not complete. Check the Comment Agent event details and retry.');
+      }
       setShowSimulate(false);
       setSimCommentText('');
       setBanner({
         type: 'ok',
-        text: `Analyzed via AI Runtime (intent=${res.analysis?.intent || 'unknown'}, policy=${res.policy?.decision || 'reviewed'}).`
+        text: `Analyzed via AI Runtime (intent=${res.analysis.intent || 'unknown'}, sentiment=${res.analysis.sentiment || 'unknown'}, confidence=${Math.round(Number(res.analysis.confidence || 0) * 100)}%, policy=${res.policy?.decision || 'reviewed'}).`
       });
       await loadAll();
       if (res.socialComment?.id) setSelectedId(res.socialComment.id);
@@ -317,9 +345,9 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ on
       case 'pending_approval':
         return 'bg-amber-100 text-amber-800';
       case 'escalated':
+      case 'failed':
         return 'bg-rose-100 text-rose-800';
       case 'rejected':
-      case 'failed':
         return 'bg-slate-200 text-slate-700';
       default:
         return 'bg-indigo-100 text-indigo-800';
@@ -585,6 +613,16 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ on
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
+                      {detail.comment.status === 'failed' &&
+                        detail.events?.filter((event: any) => ['analysis_failed', 'analysis_completed'].includes(event.event_type)).slice(-1)[0]?.event_type === 'analysis_failed' && (
+                        <button
+                          onClick={handleRetryAnalysis}
+                          disabled={busyAction === 'retry_analysis'}
+                          className="px-2.5 py-1 text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 disabled:opacity-50"
+                        >
+                          {busyAction === 'retry_analysis' ? 'Retrying analysis...' : 'Retry Analysis'}
+                        </button>
+                      )}
                       {detail.leadLink && (
                         <button
                           onClick={() => onNavigate && onNavigate('crm')}

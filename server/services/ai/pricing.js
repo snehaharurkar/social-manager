@@ -22,8 +22,8 @@ const PROVIDER_CATALOG = {
   groq: {
     id: 'groq',
     label: 'Groq',
-    defaultModel: 'llama-3.3-70b-versatile',
-    models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768']
+    defaultModel: 'openai/gpt-oss-120b',
+    models: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']
   },
   openai_compatible: {
     id: 'openai_compatible',
@@ -51,9 +51,9 @@ const MODEL_PRICING_PER_1M = {
   'claude-3-5-haiku-latest': [0.80, 4.00],
   'claude-3-5-sonnet-latest': [3.00, 15.00],
   'claude-sonnet-4-20250514': [3.00, 15.00],
-  'llama-3.3-70b-versatile': [0.59, 0.79],
-  'llama-3.1-8b-instant': [0.05, 0.08],
-  'mixtral-8x7b-32768': [0.24, 0.24]
+  'openai/gpt-oss-120b': [0.05, 0.08],
+  'openai/gpt-oss-20b': [0.05, 0.08]
+
 };
 
 const DEFAULT_FALLBACK_ORDER = [

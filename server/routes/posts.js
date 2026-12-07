@@ -14,6 +14,12 @@ const { publishPostViaUplika } = require('../services/uplika');
 const { publishToTelegram } = require('../services/telegram');
 const { QUEUES, enqueueJob } = require('../jobs/boss');
 const { resolveWorkspaceMediaFile } = require('../services/pathSecurity');
+const {
+  buildPublishingEventPayload,
+  getPublishingFailureStatus,
+  buildInstagramPublishMetadata,
+  buildInstagramFailureMetadata
+} = require('../services/publishingEvents');
 
 const PLATFORM_LIMITS = {
   youtube: { titleMax: 100, contentMax: 5000, requiresMedia: 'video' },
@@ -105,10 +111,37 @@ async function validateChannelPayload(ch, payload, isDraft = false, workspaceId 
 function emitPostNotificationEvent(eventType, payload, workspaceId) {
   try {
     const { triggerNotificationEvent } = require('../services/notificationsEngine');
-    triggerNotificationEvent(eventType, { ...payload, workspaceId }, { workspaceId }).catch((err) => {
+    triggerNotificationEvent(eventType, { ...payload, eventType, workspaceId }, { workspaceId }).catch((err) => {
       console.error(`[NotificationsEngine] ${eventType} error:`, err.message);
     });
-  } catch {}
+  } catch (err) {
+    console.error(`[NotificationsEngine] Could not dispatch ${eventType}:`, err.message);
+  }
+}
+
+async function persistPostPublishFailure(post, channel, error, workspaceId) {
+  const diagnostic = buildInstagramFailureMetadata(channel, error);
+  const result = await execute(
+    `UPDATE scheduled_posts
+     SET status = $1,
+         error_message = $2,
+         platform_meta_json = CASE
+           WHEN $3::jsonb IS NULL THEN platform_meta_json
+           ELSE COALESCE(platform_meta_json, '{}'::jsonb) || $3::jsonb
+         END
+     WHERE id = $4 AND workspace_id = $5 AND platform = $6`,
+    [
+      getPublishingFailureStatus(error),
+      error.message,
+      diagnostic ? JSON.stringify(diagnostic) : null,
+      post.id,
+      workspaceId,
+      channel.platform
+    ]
+  );
+  if (result.rowCount === 0) {
+    throw new Error(`Could not persist ${channel.platform} publishing outcome for post ${post.id}.`);
+  }
 }
 
 async function publishSinglePost(rawChannelPost, rawChannel) {
@@ -116,6 +149,7 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
   const channel = decryptChannelRow(rawChannel);
   const wsId = post.workspace_id || channel.workspace_id;
   let publishedUrl = null;
+  let instagramResult = null;
   const metaObj = parseJsonField(post.platform_meta_json, {});
 
   const composedCaption = composeFinalText(post.content, post.hashtags, post.link_url);
@@ -130,10 +164,11 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
         connectionId: meta.connectionId,
         workspaceId: wsId
       });
+      instagramResult = result;
       publishedUrl = result.postUrl;
     } else {
       if (!post.media_url) throw new Error('Instagram posts require an image or video URL.');
-      await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
+      instagramResult = await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
     }
   } else if (channel.platform === 'youtube') {
     if (!post.media_url) throw new Error('YouTube upload requires a video file.');
@@ -171,12 +206,36 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
     publishedUrl = result.postUrl;
   }
 
-  await execute(
-    `UPDATE scheduled_posts SET status = 'published', published_at = NOW(), published_url = $1, error_message = NULL WHERE id = $2 AND workspace_id = $3`,
-    [publishedUrl, post.id, wsId]
-  );
+  const instagramMetadata = buildInstagramPublishMetadata(channel, instagramResult);
+  let publishStatusUpdate;
+  try {
+    publishStatusUpdate = await execute(
+      `UPDATE scheduled_posts
+       SET status = 'published', published_at = NOW(), published_url = $1, error_message = NULL,
+           platform_meta_json = CASE
+             WHEN $4::jsonb IS NULL THEN platform_meta_json
+             ELSE COALESCE(platform_meta_json, '{}'::jsonb) || $4::jsonb
+           END
+       WHERE id = $2 AND workspace_id = $3 AND platform = $5`,
+      [publishedUrl, post.id, wsId, instagramMetadata ? JSON.stringify(instagramMetadata) : null, channel.platform]
+    );
+  } catch (err) {
+    err.outcomeUnknown = true;
+    err.stage = 'status persistence';
+    throw err;
+  }
+  if (publishStatusUpdate.rowCount === 0) {
+    const error = new Error(`${channel.platform} may have published post ${post.id}, but SocialManager could not update its status. Verify it before retrying.`);
+    error.outcomeUnknown = true;
+    error.stage = 'status persistence';
+    throw error;
+  }
 
-  await logActivity(channel.platform, 'post_published', 'success', `Published "${post.title || (post.content || '').slice(0, 30)}" on ${channel.display_name}`, wsId);
+  try {
+    await logActivity(channel.platform, 'post_published', 'success', `Published "${post.title || (post.content || '').slice(0, 30)}" on ${channel.display_name}`, wsId);
+  } catch (err) {
+    console.error(`[Posts] Published post ${post.id}, but activity logging failed:`, err.message);
+  }
   await createNotification(
     `Post Published to ${channel.platform.toUpperCase()}`,
     `"${post.title || (post.content || '').slice(0, 40)}..." was published on ${channel.display_name}.`,
@@ -184,7 +243,7 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
   );
 
   emitPostNotificationEvent('post_published', {
-    platform: channel.platform.toUpperCase(),
+    ...buildPublishingEventPayload(channel, post, wsId),
     channel: channel.display_name,
     title: post.title || (post.content || '').slice(0, 60),
     url: publishedUrl || 'Published'
@@ -298,6 +357,13 @@ router.put('/:id', async (req, res) => {
     const id = Number(req.params.id);
     const existing = await queryOne('SELECT * FROM scheduled_posts WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Post not found' });
+    if (existing.status === 'unknown') {
+      return res.status(409).json({
+        success: false,
+        status: 'unknown',
+        error: 'Verify whether the provider published this post before editing or retrying it.'
+      });
+    }
 
     const channel = await resolvePublishingTarget(existing.channel_id, wsId);
     const { title, content, media_url, media_type, privacy_status, hashtags, link_url, platform_meta, scheduled_at, status, is_draft } = req.body;
@@ -428,10 +494,28 @@ router.post('/multi', async (req, res) => {
           const resPub = await publishSinglePost(post, channel);
           return { id: post.id, platform: channel.platform, channel_name: channel.display_name, channel_id: channel.id, status: 'published', published_url: resPub.publishedUrl };
         } catch (err) {
-          await execute("UPDATE scheduled_posts SET status = 'failed', error_message = $1 WHERE id = $2 AND workspace_id = $3", [err.message, post.id, wsId]);
+          const failureStatus = getPublishingFailureStatus(err);
+          await persistPostPublishFailure(post, channel, err, wsId);
           await logActivity(channel.platform, 'post_published', 'failed', `Publish failed on ${channel.display_name}: ${err.message}`, wsId);
-          await createNotification(`Publishing Failed on ${channel.platform.toUpperCase()}`, `"${post.title || ''}": ${err.message}`, 'publishing', 'error', 'scheduler', post.id, null, wsId);
-          return { id: post.id, platform: channel.platform, channel_name: channel.display_name, channel_id: channel.id, status: 'failed', error: err.message };
+          await createNotification(
+            failureStatus === 'unknown' ? `${channel.platform.toUpperCase()} Publishing Outcome Unknown` : `Publishing Failed on ${channel.platform.toUpperCase()}`,
+            failureStatus === 'unknown'
+              ? `"${post.title || ''}" may have been published. Verify it before retrying.`
+              : `"${post.title || ''}": ${err.message}`,
+            'publishing',
+            failureStatus === 'unknown' ? 'warning' : 'error',
+            'scheduler',
+            post.id,
+            null,
+            wsId
+          );
+          emitPostNotificationEvent('post_failed', {
+            ...buildPublishingEventPayload(channel, post, wsId, err),
+            channel: channel.display_name,
+            title: post.title || '',
+            error: err.message
+          }, wsId);
+          return { id: post.id, platform: channel.platform, channel_name: channel.display_name, channel_id: channel.id, status: failureStatus, error: err.message };
         }
       })
     );
@@ -439,14 +523,15 @@ router.post('/multi', async (req, res) => {
     const formattedResults = results.map(r => r.value);
     const successCount = formattedResults.filter(r => r.status === 'published').length;
     const failCount = formattedResults.filter(r => r.status === 'failed').length;
+    const unknownCount = formattedResults.filter(r => r.status === 'unknown').length;
 
     await createNotification(
       `Multi-Platform Publishing Finished`,
-      `Published to ${successCount}/${formattedResults.length} platform(s).`,
-      'publishing', failCount === 0 ? 'success' : (successCount > 0 ? 'warning' : 'error'), 'scheduler', batchId, null, wsId
+      `Published to ${successCount}/${formattedResults.length} platform(s); ${unknownCount} outcome(s) need verification.`,
+      'publishing', failCount === 0 && unknownCount === 0 ? 'success' : (successCount > 0 ? 'warning' : 'error'), 'scheduler', batchId, null, wsId
     );
 
-    res.json({ success: true, batchId, action: 'publish_now', summary: { total: formattedResults.length, successful: successCount, failed: failCount }, results: formattedResults });
+    res.json({ success: true, batchId, action: 'publish_now', summary: { total: formattedResults.length, successful: successCount, failed: failCount, unknown: unknownCount }, results: formattedResults });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -467,13 +552,26 @@ router.post('/retry-batch/:batchId', async (req, res) => {
         continue;
       }
       try {
-        await execute('UPDATE scheduled_posts SET retry_count = COALESCE(retry_count, 0) + 1 WHERE id = $1 AND workspace_id = $2', [post.id, wsId]);
+        const claimed = await execute(
+          "UPDATE scheduled_posts SET status = 'publishing', retry_count = COALESCE(retry_count, 0) + 1 WHERE id = $1 AND workspace_id = $2 AND status = 'failed'",
+          [post.id, wsId]
+        );
+        if (claimed.rowCount === 0) {
+          retryResults.push({ id: post.id, platform: post.platform, channel_name: channel.display_name, status: 'publishing', error: 'Post is already being processed or its status changed.' });
+          continue;
+        }
         const pubRes = await publishSinglePost(post, channel);
         retryResults.push({ id: post.id, platform: channel.platform, channel_name: channel.display_name, status: 'published', published_url: pubRes.publishedUrl });
       } catch (err) {
-        await execute("UPDATE scheduled_posts SET status = 'failed', error_message = $1 WHERE id = $2 AND workspace_id = $3", [err.message, post.id, wsId]);
-        emitPostNotificationEvent('post_failed', { platform: channel.platform.toUpperCase(), channel: channel.display_name, title: post.title || '', error: err.message }, wsId);
-        retryResults.push({ id: post.id, platform: channel.platform, channel_name: channel.display_name, status: 'failed', error: err.message });
+        const failureStatus = getPublishingFailureStatus(err);
+        await persistPostPublishFailure(post, channel, err, wsId);
+        emitPostNotificationEvent('post_failed', {
+          ...buildPublishingEventPayload(channel, post, wsId, err),
+          channel: channel.display_name,
+          title: post.title || '',
+          error: err.message
+        }, wsId);
+        retryResults.push({ id: post.id, platform: channel.platform, channel_name: channel.display_name, status: failureStatus, error: err.message });
       }
     }
 
@@ -489,17 +587,51 @@ router.post('/:id/publish-now', async (req, res) => {
     const id = Number(req.params.id);
     const post = await queryOne('SELECT * FROM scheduled_posts WHERE id = $1 AND workspace_id = $2', [id, wsId]);
     if (!post) return res.status(404).json({ success: false, error: 'Post not found' });
+    if (post.status === 'unknown') {
+      return res.status(409).json({
+        success: false,
+        status: 'unknown',
+        error: 'The provider may have published this post, but SocialManager did not receive confirmation. Verify it before retrying.'
+      });
+    }
 
     const channel = await resolvePublishingTarget(post.channel_id, wsId);
     if (!channel) return res.status(404).json({ success: false, error: 'Channel or destination not found' });
+
+    const claimed = await execute(
+      "UPDATE scheduled_posts SET status = 'publishing' WHERE id = $1 AND workspace_id = $2 AND status IN ('pending', 'failed', 'draft', 'queued')",
+      [id, wsId]
+    );
+    if (claimed.rowCount === 0) {
+      return res.status(409).json({ success: false, error: `Post is already being processed or cannot be published from status "${post.status}".` });
+    }
 
     try {
       const pubRes = await publishSinglePost(post, channel);
       res.json({ success: true, message: 'Published successfully', publishedUrl: pubRes.publishedUrl });
     } catch (err) {
-      await execute("UPDATE scheduled_posts SET status = 'failed', error_message = $1 WHERE id = $2 AND workspace_id = $3", [err.message, id, wsId]);
-      await createNotification(`Publishing Failed on ${channel.platform.toUpperCase()}`, `"${post.title || ''}": ${err.message}`, 'publishing', 'error', 'scheduler', id, null, wsId);
-      emitPostNotificationEvent('post_failed', { platform: channel.platform.toUpperCase(), channel: channel.display_name, title: post.title || '', error: err.message }, wsId);
+      await persistPostPublishFailure(post, channel, err, wsId);
+      const failureStatus = getPublishingFailureStatus(err);
+      if (post.status !== 'failed') {
+        await createNotification(
+          failureStatus === 'unknown' ? `${channel.platform.toUpperCase()} Publishing Outcome Unknown` : `Publishing Failed on ${channel.platform.toUpperCase()}`,
+          failureStatus === 'unknown'
+            ? `"${post.title || ''}" may have been published. Verify it before retrying.`
+            : `"${post.title || ''}": ${err.message}`,
+          'publishing',
+          failureStatus === 'unknown' ? 'warning' : 'error',
+          'scheduler',
+          id,
+          null,
+          wsId
+        );
+      }
+      emitPostNotificationEvent('post_failed', {
+        ...buildPublishingEventPayload(channel, post, wsId, err),
+        channel: channel.display_name,
+        title: post.title || '',
+        error: err.message
+      }, wsId);
       res.status(500).json({ success: false, error: err.message });
     }
   } catch (err) {

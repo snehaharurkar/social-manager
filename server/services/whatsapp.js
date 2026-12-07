@@ -17,6 +17,8 @@ const {
   qualifyLeadFromConversation
 } = require('./whatsappAi');
 const { resolveWorkspaceMediaFile } = require('./pathSecurity');
+const { getCourseTopicQuery } = require('./knowledge/messagingKnowledge');
+const { logger } = require('./logger');
 
 function renderWhatsAppTemplate(template, vars = {}) {
   const safe = {
@@ -29,6 +31,12 @@ function renderWhatsAppTemplate(template, vars = {}) {
   return String(template || '')
     .replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_, k) => (safe[k] !== undefined && safe[k] !== null ? String(safe[k]) : ''))
     .replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => (safe[k] !== undefined && safe[k] !== null ? String(safe[k]) : ''));
+}
+
+function configEnabled(value, fallback = true) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  return !['0', 'false', 'off', 'no'].includes(String(value).trim().toLowerCase());
 }
 
 async function getHumanEscalationMessage(senderName, account = null, workspaceId = null) {
@@ -526,23 +534,14 @@ async function handleIncomingWhatsAppMessage({
 }) {
   const cleanPhone = formatPhoneNumber(from);
   if (!cleanPhone) return null;
-  const effectiveText = (text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
+  const selectedTopic = getCourseTopicQuery(interactiveReplyId);
+  const effectiveText = (selectedTopic || text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
   if (!effectiveText && !mediaUrl) return null;
 
   let account = await resolveWhatsAppAccount(accountId, phoneNumberId, workspaceId);
   const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
 
-  if (messageId) {
-    const dedupIns = await execute(
-      'INSERT INTO whatsapp_webhook_events (event_key, workspace_id, account_id) VALUES ($1, $2, $3) ON CONFLICT (event_key) DO NOTHING',
-      [`msg:${messageId}`, wsId, accountId || phoneNumberId || '']
-    );
-    if (dedupIns.rowCount === 0) {
-      return { status: 'duplicate_skipped', messageId };
-    }
-  }
-
-  if (!account) {
+  if (!account && isSimulation) {
     account = await saveWhatsAppAccount(
       {
         id: accountId || 'wa_default',
@@ -555,12 +554,39 @@ async function handleIncomingWhatsAppMessage({
     );
     account = await resolveWhatsAppAccount(account.id, null, wsId);
   }
+  if (!account) {
+    logger.warn('whatsapp_inbound_ignored', {
+      reason: 'account_not_found',
+      workspaceId: wsId,
+      accountId: accountId || null,
+      phoneNumberId: phoneNumberId || null
+    });
+    return { status: 'account_not_found' };
+  }
+
+  if (messageId) {
+    const dedupIns = await execute(
+      'INSERT INTO whatsapp_webhook_events (event_key, workspace_id, account_id) VALUES ($1, $2, $3) ON CONFLICT (event_key) DO NOTHING',
+      [`msg:${wsId}:${account.id}:${messageId}`, wsId, account.id]
+    );
+    if (dedupIns.rowCount === 0) {
+      logger.info('whatsapp_inbound_ignored', {
+        reason: 'duplicate_message',
+        workspaceId: wsId,
+        accountId: account.id,
+        messageId
+      });
+      return { status: 'duplicate_skipped', messageId };
+    }
+  }
 
   if (!isSimulation && phoneNumberId) {
     await execute("UPDATE whatsapp_accounts SET webhook_status = 'verified', last_webhook_at = NOW() WHERE id = $1", [account.id]);
   }
 
-  const rawMsgId = messageId || `wa_in_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const rawMsgId = messageId
+    ? `wa_in_${account.id}_${messageId}`
+    : `wa_in_${account.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const { contact, isNewContact } = await upsertContactOnInbound(wsId, account.id, cleanPhone, senderName);
 
   try {
@@ -570,7 +596,14 @@ async function handleIncomingWhatsAppMessage({
        WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 AND status = 'active'`,
       [wsId, account.id, cleanPhone]
     );
-  } catch {}
+  } catch (err) {
+    logger.warn('whatsapp_followup_stop_failed', {
+      workspaceId: wsId,
+      accountId: account.id,
+      contactId: contact.id,
+      error: err.message
+    });
+  }
 
   await execute(
     `INSERT INTO whatsapp_messages (
@@ -616,7 +649,14 @@ async function handleIncomingWhatsAppMessage({
          WHERE id = $4`,
         [nextName, nextEmail, JSON.stringify({ ...prevCf, ...parsedFlow }), contact.id]
       );
-    } catch {}
+    } catch (err) {
+      logger.warn('whatsapp_flow_submission_persist_failed', {
+        workspaceId: wsId,
+        accountId: account.id,
+        contactId: contact.id,
+        error: err.message
+      });
+    }
   }
 
   await logActivity('whatsapp', 'whatsapp_message', 'success', `[${account.account_name}] Inbound from ${senderName || cleanPhone}: "${effectiveText.slice(0, 50)}"`, wsId);
@@ -645,12 +685,29 @@ async function handleIncomingWhatsAppMessage({
         senderName: account.account_name,
         workspaceId: wsId
       });
-    } catch {}
+    } catch (err) {
+      logger.warn('whatsapp_opt_out_confirmation_failed', {
+        workspaceId: wsId,
+        accountId: account.id,
+        contactId: contact.id,
+        messageId: messageId || null,
+        error: err.message
+      });
+    }
     return { type: 'opted_out', reply: byeText, contactId: contact.id };
   }
 
   if (contact.opt_in_status === 'opted_out' && optInWords.includes(lowerMsg)) {
     await execute("UPDATE whatsapp_contacts SET opt_in_status = 'opted_in', opted_out_at = NULL, updated_at = NOW() WHERE id = $1", [contact.id]);
+  } else if (contact.opt_in_status === 'opted_out') {
+    logger.info('whatsapp_inbound_ignored', {
+      reason: 'contact_opted_out',
+      workspaceId: wsId,
+      accountId: account.id,
+      contactId: contact.id,
+      messageId: messageId || null
+    });
+    return { type: 'opted_out_no_reply', contactId: contact.id, reply: null };
   }
 
   try {
@@ -686,13 +743,28 @@ async function handleIncomingWhatsAppMessage({
   } catch {}
 
   const aiCfg = account.aiConfig || {};
-  const autoReplyEnabled = aiCfg.enabled !== false && aiCfg.autoReplyEnabled !== false;
+  const autoReplyEnabled = configEnabled(aiCfg.enabled) && configEnabled(aiCfg.autoReplyEnabled);
+  if (!autoReplyEnabled) {
+    logger.info('whatsapp_inbound_ignored', {
+      reason: 'auto_reply_disabled',
+      workspaceId: wsId,
+      accountId: account.id,
+      messageId: messageId || null
+    });
+    return { type: 'received_no_autoreply', contactId: contact.id, reply: null };
+  }
 
   if (contact.ai_paused) {
     const pauseExpired = contact.ai_paused_until && Date.now() >= Date.parse(contact.ai_paused_until);
     if (pauseExpired) {
       await execute('UPDATE whatsapp_contacts SET ai_paused = 0, ai_paused_until = NULL WHERE id = $1', [contact.id]);
     } else {
+      logger.info('whatsapp_inbound_ignored', {
+        reason: 'human_handoff_paused',
+        workspaceId: wsId,
+        accountId: account.id,
+        contactId: contact.id
+      });
       return { type: 'ai_paused_human_takeover', contactId: contact.id, reply: null };
     }
   }
@@ -747,10 +819,6 @@ async function handleIncomingWhatsAppMessage({
     } catch (err) {
       console.error('[WhatsApp Welcome Send Error]:', err.message);
     }
-  }
-
-  if (!autoReplyEnabled) {
-    return { type: 'received_no_autoreply', contactId: contact.id, reply: null };
   }
 
   if (aiCfg.handoffEnabled !== false && isHumanEscalationRequested(effectiveText, aiCfg.handoffKeywords)) {
@@ -823,7 +891,9 @@ async function handleIncomingWhatsAppMessage({
     await sendRichWhatsAppMessage({
       accountId: account.id,
       toPhone: cleanPhone,
+      messageType: aiResult.interactive ? 'interactive' : 'text',
       content: aiResult.answer,
+      interactive: aiResult.interactive || null,
       allowSimulated: isSimulation,
       aiGenerated: true,
       modelUsed: `${aiResult.provider}:${aiResult.model}`,

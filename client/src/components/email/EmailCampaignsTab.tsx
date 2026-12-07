@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Copy,
+  ChevronLeft,
+  ChevronRight,
   Edit2,
   Eye,
   LayoutTemplate,
@@ -10,6 +12,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Save,
   Send,
   Smartphone,
@@ -18,7 +21,14 @@ import {
   Users
 } from 'lucide-react';
 import { api } from '../../api';
-import type { EmailAccount, EmailCampaign, EmailTemplate } from '../../types';
+import type { EmailAccount, EmailCampaign, EmailContact, EmailTemplate } from '../../types';
+import {
+  filterRecipientContacts,
+  normalizeRecipientContacts,
+  paginateRecipientContacts,
+  setRecipientSelection,
+  type RecipientContact
+} from './recipientSelection';
 
 interface SectionBlock {
   id: string;
@@ -98,6 +108,12 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
   const [sendingTestId, setSendingTestId] = useState<number | null>(null);
   const [recipientsModalCamp, setRecipientsModalCamp] = useState<EmailCampaign | null>(null);
   const [recipientsList, setRecipientsList] = useState<any[]>([]);
+  const [recipientCandidates, setRecipientCandidates] = useState<EmailContact[]>([]);
+  const [selectedRecipients, setSelectedRecipients] = useState<Map<string, RecipientContact>>(new Map());
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [recipientPage, setRecipientPage] = useState(0);
+  const [recipientsLoading, setRecipientsLoading] = useState(false);
+  const [dispatchPreview, setDispatchPreview] = useState<{ campaign: EmailCampaign; recipients: any[] } | null>(null);
 
   // Template Builder State
   const [tplCategoryFilter, setTplCategoryFilter] = useState('all');
@@ -138,6 +154,73 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!showCampForm) return;
+    let active = true;
+    setRecipientsLoading(true);
+    const params: Record<string, string> = { campaignEligible: 'true' };
+    if (campForm.list_id) params.listId = campForm.list_id;
+    if (campForm.segment_id) params.segmentId = campForm.segment_id;
+    api.getEmailContacts(params)
+      .then((rows) => {
+        if (active) setRecipientCandidates(normalizeRecipientContacts(rows));
+      })
+      .catch((err: any) => {
+        if (active) onNotify('err', err.message || 'Failed to load eligible recipients.');
+      })
+      .finally(() => {
+        if (active) setRecipientsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showCampForm, campForm.list_id, campForm.segment_id]);
+
+  const loadAllCampaignRecipients = async (campaignId: number) => {
+    const rows: any[] = [];
+    let offset = 0;
+    let total = 0;
+    do {
+      const page = await api.getCampaignRecipientsPage(campaignId, 500, offset);
+      if (page.recipients.length === 0) break;
+      rows.push(...page.recipients);
+      total = page.total;
+      offset += page.recipients.length;
+    } while (offset < total && offset > 0);
+    return rows;
+  };
+
+  const openDispatchPreview = async (campaign: EmailCampaign) => {
+    try {
+      const recipients = await loadAllCampaignRecipients(campaign.id);
+      const pending = recipients.filter((recipient) =>
+        recipient.status === 'pending' && String(recipient.email || '').trim()
+      );
+      if (pending.length === 0) {
+        onNotify('err', 'This campaign has no pending selected recipients. Edit the campaign and select eligible recipients first.');
+        return;
+      }
+      setDispatchPreview({ campaign, recipients: pending });
+    } catch (err: any) {
+      onNotify('err', err.message || 'Failed to load the campaign recipient preview.');
+    }
+  };
+
+  const confirmCampaignDispatch = async () => {
+    if (!dispatchPreview) return;
+    try {
+      await api.dispatchEmailCampaign(dispatchPreview.campaign.id, {
+        action: 'send_now',
+        explicit_recipients: dispatchPreview.recipients.map((recipient) => ({ email: recipient.email }))
+      });
+      onNotify('ok', `Campaign "${dispatchPreview.campaign.name}" queued for ${dispatchPreview.recipients.length} selected recipient(s).`);
+      setDispatchPreview(null);
+      await loadData();
+    } catch (err: any) {
+      onNotify('err', err.message || 'Failed to queue the campaign.');
+    }
+  };
+
+  useEffect(() => {
     if (!tplForm.body_html) {
       setTplForm(f => ({ ...f, body_html: compileBlocksToEmailHtml(blocks, brandCfg) }));
     }
@@ -155,6 +238,7 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
       await api.saveEmailCampaign({
         id: editingCampId || undefined,
         ...campForm,
+        explicit_recipients: Array.from(selectedRecipients.values()).map(({ email, name, company }) => ({ email, name, company })),
         account_id: campForm.account_id || null,
         template_id: campForm.template_id ? Number(campForm.template_id) : null,
         list_id: campForm.list_id ? Number(campForm.list_id) : null,
@@ -229,6 +313,10 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
   const filteredTemplates = tplCategoryFilter === 'all'
     ? templates
     : templates.filter(t => t.category === tplCategoryFilter);
+  const filteredRecipientCandidates = filterRecipientContacts(recipientCandidates, recipientSearch);
+  const recipientPageSize = 25;
+  const pagedRecipientCandidates = paginateRecipientContacts(filteredRecipientCandidates, recipientPage, recipientPageSize);
+  const recipientPageCount = Math.max(1, Math.ceil(filteredRecipientCandidates.length / recipientPageSize));
 
   return (
     <div className="space-y-5">
@@ -272,6 +360,9 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                 scheduled_at: '',
                 repeat_interval: 'none'
               });
+              setSelectedRecipients(new Map());
+              setRecipientSearch('');
+              setRecipientPage(0);
               setShowCampForm(true);
             }}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5"
@@ -373,6 +464,111 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                   </select>
                 </div>
               </div>
+
+              <section className="rounded-xl border border-slate-200 p-3 space-y-3" aria-label="Campaign recipient selection">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-bold text-slate-800">Select Campaign Recipients</h4>
+                    <p className="text-[11px] text-slate-500">
+                      {selectedRecipients.size} selected / {recipientCandidates.length} eligible recipients. Invalid and suppressed addresses are excluded.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRecipients((current) => setRecipientSelection(current, recipientCandidates, true))}
+                      className="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold"
+                    >
+                      Select all eligible
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRecipients((current) => setRecipientSelection(current, filteredRecipientCandidates, true))}
+                      className="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold"
+                    >
+                      Select filtered
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRecipients((current) => setRecipientSelection(current, filteredRecipientCandidates, false))}
+                      className="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold"
+                    >
+                      Deselect filtered
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRecipients(new Map())}
+                      className="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold"
+                    >
+                      Deselect all
+                    </button>
+                  </div>
+                </div>
+
+                <label className="relative block">
+                  <Search className="absolute left-2.5 top-2 w-3.5 h-3.5 text-slate-400" />
+                  <input
+                    value={recipientSearch}
+                    onChange={(event) => {
+                      setRecipientSearch(event.target.value);
+                      setRecipientPage(0);
+                    }}
+                    placeholder="Search recipients by name, email or company"
+                    className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-3"
+                  />
+                </label>
+
+                <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-100">
+                  {recipientsLoading ? (
+                    <p className="p-5 text-center text-slate-400">Loading eligible recipients...</p>
+                  ) : pagedRecipientCandidates.length === 0 ? (
+                    <p className="p-5 text-center text-slate-400">No eligible recipients match this audience and search.</p>
+                  ) : pagedRecipientCandidates.map((contact) => {
+                    const email = String(contact.email).trim().toLowerCase();
+                    return (
+                      <label key={email} className="flex cursor-pointer items-center gap-2 px-2.5 py-2 hover:bg-slate-50">
+                        <input
+                          type="checkbox"
+                          checked={selectedRecipients.has(email)}
+                          onChange={(event) => setSelectedRecipients((current) => setRecipientSelection(current, [contact], event.target.checked))}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-semibold text-slate-800">{contact.name || email}</span>
+                          <span className="block truncate text-[10px] text-slate-500">{email}{contact.company ? ` · ${contact.company}` : ''}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] text-slate-500">
+                    {filteredRecipientCandidates.length} filtered recipient(s)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button type="button" disabled={recipientPage === 0} onClick={() => setRecipientPage((page) => Math.max(0, page - 1))} className="rounded border border-slate-200 p-1 disabled:opacity-40" aria-label="Previous recipient page">
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="text-[10px] text-slate-500">Page {recipientPage + 1} of {recipientPageCount}</span>
+                    <button type="button" disabled={recipientPage + 1 >= recipientPageCount} onClick={() => setRecipientPage((page) => Math.min(recipientPageCount - 1, page + 1))} className="rounded border border-slate-200 p-1 disabled:opacity-40" aria-label="Next recipient page">
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {selectedRecipients.size > 0 && (
+                  <details className="rounded-lg bg-indigo-50/60 p-2">
+                    <summary className="cursor-pointer font-semibold text-indigo-800">
+                      Review exact selected recipients ({selectedRecipients.size})
+                    </summary>
+                    <ul className="mt-2 max-h-32 space-y-1 overflow-y-auto text-[10px] text-slate-700">
+                      {Array.from(selectedRecipients.values()).sort((a, b) => a.email.localeCompare(b.email)).map((contact) => (
+                        <li key={contact.email}>{contact.email}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </section>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -491,6 +687,8 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                         <span>Recipients: <strong>{c.total_recipients}</strong></span>
                         <span>Sent: <strong className="text-emerald-700">{c.sent_count}</strong></span>
                         <span>Failed: <strong className="text-rose-700">{c.failed_count}</strong></span>
+                        <span>Bounced: <strong>{c.bounce_count}</strong></span>
+                        <span>Suppressed: <strong>{c.suppressed_count || 0}</strong></span>
                         <span>Opens: <strong>{c.open_count}</strong></span>
                         <span>Clicks: <strong>{c.click_count}</strong></span>
                         <span>Replies: <strong>{c.reply_count}</strong></span>
@@ -520,18 +718,9 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                         {sendingTestId === c.id ? 'Sending...' : 'Test'}
                       </button>
 
-                      {c.status !== 'completed' && c.status !== 'running' && (
+                      {!['completed', 'running', 'queued', 'scheduled'].includes(c.status) && (
                         <button
-                          onClick={async () => {
-                            try {
-                              await api.dispatchEmailCampaign(c.id, { action: 'send_now' });
-                              onNotify('ok', `Campaign "${c.name}" dispatched!`);
-                              await loadData();
-                            } catch (err: any) {
-                              onNotify('err', err.message);
-                              await loadData();
-                            }
-                          }}
+                          onClick={() => openDispatchPreview(c)}
                           className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold flex items-center gap-1"
                         >
                           <Play className="w-3 h-3" /> Send Now
@@ -600,7 +789,7 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                       </button>
 
                       <button
-                        onClick={() => {
+                        onClick={async () => {
                           setEditingCampId(c.id);
                           setCampForm({
                             name: c.name,
@@ -618,6 +807,20 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                             scheduled_at: c.scheduled_at ? c.scheduled_at.slice(0, 16) : '',
                             repeat_interval: c.repeat_interval || 'none'
                           });
+                          setRecipientSearch('');
+                          setRecipientPage(0);
+                          try {
+                            const rows = await loadAllCampaignRecipients(c.id);
+                            const pendingSelection = new Map<string, RecipientContact>();
+                            for (const recipient of rows) {
+                              if (recipient.status !== 'pending' || !recipient.email) continue;
+                              const email = String(recipient.email).trim().toLowerCase();
+                              pendingSelection.set(email, { email, name: recipient.name || email });
+                            }
+                            setSelectedRecipients(pendingSelection);
+                          } catch (err: any) {
+                            onNotify('err', err.message || 'Failed to load saved campaign recipients.');
+                          }
                           setShowCampForm(true);
                         }}
                         className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50"
@@ -880,6 +1083,40 @@ export const EmailCampaignsTab: React.FC<EmailCampaignsTabProps> = ({
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {dispatchPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-2xl space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <div>
+                <h3 className="font-bold text-slate-900">Confirm Campaign Recipients</h3>
+                <p className="text-slate-500">
+                  {dispatchPreview.campaign.name} will be queued for exactly {dispatchPreview.recipients.length} selected recipient(s).
+                </p>
+              </div>
+              <button type="button" onClick={() => setDispatchPreview(null)} className="text-slate-400 hover:text-slate-700" aria-label="Close recipient confirmation">✕</button>
+            </div>
+            <ul className="max-h-80 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-100">
+              {dispatchPreview.recipients.map((recipient) => (
+                <li key={`${recipient.id}-${recipient.email}`} className="px-2.5 py-2 text-slate-700">
+                  {recipient.email}
+                </li>
+              ))}
+            </ul>
+            <p className="text-[10px] text-slate-500">
+              Suppression and address validity are checked again by the server before each send.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setDispatchPreview(null)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold">
+                Cancel
+              </button>
+              <button type="button" onClick={confirmCampaignDispatch} className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-700">
+                Confirm &amp; Queue Send
+              </button>
             </div>
           </div>
         </div>

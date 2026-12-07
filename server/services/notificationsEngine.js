@@ -1,5 +1,5 @@
 const { query, queryOne, execute, getSetting, logActivity, logAutomationExecution, parseJsonField } = require('../db');
-const { getCurrentWorkspaceId } = require('./requestContext');
+const { getCurrentWorkspaceId, getContext } = require('./requestContext');
 const { ensureExtendedSchema } = require('./schemaUpgrades');
 
 function escapeHtml(value) {
@@ -26,6 +26,14 @@ function renderNotificationTemplate(template, payload = {}) {
  */
 async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
   const wsId = getCurrentWorkspaceId(options.workspaceId || payload.workspaceId);
+  const eventPayload = {
+    ...payload,
+    eventType,
+    jobId: payload.jobId || getContext().jobId || null
+  };
+  const eventDedupKey = options.dedupKey || (
+    eventPayload.postId ? `${eventType}:post:${eventPayload.postId}` : null
+  );
   await ensureExtendedSchema(wsId);
 
   const rules = options.ruleId
@@ -37,34 +45,34 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
   }
 
   const botToken = ((await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
-  const defaultChatId = ((await getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID', wsId)) || (await getSetting('TELEGRAM_CHANNEL_ID', wsId)) || '').trim();
+  const defaultChatId = ((await getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID', wsId)) || '').trim();
 
   // Lazy require avoids circular load with telegram.js
   const { sendRichTelegramMessage } = require('./telegram');
 
   const results = [];
   for (const rule of rules) {
-    const dedupKey = options.dedupKey ? `${wsId}:${rule.id}:${options.dedupKey}` : null;
+    const dedupKey = eventDedupKey ? `${wsId}:${rule.id}:${eventDedupKey}` : null;
     if (dedupKey) {
       const existing = await queryOne(
-        'SELECT id FROM telegram_notification_logs WHERE event_dedup_key = $1 AND workspace_id = $2',
+        'SELECT id, status FROM telegram_notification_logs WHERE event_dedup_key = $1 AND workspace_id = $2',
         [dedupKey, wsId]
       );
-      if (existing) {
+      if (existing && !options.forceRetry) {
         results.push({ ruleId: rule.id, status: 'deduplicated' });
         continue;
       }
     }
 
     const targetChat = (rule.chat_id || options.chatId || defaultChatId || '').trim();
-    const messageText = renderNotificationTemplate(rule.template, payload);
+    const messageText = renderNotificationTemplate(rule.template, eventPayload);
 
     if (!botToken || !targetChat) {
       const reason = !botToken ? 'Telegram Bot Token is not configured.' : 'No destination Telegram Chat/Channel ID configured.';
       await execute(
         `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, error_message, event_dedup_key)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'skipped', $7, $8)`,
-        [wsId, rule.id, eventType, targetChat || null, messageText, JSON.stringify(payload), reason, dedupKey]
+        [wsId, rule.id, eventType, targetChat || null, messageText, JSON.stringify(eventPayload), reason, dedupKey]
       );
 
       await execute(
@@ -93,7 +101,7 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
       await execute(
         `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, telegram_message_id, event_dedup_key)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'sent', $7, $8)`,
-        [wsId, rule.id, eventType, targetChat, messageText, JSON.stringify(payload), sendRes.messageId, dedupKey]
+        [wsId, rule.id, eventType, targetChat, messageText, JSON.stringify(eventPayload), sendRes.messageId, dedupKey]
       );
 
       await execute(
@@ -125,7 +133,7 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
       await execute(
         `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, error_message, event_dedup_key)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'failed', $7, $8)`,
-        [wsId, rule.id, eventType, targetChat, messageText, JSON.stringify(payload), err.message, dedupKey]
+        [wsId, rule.id, eventType, targetChat, messageText, JSON.stringify(eventPayload), err.message, dedupKey]
       );
 
       await execute(
@@ -147,9 +155,9 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
     try {
       const { triggerEmailEvent } = require('./emailAutomationEngine');
       triggerEmailEvent(eventType, {
-        ...payload,
+        ...eventPayload,
         workspaceId: wsId,
-        email: payload.email || (typeof payload.contact === 'string' && payload.contact.includes('@') ? payload.contact : undefined)
+        email: eventPayload.email || (typeof eventPayload.contact === 'string' && eventPayload.contact.includes('@') ? eventPayload.contact : undefined)
       }).catch(() => {});
     } catch {}
 
@@ -158,11 +166,11 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
         const { triggerApplicationEvent } = require('./whatsappAutomationEngine');
         triggerApplicationEvent({
           workspaceId: wsId,
-          accountId: payload.whatsappAccountId || '',
+          accountId: eventPayload.whatsappAccountId || '',
           eventType,
           payload: {
-            ...payload,
-            phone_number: payload.phone_number || payload.phone || (typeof payload.contact === 'string' && !payload.contact.includes('@') ? payload.contact : undefined)
+            ...eventPayload,
+            phone_number: eventPayload.phone_number || eventPayload.phone || (typeof eventPayload.contact === 'string' && !eventPayload.contact.includes('@') ? eventPayload.contact : undefined)
           }
         }).catch(() => {});
       } catch {}
@@ -185,7 +193,8 @@ async function retryNotificationLog(logId, workspaceId = null) {
   return await triggerNotificationEvent(row.event_type, payload, {
     workspaceId: wsId,
     ruleId: row.rule_id || undefined,
-    chatId: row.chat_id || undefined
+    chatId: row.chat_id || undefined,
+    forceRetry: row.status !== 'sent'
   });
 }
 

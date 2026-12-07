@@ -44,6 +44,7 @@ function createApp() {
   const toolsRoutes = require('./routes/tools');
   const missionsRoutes = require('./routes/missions');
   const commentEngagementRoutes = require('./routes/commentEngagement');
+  const knowledgeRoutes = require('./routes/knowledge');
 
   const app = express();
   app.set('trust proxy', 1);
@@ -98,7 +99,7 @@ function createApp() {
     ['/api/whatsapp/webhook', '/api/instagram/webhook', '/api/telegram/webhook', '/api/calling/webhook', '/api/email/webhooks'],
     webhookLimiter
   );
-  app.use('/api/upload', uploadLimiter);
+  app.use(['/api/upload', '/api/knowledge/documents'], uploadLimiter);
   app.use(['/api/copilot', '/api/email/ai', '/api/whatsapp/ai'], aiLimiter);
   app.use('/api', enforceApiAuthPolicy);
 
@@ -148,6 +149,7 @@ function createApp() {
   app.use('/api/tools', toolsRoutes);
   app.use('/api/missions', missionsRoutes);
   app.use('/api/comment-engagement', commentEngagementRoutes);
+  app.use('/api/knowledge', knowledgeRoutes);
 
   // Global JSON & Express Error Handler (sanitized against accidental secret leakage)
   app.use((err, req, res, next) => {

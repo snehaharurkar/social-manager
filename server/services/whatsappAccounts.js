@@ -86,14 +86,27 @@ async function getWhatsAppAccount(id, { includeSecrets = false, workspaceId = nu
 async function resolveWhatsAppAccount(accountId = null, phoneNumberId = null, workspaceId = null) {
   let row = null;
   if (phoneNumberId) {
-    row = await queryOne('SELECT * FROM whatsapp_accounts WHERE phone_number_id = $1', [String(phoneNumberId).trim()]);
+    const params = [String(phoneNumberId).trim()];
+    let sql = 'SELECT * FROM whatsapp_accounts WHERE phone_number_id = $1';
+    if (workspaceId) {
+      params.push(getCurrentWorkspaceId(workspaceId));
+      sql += ' AND workspace_id = $2';
+    }
+    sql += ' ORDER BY created_at ASC LIMIT 2';
+    const matches = await query(sql, params);
+    if (matches.length > 1) {
+      throw new Error('WhatsApp phone number ID resolves to multiple accounts; provide a workspace-scoped account.');
+    }
+    row = matches[0] || null;
+    if (!row || (accountId && accountId !== 'all' && String(row.id) !== String(accountId))) return null;
   }
   const wsId = getCurrentWorkspaceId(workspaceId || row?.workspace_id);
-  if (!row && accountId && accountId !== 'all') {
+  if (!phoneNumberId && !row && accountId && accountId !== 'all') {
     row = workspaceId
       ? await queryOne('SELECT * FROM whatsapp_accounts WHERE id = $1 AND workspace_id = $2', [String(accountId).trim(), wsId])
       : await queryOne('SELECT * FROM whatsapp_accounts WHERE id = $1', [String(accountId).trim()]);
   }
+  if (!row && !phoneNumberId && accountId && accountId !== 'all') return null;
   if (!row) {
     row = await queryOne(
       "SELECT * FROM whatsapp_accounts WHERE workspace_id = $1 ORDER BY is_default DESC, CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",

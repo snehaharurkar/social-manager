@@ -98,7 +98,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
   const drafts = posts.filter(p => p.is_draft === 1);
   const scheduled = posts.filter(p => p.status === 'pending' && (!p.is_draft || p.is_draft === 0));
   const published = posts.filter(p => p.status === 'published');
-  const failed = posts.filter(p => p.status === 'failed');
+  const failed = posts.filter(p => p.status === 'failed' || p.status === 'unknown');
 
   const getFilteredList = () => {
     let list: ScheduledPost[] = [];
@@ -357,6 +357,10 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-100 text-rose-800">
                             <AlertCircle className="w-3 h-3 text-rose-600" /> Failed
                           </span>
+                        ) : post.status === 'unknown' ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
+                            <AlertCircle className="w-3 h-3 text-amber-600" /> Verify outcome
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
                             <Clock className="w-3 h-3 text-amber-600" /> Scheduled
@@ -374,7 +378,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
 
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
-                          {post.status !== 'published' && (
+                          {post.status !== 'published' && post.status !== 'unknown' && post.status !== 'publishing' && (
                             <button
                               onClick={() => {
                                 setEditingPost(post);

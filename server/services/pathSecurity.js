@@ -10,7 +10,7 @@ if (!fs.existsSync(LOCAL_UPLOADS_DIR)) {
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ALLOWED_MEDIA_EXTENSIONS = /\.(mp4|mov|avi|mkv|webm|m4v|jpg|jpeg|png|webp|gif|pdf|csv|xlsx|xls|doc|docx|ppt|pptx|txt|json|ics|zip|mp3|ogg|wav)$/i;
+const ALLOWED_MEDIA_EXTENSIONS = /\.(mp4|mov|avi|mkv|webm|m4v|jpg|jpeg|png|webp|gif|pdf|csv|xlsx|xls|doc|docx|ppt|pptx|txt|md|markdown|json|ics|zip|mp3|ogg|wav)$/i;
 const ALLOWED_SPREADSHEET_EXTENSIONS = /\.(xlsx|xls|csv)$/i;
 
 /**

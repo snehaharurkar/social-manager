@@ -8,6 +8,8 @@ const router = express.Router();
 const { query, queryOne, execute, getSetting, parseJsonField, decryptChannelRow } = require('../db');
 const { verifyMetaHmacSignature, persistWebhookOutboxEvent, computeBodyHash } = require('../middleware/webhookSecurity');
 const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
+const { sanitizeForLogs } = require('../services/cryptoVault');
+const { logger } = require('../services/logger');
 const { hasPermission } = require('../middleware/auth');
 const {
   DEFAULT_COMMENT_AGENT_SETTINGS,
@@ -339,6 +341,59 @@ router.post('/comments/ingest', async (req, res) => {
     });
 
     return res.status(result.deduplicated ? 200 : 201).json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/comments/:id/retry-analysis', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const comment = await queryOne(
+      'SELECT * FROM social_comments WHERE id = $1 AND workspace_id = $2',
+      [req.params.id, wsId]
+    );
+    if (!comment) return res.status(404).json({ success: false, error: 'Comment not found in your workspace.' });
+    const latestAnalysisEvent = await queryOne(
+      `SELECT event_type FROM comment_events
+       WHERE workspace_id = $1 AND social_comment_id = $2
+         AND event_type IN ('analysis_failed', 'analysis_completed')
+       ORDER BY created_at DESC LIMIT 1`,
+      [wsId, comment.id]
+    );
+    if (comment.status !== 'failed' || latestAnalysisEvent?.event_type !== 'analysis_failed') {
+      return res.status(409).json({ success: false, error: 'Only comments with a failed analysis can be retried.' });
+    }
+
+    const channelRow = await queryOne(
+      'SELECT * FROM channels WHERE id = $1 AND workspace_id = $2',
+      [comment.channel_id, wsId]
+    );
+    if (!channelRow) return res.status(404).json({ success: false, error: 'Connected account not found in your workspace.' });
+
+    const result = await ingestAndProcessComment({
+      workspaceId: wsId,
+      channel: decryptChannelRow(channelRow),
+      autoExecute: false,
+      actor: req.user,
+      normalizedComment: {
+        platform: comment.platform,
+        platformCommentId: comment.platform_comment_id,
+        parentCommentId: comment.parent_comment_id,
+        rootCommentId: comment.root_comment_id,
+        postId: comment.post_id,
+        postTitle: comment.post_title,
+        postCaption: comment.post_caption,
+        authorId: comment.author_id,
+        authorUsername: comment.author_username,
+        authorName: comment.author_name,
+        commentText: comment.comment_text,
+        commentedAt: comment.commented_at,
+        rawMetadata: comment.raw_metadata
+      }
+    });
+
+    return res.json({ success: true, ...result });
   } catch (err) {
     return res.status(err.statusCode || 500).json({ success: false, error: err.message });
   }
@@ -695,6 +750,10 @@ router.get('/analytics', async (req, res) => {
 });
 
 router.post('/sync/:channelId', async (req, res) => {
+  let syncContext = {
+    workspaceId: req.user?.workspaceId || null,
+    channelId: req.params.channelId
+  };
   try {
     const wsId = req.user.workspaceId;
     const channelRow = await queryOne(`SELECT * FROM channels WHERE id = $1 AND workspace_id = $2`, [
@@ -704,10 +763,30 @@ router.post('/sync/:channelId', async (req, res) => {
     if (!channelRow) {
       return res.status(404).json({ success: false, error: 'Channel not found in workspace.' });
     }
-    const result = await syncCommentsForChannel({ workspaceId: wsId, channel: decryptChannelRow(channelRow), autoExecute: true });
+    const channel = decryptChannelRow(channelRow);
+    const metadata = parseJsonField(channel.metadata, {});
+    syncContext = {
+      ...syncContext,
+      platform: channel.platform,
+      provider: metadata.provider || channel.platform,
+      providerConnectionId: metadata.connectionId || null
+    };
+    const result = await syncCommentsForChannel({ workspaceId: wsId, channel, autoExecute: true });
     return res.json({ success: true, ...result });
   } catch (err) {
-    return res.status(err.statusCode || 500).json({ success: false, error: err.message });
+    const errorMessage = sanitizeForLogs(String(err?.message || 'Comment sync failed'))
+      .replace(/([?&](?:access_token|token|api_key|key|secret)=)[^&\s]*/gi, '$1[REDACTED]')
+      .slice(0, 500);
+    logger.error('comment_engagement_sync_failed', {
+      ...syncContext,
+      stage: err?.stage || null,
+      errorName: err?.name || null,
+      errorCode: err?.code || null,
+      providerErrorCode: err?.providerErrorCode || null,
+      upstreamStatus: err?.upstreamStatus || null,
+      error: errorMessage
+    });
+    return res.status(err?.statusCode || 500).json({ success: false, error: errorMessage });
   }
 });
 

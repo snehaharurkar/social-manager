@@ -101,7 +101,7 @@ export interface ScheduledPost {
   platform_meta_json?: string;
   published_url?: string;
   scheduled_at: string;
-  status: 'pending' | 'published' | 'failed' | 'draft' | 'publishing';
+  status: 'pending' | 'published' | 'failed' | 'draft' | 'publishing' | 'unknown';
   published_at?: string;
   error_message?: string;
   is_draft?: number;
@@ -1000,6 +1000,7 @@ export interface EmailCampaign {
   click_count: number;
   reply_count: number;
   bounce_count: number;
+  suppressed_count?: number;
   last_error?: string | null;
   created_at: string;
 }

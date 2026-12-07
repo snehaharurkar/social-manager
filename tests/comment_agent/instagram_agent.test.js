@@ -6,6 +6,7 @@ const { setSetting, encryptChannelToken, DEFAULT_WORKSPACE_ID } = require('../..
 const { resetTestDatabase, createAppAndAdminSession } = require('../helpers/testHarness');
 const { processOutboxEventById } = require('../../server/jobs/outboxDispatcher');
 const { executeTool } = require('../../server/services/toolGateway');
+const { logger } = require('../../server/services/logger');
 
 function signMetaPayload(payload, secret) {
   const raw = JSON.stringify(payload);
@@ -441,5 +442,43 @@ describe('Phase 3 Stage A: AI Comment Engagement Agent — Instagram Integration
     expect(analytics.status).toBe(200);
     expect(analytics.body.analytics.publishedReplies).toBe(1);
     expect(analytics.body.analytics.escalated).toBe(1);
+  });
+
+  it('fails closed and logs safe provider diagnostics for Uplika comment sync', async () => {
+    const channelId = `ig_uplika_sync_test_${Date.now()}`;
+    const secret = 'uplika-secret-must-not-be-logged';
+    const logSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    await execute(
+      `INSERT INTO channels (id, workspace_id, platform, platform_id, display_name, username, access_token, metadata, status)
+       VALUES ($1, $2, 'instagram', 'conn_uplika_sync_test', 'Uplika test IG', '@uplika_test', $3, $4::jsonb, 'active')`,
+      [
+        channelId,
+        defaultWsId,
+        encryptChannelToken(secret),
+        JSON.stringify({ provider: 'uplika', connectionId: 'conn_uplika_sync_test' })
+      ]
+    );
+
+    try {
+      const response = await request(app)
+        .post(`/api/comment-engagement/sync/${channelId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(response.status).toBe(501);
+      expect(response.body.error).toContain('no Uplika comment retrieval adapter is configured');
+      const logCall = logSpy.mock.calls.find(([eventName]) => eventName === 'comment_engagement_sync_failed');
+      expect(logCall?.[1]).toMatchObject({
+        workspaceId: defaultWsId,
+        channelId,
+        platform: 'instagram',
+        provider: 'uplika',
+        providerConnectionId: 'conn_uplika_sync_test',
+        stage: 'provider_selection',
+        errorCode: 'UNSUPPORTED_COMMENT_SYNC_PROVIDER'
+      });
+      expect(JSON.stringify(logCall?.[1])).not.toContain(secret);
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

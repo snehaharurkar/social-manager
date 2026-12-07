@@ -144,7 +144,17 @@ async function ingestAndProcessComment({
       `SELECT * FROM social_comments WHERE workspace_id = $1 AND platform = $2 AND platform_comment_id = $3`,
       [wsId, channel.platform, platformCommentId]
     );
-    if (existingComment) {
+    const latestAnalysisEvent = existingComment?.status === 'failed'
+      ? await queryOne(
+          `SELECT event_type FROM comment_events
+           WHERE workspace_id = $1 AND social_comment_id = $2
+             AND event_type IN ('analysis_failed', 'analysis_completed')
+           ORDER BY created_at DESC LIMIT 1`,
+          [wsId, existingComment.id]
+        )
+      : null;
+    const retryableAnalysisFailure = latestAnalysisEvent?.event_type === 'analysis_failed';
+    if (existingComment && !retryableAnalysisFailure) {
       const updatedExisting = await queryOne(
         `UPDATE social_comments SET duplicate_count = duplicate_count + 1, updated_at = NOW() WHERE id = $1 RETURNING *`,
         [existingComment.id]
@@ -177,10 +187,18 @@ async function ingestAndProcessComment({
       });
 
     // 3. Conversation upsert + store `social_comments` + mirror to legacy `comments` table
-    const conversation = await resolveOrCreateConversation({ workspaceId: wsId, channel, normalizedComment });
-    const socialCommentId = crypto.randomUUID();
+    const conversation = existingComment?.conversation_id
+      ? await queryOne('SELECT * FROM comment_conversations WHERE id = $1 AND workspace_id = $2', [existingComment.conversation_id, wsId])
+      : await resolveOrCreateConversation({ workspaceId: wsId, channel, normalizedComment });
+    const socialCommentId = existingComment?.id || crypto.randomUUID();
 
-    const socialComment = await queryOne(
+    const socialComment = existingComment
+      ? await queryOne(
+          `UPDATE social_comments SET status = 'analyzing', duplicate_count = duplicate_count + 1, updated_at = NOW()
+           WHERE id = $1 AND workspace_id = $2 RETURNING *`,
+          [existingComment.id, wsId]
+        )
+      : await queryOne(
       `INSERT INTO social_comments (
         id, workspace_id, channel_id, platform, platform_comment_id, parent_comment_id, root_comment_id,
         post_id, post_title, post_caption, author_id, author_username, author_name,
@@ -233,12 +251,17 @@ async function ingestAndProcessComment({
 
     await execute(
       `INSERT INTO comment_events (workspace_id, social_comment_id, event_type, actor_id, message, metadata_json)
-       VALUES ($1, $2, 'comment_received', 'comment_agent', $3, $4::jsonb)`,
+       VALUES ($1, $2, $3, 'comment_agent', $4, $5::jsonb)`,
       [
         wsId,
         socialComment.id,
-        isOwnReply ? 'Ignored own account reply (loop guard).' : 'Comment persisted and queued for AI analysis.',
-        JSON.stringify({ platform: channel.platform, platformCommentId, isOwnReply })
+        existingComment ? 'analysis_retry_started' : 'comment_received',
+        isOwnReply
+          ? 'Ignored own account reply (loop guard).'
+          : existingComment
+            ? 'Retrying analysis for a comment whose previous AI analysis failed.'
+            : 'Comment persisted and queued for AI analysis.',
+        JSON.stringify({ platform: channel.platform, platformCommentId, isOwnReply, retry: Boolean(existingComment) })
       ]
     ).catch(() => {});
 
@@ -272,6 +295,16 @@ async function ingestAndProcessComment({
       workspaceId: wsId,
       queryText: `${socialComment.comment_text} ${context.postContext.postTitle || ''} ${context.postContext.postCaption || ''}`
     });
+    await execute(
+      `INSERT INTO comment_events (workspace_id, social_comment_id, event_type, actor_id, message, metadata_json)
+       VALUES ($1, $2, 'knowledge_retrieved', 'comment_agent', $3, $4::jsonb)`,
+      [
+        wsId,
+        socialComment.id,
+        `Retrieved ${knowledgeResult.sources.length} business knowledge source(s).`,
+        JSON.stringify({ sourceCount: knowledgeResult.sources.length, hasRelevantCoverage: knowledgeResult.hasRelevantCoverage })
+      ]
+    );
 
     // 5. Semantic AI analysis + draft generation via Phase 2.1 AI Runtime
     const aiOut = await analyzeAndDraftCommentReply({
@@ -280,6 +313,29 @@ async function ingestAndProcessComment({
       context,
       knowledgeResult
     });
+    if (!aiOut.ok && !aiOut.blockedByGuard) {
+      const errorMessage = String(aiOut.error || 'AI Runtime did not return a valid analysis.').slice(0, 500);
+      const failedComment = await queryOne(
+        `UPDATE social_comments SET status = 'failed', updated_at = NOW() WHERE id = $1 AND workspace_id = $2 RETURNING *`,
+        [socialComment.id, wsId]
+      );
+      await execute(
+        `INSERT INTO comment_events (workspace_id, social_comment_id, event_type, actor_id, message, metadata_json)
+         VALUES ($1, $2, 'analysis_failed', 'comment_agent', $3, $4::jsonb)`,
+        [
+          wsId,
+          socialComment.id,
+          `Comment analysis failed: ${errorMessage}`,
+          JSON.stringify({ requestId: aiOut.requestId || null, provider: aiOut.provider || null, model: aiOut.model || null })
+        ]
+      );
+      throw Object.assign(new Error(`Comment analysis failed: ${errorMessage}`), {
+        statusCode: 502,
+        code: 'COMMENT_ANALYSIS_UNAVAILABLE',
+        socialComment: failedComment || socialComment
+      });
+    }
+
     const analysis = { ...aiOut.analysis };
 
     // 6. Grounding & safety verification (and one clean rewrite if repetitive/AI-tell)
@@ -352,6 +408,16 @@ async function ingestAndProcessComment({
         aiOut.model || null
       ]
     );
+    await execute(
+      `INSERT INTO comment_events (workspace_id, social_comment_id, event_type, actor_id, message, metadata_json)
+       VALUES ($1, $2, 'analysis_completed', 'comment_agent', $3, $4::jsonb)`,
+      [
+        wsId,
+        socialComment.id,
+        `Comment analysis completed with intent "${analysis.intent}".`,
+        JSON.stringify({ requestId: aiOut.requestId || null, provider: aiOut.provider || null, model: aiOut.model || null })
+      ]
+    );
 
     // 9. CRM lead qualification & duplicate-safe sync
     const leadLink = await qualifyAndSyncCommentLead({
@@ -412,6 +478,11 @@ async function ingestAndProcessComment({
           approvedBy,
           approvedAt
         ]
+      );
+      await execute(
+        `INSERT INTO comment_events (workspace_id, social_comment_id, draft_id, event_type, actor_id, message, metadata_json)
+         VALUES ($1, $2, $3, 'reply_generated', 'comment_agent', 'Grounded reply draft generated.', $4::jsonb)`,
+        [wsId, socialComment.id, draft.id, JSON.stringify({ decision: policy.decision })]
       );
     }
 

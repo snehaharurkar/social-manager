@@ -74,12 +74,15 @@ router.get('/accounts', async (req, res) => {
 router.get('/accounts/oauth-urls', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const baseOrigin = await resolveBackendOrigin(req, wsId);
-    const gmailRedirectUri = await resolveGmailRedirectUri(req, wsId);
+    const [baseOrigin, gmailRedirectUri, outlookRedirectUri] = await Promise.all([
+      resolveBackendOrigin(req, wsId),
+      resolveGmailRedirectUri(req, wsId),
+      resolveOutlookRedirectUri(req, wsId)
+    ]);
     res.json({
       success: true,
       gmailRedirectUri,
-      outlookRedirectUri: `${baseOrigin}/api/auth/outlook/callback`,
+      outlookRedirectUri,
       gmailAuthEntry: `${baseOrigin}/api/auth/gmail`,
       outlookAuthEntry: `${baseOrigin}/api/auth/outlook`
     });

@@ -101,7 +101,8 @@ async function generateAiCompletion({
 }
 
 async function generateTelegramChatReply(params) {
-  return await generateAiCompletion({ taskType: 'telegram_reply', ...params });
+  const wsId = getCurrentWorkspaceId(params?.workspaceId);
+  return await runAiTask({ taskType: 'telegram_reply', ...params, workspaceId: wsId });
 }
 
 module.exports = {

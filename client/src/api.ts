@@ -32,6 +32,13 @@ import type {
   UnifiedAnalyticsData,
   TelegramChannelVerification
 } from './types';
+import type {
+  KnowledgeScope,
+  KnowledgeBatch,
+  KnowledgeSearchResult,
+  KnowledgeSourceDetail,
+  KnowledgeSourceList
+} from './knowledgeTypes';
 
 export const getApiBase = (): string => {
   if (typeof window !== 'undefined') {
@@ -46,6 +53,48 @@ export const getApiBase = (): string => {
   }
   return '/api';
 };
+
+export type BackendHealthState = 'connected' | 'degraded' | 'disconnected';
+
+export async function checkBackendHealth(apiBase = getApiBase()): Promise<BackendHealthState> {
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase.replace(/\/+$/, '')}/health`, { cache: 'no-store' });
+  } catch {
+    return 'disconnected';
+  }
+
+  const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (contentType !== 'application/json') return 'disconnected';
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return 'disconnected';
+  }
+
+  if (
+    response.ok
+    && typeof payload === 'object'
+    && payload !== null
+    && 'status' in payload
+    && payload.status === 'ok'
+  ) {
+    return 'connected';
+  }
+
+  if (
+    typeof payload === 'object'
+    && payload !== null
+    && 'status' in payload
+    && (payload.status === 'degraded' || payload.status === 'error')
+  ) {
+    return 'degraded';
+  }
+
+  return 'disconnected';
+}
 
 export const resolveMediaUrl = (url?: string | null): string => {
   if (!url) return '';
@@ -62,12 +111,40 @@ export const resolveMediaUrl = (url?: string | null): string => {
   return clean;
 };
 
+type EmailMessageJsonFields = {
+  to_json?: unknown;
+  cc_json?: unknown;
+  bcc_json?: unknown;
+  attachments_json?: unknown;
+  ai_extracted_json?: unknown;
+};
+
+function serializeJsonField(value: unknown, fallback: unknown): string {
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value ?? fallback);
+}
+
+function normalizeEmailMessage<T extends EmailMessageJsonFields>(message: T) {
+  return {
+    ...message,
+    to_json: serializeJsonField(message.to_json, []),
+    cc_json: serializeJsonField(message.cc_json, []),
+    bcc_json: serializeJsonField(message.bcc_json, []),
+    attachments_json: serializeJsonField(message.attachments_json, []),
+    ai_extracted_json: message.ai_extracted_json == null
+      ? null
+      : serializeJsonField(message.ai_extracted_json, {})
+  };
+}
+
 export async function safeJson(res: Response, defaultErrMsg: string = 'Request failed') {
   const text = await res.text();
-  if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html') || text.includes('DOCTYPE html')) {
-    throw new Error(
-      'Backend server is not connected on this URL. Netlify only hosts the frontend UI. Please test on http://localhost:5000 (where the backend is running) or set your Render backend URL in settings.'
-    );
+  if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(text)) {
+    const health = await checkBackendHealth();
+    if (health === 'disconnected') {
+      throw new Error('Backend server is not connected. Check that the backend is running and accessible.');
+    }
+    throw new Error(defaultErrMsg);
   }
   try {
     return JSON.parse(text);
@@ -281,6 +358,118 @@ export const api = {
       throw new Error(data.error || `Failed to upload media (HTTP ${res.status})`);
     }
     return data.file;
+  },
+
+  // Centralized Knowledge Hub
+  async getKnowledgeSources(params: { limit?: number; offset?: number } = {}): Promise<KnowledgeSourceList> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.offset !== undefined) query.set('offset', String(params.offset));
+    const suffix = query.size ? `?${query.toString()}` : '';
+    const res = await fetch(`${getApiBase()}/knowledge/sources${suffix}`);
+    const data = await safeJson(res, 'Failed to load Knowledge Hub sources');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Failed to load Knowledge Hub sources (HTTP ${res.status})`);
+    }
+    return data;
+  },
+
+  async uploadKnowledgeDocuments(
+    files: File[],
+    scope: KnowledgeScope = {},
+    onProgress?: (percent: number) => void
+  ): Promise<KnowledgeBatch> {
+    const formData = new FormData();
+    for (const file of files) formData.append('files', file);
+    if (scope.integration) formData.append('integration', scope.integration);
+    if (scope.accountId) formData.append('accountId', scope.accountId);
+    if (scope.channelId) formData.append('channelId', scope.channelId);
+    if (scope.integrationScope) {
+      formData.append('integrationScope', JSON.stringify(scope.integrationScope));
+    }
+    return await new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open('POST', `${getApiBase()}/knowledge/documents`);
+      request.withCredentials = true;
+      const storedToken = typeof localStorage !== 'undefined'
+        ? localStorage.getItem('sm_auth_token')
+        : null;
+      if (storedToken) request.setRequestHeader('Authorization', `Bearer ${storedToken}`);
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress?.(Math.round((event.loaded / event.total) * 100));
+        }
+      };
+      request.onerror = () => reject(new Error('Unable to reach the Knowledge Hub service.'));
+      request.onabort = () => reject(new Error('The knowledge upload was cancelled.'));
+      request.onload = () => {
+        if (request.status === 401 && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('sm:auth-required'));
+        }
+        let data: { success?: boolean; batch?: KnowledgeBatch; error?: string };
+        try {
+          data = JSON.parse(request.responseText) as {
+            success?: boolean;
+            batch?: KnowledgeBatch;
+            error?: string;
+          };
+        } catch {
+          reject(new Error('The Knowledge Hub service returned an invalid response.'));
+          return;
+        }
+        if (
+          request.status < 200
+          || request.status >= 300
+          || data.success !== true
+          || !data.batch
+          || !Array.isArray(data.batch.sources)
+        ) {
+          reject(new Error(data.error || `Knowledge upload failed (HTTP ${request.status})`));
+          return;
+        }
+        resolve(data.batch);
+      };
+      request.send(formData);
+    });
+  },
+
+  async getKnowledgeSource(id: string): Promise<KnowledgeSourceDetail> {
+    const res = await fetch(`${getApiBase()}/knowledge/sources/${encodeURIComponent(id)}`);
+    const data = await safeJson(res, 'Failed to load Knowledge source details');
+    if (!res.ok || !data.success || !data.source) {
+      throw new Error(data.error || `Failed to load Knowledge source (HTTP ${res.status})`);
+    }
+    return data.source;
+  },
+
+  async retryKnowledgeSource(id: string): Promise<{ sourceId: string; generation: number; status: string }> {
+    const res = await fetch(`${getApiBase()}/knowledge/sources/${encodeURIComponent(id)}/retry`, {
+      method: 'POST'
+    });
+    const data = await safeJson(res, 'Failed to retry Knowledge source');
+    if (!res.ok || !data.success || !data.source) {
+      throw new Error(data.error || `Failed to retry Knowledge source (HTTP ${res.status})`);
+    }
+    return data.source;
+  },
+
+  async searchKnowledge(input: {
+    query: string;
+    integration: string;
+    accountId?: string;
+    channelId?: string;
+    limit?: number;
+  }): Promise<KnowledgeSearchResult> {
+    const res = await fetch(`${getApiBase()}/knowledge/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input)
+    });
+    const data = await safeJson(res, 'Knowledge search failed');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Knowledge search failed (HTTP ${res.status})`);
+    }
+    return data;
   },
 
   // Comments / Inbox
@@ -629,18 +818,21 @@ export const api = {
     await fetch(`${getApiBase()}/telegram/leads/${id}`, { method: 'DELETE' });
   },
 
-  async getTelegramMessages(chatId: string, botChannelId?: string): Promise<any[]> {
-    const qs = botChannelId ? `?botChannelId=${encodeURIComponent(botChannelId)}` : '';
+  async getTelegramMessages(chatId: string, botChannelId?: string, telegramUserId?: string): Promise<any[]> {
+    const params = new URLSearchParams();
+    if (botChannelId && botChannelId !== 'all') params.set('botChannelId', botChannelId);
+    if (telegramUserId) params.set('telegramUserId', telegramUserId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await fetch(`${getApiBase()}/telegram/messages/${encodeURIComponent(chatId)}${qs}`);
     const data = await res.json();
     return data.messages || [];
   },
 
-  async sendTelegramMessage(chatId: string, text: string, botChannelId?: string): Promise<any> {
+  async sendTelegramMessage(chatId: string, text: string, botChannelId?: string, telegramUserId?: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/telegram/messages/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chatId, text, botChannelId })
+      body: JSON.stringify({ chatId, text, botChannelId, telegramUserId })
     });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);
@@ -704,11 +896,11 @@ export const api = {
     return data.conversations || [];
   },
 
-  async toggleTelegramLeadBot(chatId: string, botPaused: boolean, botChannelId?: string): Promise<any> {
+  async toggleTelegramLeadBot(chatId: string, botPaused: boolean, botChannelId?: string, telegramUserId?: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/telegram/leads/${encodeURIComponent(chatId)}/toggle-bot`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bot_paused: botPaused, botChannelId })
+      body: JSON.stringify({ bot_paused: botPaused, botChannelId, telegramUserId })
     });
     return await safeJson(res, 'Failed to toggle bot status');
   },
@@ -1651,6 +1843,24 @@ export const api = {
     const data = await safeJson(res, 'Failed to clear Gmail OAuth configuration');
     return data.config;
   },
+  getYouTubeConnectHref(): string {
+    const base = getApiBase();
+    const qs = new URLSearchParams();
+    if (typeof window !== 'undefined' && window.location.origin) {
+      qs.set('returnOrigin', window.location.origin);
+    }
+    const query = qs.toString();
+    return `${base}/auth/youtube${query ? `?${query}` : ''}`;
+  },
+  getInstagramConnectHref(): string {
+    const base = getApiBase();
+    const qs = new URLSearchParams();
+    if (typeof window !== 'undefined' && window.location.origin) {
+      qs.set('returnOrigin', window.location.origin);
+    }
+    const query = qs.toString();
+    return `${base}/auth/instagram${query ? `?${query}` : ''}`;
+  },
   getGmailConnectHref(opts?: { reconnectEmail?: string; accountId?: string }): string {
     const base = getApiBase();
     const qs = new URLSearchParams();
@@ -1713,11 +1923,15 @@ export const api = {
     const qs = new URLSearchParams(params).toString();
     const res = await fetch(`${getApiBase()}/email/messages${qs ? `?${qs}` : ''}`);
     const data = await safeJson(res, 'Failed to fetch emails');
-    return data.messages || [];
+    return (data.messages || []).map(normalizeEmailMessage);
   },
   async getEmailThread(threadId: string): Promise<{ messages: any[]; contact: any }> {
     const res = await fetch(`${getApiBase()}/email/threads/${encodeURIComponent(threadId)}`);
-    return await safeJson(res, 'Failed to fetch email thread');
+    const data = await safeJson(res, 'Failed to fetch email thread');
+    return {
+      ...data,
+      messages: (data.messages || []).map(normalizeEmailMessage)
+    };
   },
   async uploadEmailAttachment(file: File): Promise<any> {
     const form = new FormData();
@@ -1957,6 +2171,12 @@ export const api = {
     const res = await fetch(`${getApiBase()}/email/campaigns/${id}/recipients`);
     const data = await safeJson(res, 'Failed to fetch recipients');
     return data.recipients || [];
+  },
+  async getCampaignRecipientsPage(id: number, limit = 500, offset = 0): Promise<{ recipients: any[]; total: number }> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    const res = await fetch(`${getApiBase()}/email/campaigns/${id}/recipients?${params.toString()}`);
+    const data = await safeJson(res, 'Failed to fetch recipients');
+    return { recipients: data.recipients || [], total: Number(data.total || 0) };
   },
   async deleteEmailCampaign(id: number): Promise<void> {
     await fetch(`${getApiBase()}/email/campaigns/${id}`, { method: 'DELETE' });
@@ -2621,9 +2841,21 @@ export const api = {
     const res = await fetch(`${getApiBase()}/comment-engagement/comments/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channelId, comment })
+      body: JSON.stringify({ channelId, comment, autoExecute: false })
     });
-    return await safeJson(res, 'Failed to analyze comment');
+    const data = await safeJson(res, 'Failed to analyze comment');
+    if (!data.success) throw new Error(data.error || 'Failed to analyze comment');
+    return data;
+  },
+  async retryCommentAnalysis(commentId: string): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/comments/${encodeURIComponent(commentId)}/retry-analysis`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const data = await safeJson(res, 'Failed to retry comment analysis');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to retry comment analysis');
+    return data;
   },
   async approveCommentDraft(draftId: string, editedText?: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/comment-engagement/drafts/${encodeURIComponent(draftId)}/approve`, {

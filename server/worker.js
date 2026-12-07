@@ -23,6 +23,7 @@ const { retryNotificationLog } = require('./services/notificationsEngine');
 const { startWhatsAppWeb } = require('./services/baileys');
 const { handleMissionJob } = require('./jobs/handlers/missionJobsHandler');
 const { handleCommentEngagementJob } = require('./jobs/handlers/commentJobsHandler');
+const { handleKnowledgeIngestionJob } = require('./services/knowledge/ingestion');
 const { recoverStalledMissions } = require('./services/missionRecovery');
 
 const SINGLETON_POLLER_ADVISORY_LOCK_KEY = 7712301;
@@ -40,7 +41,8 @@ const WORKER_QUEUES = [
   QUEUES.NOTIFICATIONS,
   QUEUES.WEBHOOK_OUTBOX,
   QUEUES.OUTBOX_SWEEPER,
-  QUEUES.AGENT_MISSIONS
+  QUEUES.AGENT_MISSIONS,
+  QUEUES.KNOWLEDGE_INGESTION
 ];
 
 function getWorkerId() {
@@ -167,6 +169,7 @@ async function startWorker() {
 
   registerQueueHandler(boss, QUEUES.AGENT_MISSIONS, { batchSize: 2 }, handleMissionJob);
   registerQueueHandler(boss, QUEUES.COMMENT_ENGAGEMENT, { batchSize: 2 }, handleCommentEngagementJob);
+  registerQueueHandler(boss, QUEUES.KNOWLEDGE_INGESTION, { batchSize: 1 }, handleKnowledgeIngestionJob);
 
   // Register DB-backed recurring schedules in PostgreSQL via pg-boss
   await boss.schedule(QUEUES.SOCIAL_PUBLISH, '* * * * *', { cronSweep: true }, { tz: 'UTC' });

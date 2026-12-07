@@ -2,6 +2,13 @@ const { query, getSetting } = require('../db');
 const { getCurrentWorkspaceId } = require('./requestContext');
 const { generateAiCompletion, getAvailableAiProviders } = require('./ai');
 const { detectPromptInjection, wrapUntrustedData } = require('./promptGuard');
+const {
+  isCourseQuestion,
+  isBroadCourseQuestion,
+  getCourseMenuItems,
+  retrieveMessagingKnowledge
+} = require('./knowledge/messagingKnowledge');
+const { logger } = require('./logger');
 
 function isHumanEscalationRequested(text, customKeywordsCsv = '') {
   if (!text) return false;
@@ -9,7 +16,7 @@ function isHumanEscalationRequested(text, customKeywordsCsv = '') {
   const defaultKeywords = [
     'human', 'agent', 'support', 'person', 'representative', 'executive',
     'call me', 'stuck', 'not working', 'talk to someone', 'speak with someone',
-    'speak to a person', 'real person', 'manager', 'contact person',
+    'speak to a person', 'real person', 'manager', 'counsellor', 'counselor', 'contact person',
     'helping person', 'complaint', 'help me please', 'i need help', 'talk to human'
   ];
   const extra = String(customKeywordsCsv || '')
@@ -94,15 +101,6 @@ async function getKnowledgeContext(accountId, workspaceId = null) {
 async function generateWhatsAppAiReply({ account, contact, conversationHistory = [], incomingText, workspaceId = null }) {
   const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
   const aiConfig = account?.aiConfig || {};
-  const providers = await getAvailableAiProviders(wsId);
-  if (!providers.anyConfigured && !providers.geminiConfigured && !providers.openAiConfigured) {
-    return {
-      escalate: true,
-      reason: 'no_ai_provider_configured',
-      answer: null
-    };
-  }
-
   const injection = detectPromptInjection(incomingText);
   if (injection.severity === 'high') {
     return {
@@ -112,8 +110,79 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     };
   }
 
-  const rawKbContext = await getKnowledgeContext(account?.id, wsId);
-  const kbContext = rawKbContext ? wrapUntrustedData('whatsapp_kb', rawKbContext, { maxLength: 5000 }) : '';
+  let retrievedChunks = [];
+  try {
+    const result = await retrieveMessagingKnowledge({
+      query: incomingText,
+      integration: 'whatsapp',
+      workspaceId: wsId,
+      accountId: account?.id || null
+    });
+    retrievedChunks = result.chunks || [];
+  } catch (err) {
+    logger.warn('whatsapp_knowledge_retrieval_failed', {
+      workspaceId: wsId,
+      accountId: account?.id || null,
+      error: err.message
+    });
+  }
+
+  if (isCourseQuestion(incomingText) && retrievedChunks.length === 0) {
+    return {
+      escalate: true,
+      reason: 'course_knowledge_unavailable',
+      answer: null
+    };
+  }
+
+  if (isBroadCourseQuestion(incomingText) && retrievedChunks.length > 0) {
+    const menuItems = getCourseMenuItems(retrievedChunks);
+    if (menuItems.length > 0) {
+      return {
+        escalate: false,
+        answer: 'I can help with these courses and topics. Choose one:',
+        provider: 'knowledge_hub',
+        model: 'retrieval',
+        interactive: {
+          type: 'list',
+          body: 'Choose a course topic:',
+          buttonText: 'View topics',
+          sectionTitle: 'Course information',
+          rows: menuItems.map((item) => ({
+            id: item.id,
+            title: item.title.slice(0, 24)
+          }))
+        }
+      };
+    }
+  }
+
+  const hubContext = retrievedChunks
+    .map((chunk) => `${chunk.citation?.sourceName || 'Knowledge Hub'}: ${chunk.content}`)
+    .join('\n\n');
+  let legacyContext = '';
+  try {
+    legacyContext = await getKnowledgeContext(account?.id, wsId);
+  } catch (err) {
+    logger.warn('whatsapp_legacy_knowledge_unavailable', {
+      workspaceId: wsId,
+      accountId: account?.id || null,
+      error: err.message
+    });
+  }
+  const kbContext = [
+    hubContext ? wrapUntrustedData('whatsapp_knowledge_hub', hubContext, { maxLength: 6000 }) : '',
+    legacyContext ? wrapUntrustedData('whatsapp_legacy_knowledge', legacyContext, { maxLength: 5000 }) : ''
+  ].filter(Boolean).join('\n\n');
+
+  const providers = await getAvailableAiProviders(wsId);
+  if (!providers.anyConfigured && !providers.geminiConfigured && !providers.openAiConfigured) {
+    return {
+      escalate: true,
+      reason: 'no_ai_provider_configured',
+      answer: null
+    };
+  }
   const lengthRule =
     aiConfig.responseLength === 'short'
       ? 'Keep your response ultra-short (1-2 sentences, under 220 characters).'
@@ -151,17 +220,27 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     }))
     .filter((m) => m.content);
 
-  const completion = await generateAiCompletion({
-    systemPrompt,
-    history: trimmedHistory,
-    userMessage: incomingText,
-    preferredProvider: aiConfig.provider || 'auto',
-    preferredModel: aiConfig.model || '',
-    temperature: 0.45,
-    maxTokens: aiConfig.responseLength === 'detailed' ? 750 : 380,
-    workspaceId: wsId,
-    taskType: 'whatsapp_reply'
-  });
+  let completion;
+  try {
+    completion = await generateAiCompletion({
+      systemPrompt,
+      history: trimmedHistory,
+      userMessage: incomingText,
+      preferredProvider: aiConfig.provider || 'auto',
+      preferredModel: aiConfig.model || '',
+      temperature: 0.45,
+      maxTokens: aiConfig.responseLength === 'detailed' ? 750 : 380,
+      workspaceId: wsId,
+      taskType: 'whatsapp_reply'
+    });
+  } catch (err) {
+    logger.error('whatsapp_ai_reply_failed', {
+      workspaceId: wsId,
+      accountId: account?.id || null,
+      error: err.message
+    });
+    return { escalate: true, reason: 'ai_generation_failed', answer: null };
+  }
 
   if (!completion || !completion.reply) {
     return { escalate: true, reason: 'ai_generation_failed', answer: null };
@@ -178,11 +257,23 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     };
   }
 
+  const menuItems = isCourseQuestion(incomingText) ? getCourseMenuItems(retrievedChunks) : [];
   return {
     escalate: false,
     answer: replyText,
     provider: completion.provider,
-    model: completion.model
+    model: completion.model,
+    ...(menuItems.length > 0
+      ? {
+          interactive: {
+            type: 'list',
+            body: 'Choose another course topic or ask a follow-up question:',
+            buttonText: 'Course options',
+            sectionTitle: 'Course information',
+            rows: menuItems.map((item) => ({ id: item.id, title: item.title.slice(0, 24) }))
+          }
+        }
+      : {})
   };
 }
 

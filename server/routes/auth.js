@@ -33,6 +33,9 @@ const {
   exchangeGmailCode,
   resolveBackendOrigin,
   resolveGmailRedirectUri,
+  resolveYouTubeRedirectUri,
+  resolveInstagramRedirectUri,
+  resolveOutlookRedirectUri,
   getMicrosoftAuthUrl,
   exchangeMicrosoftCode
 } = require('../services/emailProviders');
@@ -64,7 +67,7 @@ function getOAuthStateSecret() {
   return runtimeEphemeralOAuthSecret;
 }
 
-function resolveSafeReturnOrigin(req) {
+async function resolveSafeReturnOrigin(req, workspaceId = null) {
   const candidate = String(req.query.returnOrigin || '').trim()
     || (() => {
       const ref = req.get('referer');
@@ -72,9 +75,14 @@ function resolveSafeReturnOrigin(req) {
       try { return new URL(ref).origin; } catch { return ''; }
     })();
 
-  const fallback = (process.env.CLIENT_APP_URL || `${resolveBackendOrigin(req)}`).replace(/\/+$/, '');
+  const backendOrigin = await resolveBackendOrigin(req, workspaceId || req?.user?.workspaceId || null);
+  const fallback = (process.env.CLIENT_APP_URL || backendOrigin).replace(/\/+$/, '');
   if (candidate && /^https?:\/\/[^/]+$/i.test(candidate)) {
-    if (isOriginAllowed(candidate) || candidate.toLowerCase() === fallback.toLowerCase()) {
+    if (
+      isOriginAllowed(candidate) ||
+      candidate.toLowerCase() === fallback.toLowerCase() ||
+      candidate.toLowerCase() === backendOrigin.toLowerCase()
+    ) {
       return candidate;
     }
   }
@@ -507,12 +515,12 @@ router.post('/users', requireAuth, requireRole('admin'), async (req, res) => {
 // YOUTUBE OAUTH
 // ============================================================================
 router.get('/youtube', async (req, res) => {
-  const returnOrigin = resolveSafeReturnOrigin(req);
+  const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
+  const returnOrigin = await resolveSafeReturnOrigin(req, wsId);
   try {
-    const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
-    const redirectUri = `${resolveBackendOrigin(req)}/api/auth/youtube/callback`;
+    const redirectUri = await resolveYouTubeRedirectUri(req, wsId);
     const state = await createSignedOAuthState({ provider: 'youtube_oauth', redirectUri, returnOrigin, workspaceId: wsId });
-    const url = await getYouTubeAuthUrl(redirectUri, state);
+    const url = await getYouTubeAuthUrl(redirectUri, state, wsId);
     res.redirect(url);
   } catch (err) {
     res.status(400).json({ success: false, error: `YouTube OAuth Error: ${err.message}` });
@@ -521,7 +529,7 @@ router.get('/youtube', async (req, res) => {
 
 router.get('/youtube/callback', async (req, res) => {
   const { code, error, state } = req.query;
-  let returnOrigin = resolveSafeReturnOrigin(req);
+  let returnOrigin = await resolveSafeReturnOrigin(req);
 
   let stateData;
   try {
@@ -536,8 +544,8 @@ router.get('/youtube/callback', async (req, res) => {
 
   try {
     const wsId = stateData.workspaceId || DEFAULT_WORKSPACE_ID;
-    const redirectUri = stateData.redirectUri || `${resolveBackendOrigin(req)}/api/auth/youtube/callback`;
-    const tokens = await exchangeYouTubeCode(String(code), redirectUri);
+    const redirectUri = stateData.redirectUri || (await resolveYouTubeRedirectUri(req, wsId));
+    const tokens = await exchangeYouTubeCode(String(code), redirectUri, wsId);
     const ytChannels = await getYouTubeChannelsInfo(tokens.accessToken);
 
     for (const channelInfo of ytChannels) {
@@ -569,9 +577,9 @@ router.get('/youtube/callback', async (req, res) => {
     }
 
     const connectedSummary = ytChannels.length > 1 ? `${ytChannels.length} channels` : ytChannels[0].title;
-    res.redirect(`${returnOrigin}/channels?connected=youtube&count=${ytChannels.length}&name=${encodeURIComponent(connectedSummary)}`);
+    res.redirect(`${returnOrigin}/?connected=youtube&count=${ytChannels.length}&name=${encodeURIComponent(connectedSummary)}`);
   } catch (err) {
-    res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent(err.message)}`);
+    res.redirect(`${returnOrigin}/?error=${encodeURIComponent(err.message)}`);
   }
 });
 
@@ -579,12 +587,12 @@ router.get('/youtube/callback', async (req, res) => {
 // INSTAGRAM OAUTH
 // ============================================================================
 router.get('/instagram', async (req, res) => {
-  const returnOrigin = resolveSafeReturnOrigin(req);
+  const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
+  const returnOrigin = await resolveSafeReturnOrigin(req, wsId);
   try {
-    const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
-    const redirectUri = `${resolveBackendOrigin(req)}/api/auth/instagram/callback`;
+    const redirectUri = await resolveInstagramRedirectUri(req, wsId);
     const state = await createSignedOAuthState({ provider: 'instagram_oauth', redirectUri, returnOrigin, workspaceId: wsId });
-    const url = await getInstagramAuthUrl(redirectUri, state);
+    const url = await getInstagramAuthUrl(redirectUri, state, wsId);
     res.redirect(url);
   } catch (err) {
     res.status(400).json({ success: false, error: `Instagram OAuth Error: ${err.message}` });
@@ -593,7 +601,7 @@ router.get('/instagram', async (req, res) => {
 
 router.get('/instagram/callback', async (req, res) => {
   const { code, error, error_description, state } = req.query;
-  let returnOrigin = resolveSafeReturnOrigin(req);
+  let returnOrigin = await resolveSafeReturnOrigin(req);
 
   let stateData;
   try {
@@ -603,16 +611,16 @@ router.get('/instagram/callback', async (req, res) => {
     return res.status(403).json({ success: false, error: stateErr.message });
   }
 
-  if (error) return res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent(String(error_description || error))}`);
-  if (!code) return res.redirect(`${returnOrigin}/channels?error=no_code_provided`);
+  if (error) return res.redirect(`${returnOrigin}/?error=${encodeURIComponent(String(error_description || error))}`);
+  if (!code) return res.redirect(`${returnOrigin}/?error=no_code_provided`);
 
   try {
     const wsId = stateData.workspaceId || DEFAULT_WORKSPACE_ID;
-    const redirectUri = stateData.redirectUri || `${resolveBackendOrigin(req)}/api/auth/instagram/callback`;
-    const { accessToken, expiresAt, accounts } = await exchangeInstagramCode(String(code), redirectUri);
+    const redirectUri = stateData.redirectUri || (await resolveInstagramRedirectUri(req, wsId));
+    const { accessToken, expiresAt, accounts } = await exchangeInstagramCode(String(code), redirectUri, wsId);
 
     if (accounts.length === 0) {
-      return res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent('No Instagram Business/Creator account found')}`);
+      return res.redirect(`${returnOrigin}/?error=${encodeURIComponent('No Instagram Business/Creator account found')}`);
     }
 
     for (const acc of accounts) {
@@ -643,9 +651,9 @@ router.get('/instagram/callback', async (req, res) => {
       await logActivity('instagram', 'channel_connect', 'success', `Connected Instagram @${acc.username}`, wsId);
     }
 
-    res.redirect(`${returnOrigin}/channels?connected=instagram&count=${accounts.length}`);
+    res.redirect(`${returnOrigin}/?connected=instagram&count=${accounts.length}`);
   } catch (err) {
-    res.redirect(`${returnOrigin}/channels?error=${encodeURIComponent(err.message)}`);
+    res.redirect(`${returnOrigin}/?error=${encodeURIComponent(err.message)}`);
   }
 });
 
@@ -653,9 +661,9 @@ router.get('/instagram/callback', async (req, res) => {
 // GMAIL OAUTH
 // ============================================================================
 router.get('/gmail', async (req, res) => {
-  const returnOrigin = resolveSafeReturnOrigin(req);
+  const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
+  const returnOrigin = await resolveSafeReturnOrigin(req, wsId);
   try {
-    const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
     const redirectUri = await resolveGmailRedirectUri(req, wsId);
     const loginHint = req.query.reconnectEmail ? String(req.query.reconnectEmail).trim() : '';
     const accountId = req.query.accountId ? String(req.query.accountId).trim() : null;
@@ -669,7 +677,7 @@ router.get('/gmail', async (req, res) => {
 
 router.get('/gmail/callback', async (req, res) => {
   const { code, error, error_description, state } = req.query;
-  let returnOrigin = resolveSafeReturnOrigin(req);
+  let returnOrigin = await resolveSafeReturnOrigin(req);
 
   let stateData;
   try {
@@ -746,10 +754,10 @@ router.get('/gmail/callback', async (req, res) => {
 // MICROSOFT / OUTLOOK OAUTH
 // ============================================================================
 router.get('/outlook', async (req, res) => {
-  const returnOrigin = resolveSafeReturnOrigin(req);
+  const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
+  const returnOrigin = await resolveSafeReturnOrigin(req, wsId);
   try {
-    const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
-    const redirectUri = `${resolveBackendOrigin(req)}/api/auth/outlook/callback`;
+    const redirectUri = await resolveOutlookRedirectUri(req, wsId);
     const state = await createSignedOAuthState({ provider: 'outlook_oauth', redirectUri, returnOrigin, workspaceId: wsId });
     const url = await getMicrosoftAuthUrl(redirectUri, state, wsId);
     res.redirect(url);
@@ -760,7 +768,7 @@ router.get('/outlook', async (req, res) => {
 
 router.get('/outlook/callback', async (req, res) => {
   const { code, error, error_description, state } = req.query;
-  let returnOrigin = resolveSafeReturnOrigin(req);
+  let returnOrigin = await resolveSafeReturnOrigin(req);
 
   let stateData;
   try {
@@ -775,7 +783,7 @@ router.get('/outlook/callback', async (req, res) => {
 
   try {
     const wsId = stateData.workspaceId || DEFAULT_WORKSPACE_ID;
-    const redirectUri = stateData.redirectUri || `${resolveBackendOrigin(req)}/api/auth/outlook/callback`;
+    const redirectUri = stateData.redirectUri || (await resolveOutlookRedirectUri(req, wsId));
     const tokens = await exchangeMicrosoftCode(String(code), redirectUri, wsId);
     const baseAcctId = `em_outlook_${crypto.createHash('md5').update(tokens.email).digest('hex').slice(0, 12)}`;
     const accountId = wsId === DEFAULT_WORKSPACE_ID ? baseAcctId : `${baseAcctId}_${wsId.slice(0, 8)}`;

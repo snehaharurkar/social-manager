@@ -1,7 +1,9 @@
-const { query, queryOne, execute, parseJsonField, createNotification } = require('../db');
+const { query, queryOne, execute, parseJsonField, createNotification, getSetting } = require('../db');
 const { getCurrentWorkspaceId } = require('./requestContext');
-const { filterContactsBySegment, isEmailSuppressed } = require('./emailContacts');
+const { filterContactsBySegment, isEmailSuppressed, isValidEmailAddress } = require('./emailContacts');
 const { sendEmailMessage, resolveEmailAccount, logEmailAudit } = require('./emailService');
+const { enqueueJob } = require('../jobs/boss');
+const { QUEUES } = require('../jobs/queues');
 
 async function prepareCampaignRecipients(campaignId, explicitEmails = null, workspaceId = null) {
   const campaign = workspaceId
@@ -11,14 +13,22 @@ async function prepareCampaignRecipients(campaignId, explicitEmails = null, work
   const wsId = campaign.workspace_id;
 
   let contacts = [];
-  if (Array.isArray(explicitEmails) && explicitEmails.length > 0) {
+  const hasExplicitSelection = Array.isArray(explicitEmails);
+  if (hasExplicitSelection) {
+    const seenEmails = new Set();
     for (const item of explicitEmails) {
-      const email = String(typeof item === 'string' ? item : item.email || '').trim().toLowerCase();
-      if (!email) continue;
-      if (campaign.exclude_unsubscribed && (await isEmailSuppressed(email, wsId))) continue;
+      const email = String(typeof item === 'string' ? item : item?.email || '').trim().toLowerCase();
+      if (!isValidEmailAddress(email) || seenEmails.has(email)) continue;
+      seenEmails.add(email);
       const existing = await queryOne('SELECT * FROM email_contacts WHERE workspace_id = $1 AND email = $2', [wsId, email]);
       contacts.push(
-        existing || { id: null, email, name: item.name || email.split('@')[0], company: item.company || '', custom_fields: {} }
+        existing || {
+          id: null,
+          email,
+          name: typeof item === 'object' && item?.name ? item.name : email.split('@')[0],
+          company: typeof item === 'object' ? item?.company || '' : '',
+          custom_fields: {}
+        }
       );
     }
   } else {
@@ -38,7 +48,13 @@ async function prepareCampaignRecipients(campaignId, explicitEmails = null, work
     });
   }
 
+  const selectedEmails = [];
+  const insertedEmails = new Set();
   for (const c of contacts) {
+    const email = String(c.email || '').trim().toLowerCase();
+    if (!isValidEmailAddress(email) || insertedEmails.has(email)) continue;
+    insertedEmails.add(email);
+    selectedEmails.push(email);
     const vars = {
       name: c.name || '',
       first_name: c.first_name || '',
@@ -47,17 +63,45 @@ async function prepareCampaignRecipients(campaignId, explicitEmails = null, work
       email: c.email,
       ...(c.custom_fields || {})
     };
+    const suppression = await isEmailSuppressed(email, wsId);
+    if (suppression) {
+      await execute(
+        `INSERT INTO email_campaign_recipients (workspace_id, campaign_id, contact_id, email, variables_json, status, error_message)
+         VALUES ($1, $2, $3, $4, $5::jsonb, 'suppressed', $6)
+         ON CONFLICT (campaign_id, email) DO UPDATE SET
+           contact_id = COALESCE(EXCLUDED.contact_id, email_campaign_recipients.contact_id),
+           variables_json = EXCLUDED.variables_json,
+           status = CASE WHEN email_campaign_recipients.status IN ('pending', 'failed', 'skipped', 'suppressed') THEN 'suppressed' ELSE email_campaign_recipients.status END,
+           error_message = CASE WHEN email_campaign_recipients.status IN ('pending', 'failed', 'skipped', 'suppressed') THEN EXCLUDED.error_message ELSE email_campaign_recipients.error_message END`,
+        [wsId, campaignId, c.id || null, email, JSON.stringify(vars), `Suppressed: ${suppression.reason || 'recipient is not eligible'}`]
+      );
+      continue;
+    }
     await execute(
       `INSERT INTO email_campaign_recipients (workspace_id, campaign_id, contact_id, email, variables_json, status)
        VALUES ($1, $2, $3, $4, $5::jsonb, 'pending')
-       ON CONFLICT (campaign_id, email) DO NOTHING`,
-      [wsId, campaignId, c.id || null, c.email, JSON.stringify(vars)]
+       ON CONFLICT (campaign_id, email) DO UPDATE SET
+         contact_id = COALESCE(EXCLUDED.contact_id, email_campaign_recipients.contact_id),
+         variables_json = EXCLUDED.variables_json,
+         status = CASE WHEN email_campaign_recipients.status IN ('pending', 'failed', 'skipped', 'suppressed') THEN 'pending' ELSE email_campaign_recipients.status END,
+         error_message = CASE WHEN email_campaign_recipients.status IN ('pending', 'failed', 'skipped', 'suppressed') THEN NULL ELSE email_campaign_recipients.error_message END`,
+      [wsId, campaignId, c.id || null, email, JSON.stringify(vars)]
     );
   }
 
-  const totalRow = await queryOne('SELECT COUNT(*)::int AS c FROM email_campaign_recipients WHERE campaign_id = $1', [campaignId]);
+  if (hasExplicitSelection) {
+    await execute(
+      `DELETE FROM email_campaign_recipients
+       WHERE campaign_id = $1 AND workspace_id = $2
+         AND status IN ('pending', 'failed', 'skipped')
+         AND NOT (LOWER(email) = ANY($3::text[]))`,
+      [campaignId, wsId, selectedEmails]
+    );
+  }
+
+  const totalRow = await queryOne('SELECT COUNT(*)::int AS c FROM email_campaign_recipients WHERE campaign_id = $1 AND workspace_id = $2', [campaignId, wsId]);
   const total = totalRow?.c || 0;
-  await execute('UPDATE email_campaigns SET total_recipients = $1, updated_at = NOW() WHERE id = $2', [total, campaignId]);
+  await execute('UPDATE email_campaigns SET total_recipients = $1, updated_at = NOW() WHERE id = $2 AND workspace_id = $3', [total, campaignId, wsId]);
   return { totalRecipients: total };
 }
 
@@ -115,6 +159,18 @@ async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = fa
   const account = await resolveEmailAccount(campaign.account_id, wsId);
   if (!account) throw new Error('No email account available to send this campaign.');
 
+  const configuredBatchSize = Number(await getSetting('EMAIL_CAMPAIGN_BATCH_SIZE', wsId));
+  const effectiveBatchSize = Number.isInteger(configuredBatchSize) && configuredBatchSize > 0
+    ? Math.min(configuredBatchSize, 500)
+    : Math.max(1, Math.min(Number(batchSize) || 50, 500));
+  const rawBatchDelay = await getSetting('EMAIL_CAMPAIGN_BATCH_DELAY_MS', wsId);
+  const configuredBatchDelay = rawBatchDelay === null || rawBatchDelay === undefined || String(rawBatchDelay).trim() === ''
+    ? Number.NaN
+    : Number(rawBatchDelay);
+  const batchDelayMs = Number.isFinite(configuredBatchDelay) && configuredBatchDelay >= 0
+    ? Math.min(configuredBatchDelay, 3600000)
+    : 1000;
+
   if (!onlyFailed) {
     const countRow = await queryOne('SELECT COUNT(*)::int as c FROM email_campaign_recipients WHERE campaign_id = $1', [campaignId]);
     if ((countRow?.c || 0) === 0) {
@@ -129,11 +185,20 @@ async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = fa
 
   const targetStatus = onlyFailed ? 'failed' : 'pending';
   const recipients = await query(
-    `SELECT * FROM email_campaign_recipients
-     WHERE campaign_id = $1 AND status = $2
-     ORDER BY id ASC
-     LIMIT $3`,
-    [campaignId, targetStatus, batchSize]
+    `WITH claimed AS (
+       SELECT id
+       FROM email_campaign_recipients
+       WHERE campaign_id = $1 AND workspace_id = $2 AND status = $3
+       ORDER BY id ASC
+       LIMIT $4
+       FOR UPDATE SKIP LOCKED
+     )
+     UPDATE email_campaign_recipients recipient
+     SET status = 'sending'
+     FROM claimed
+     WHERE recipient.id = claimed.id
+     RETURNING recipient.*`,
+    [campaignId, wsId, targetStatus, effectiveBatchSize]
   );
 
   let sentNow = 0;
@@ -145,12 +210,20 @@ async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = fa
       break;
     }
 
-    if (campaign.exclude_unsubscribed && (await isEmailSuppressed(rec.email, wsId))) {
-      await execute("UPDATE email_campaign_recipients SET status = 'skipped', error_message = 'Suppressed or unsubscribed' WHERE id = $1", [rec.id]);
+    const suppression = isValidEmailAddress(rec.email) ? await isEmailSuppressed(rec.email, wsId) : false;
+    if (!isValidEmailAddress(rec.email) || suppression) {
+      await execute(
+        'UPDATE email_campaign_recipients SET status = $1, error_message = $2 WHERE id = $3 AND workspace_id = $4',
+        [
+          suppression ? 'suppressed' : 'skipped',
+          suppression ? `Suppressed: ${suppression.reason || 'recipient is not eligible'}` : 'Invalid recipient email address',
+          rec.id,
+          wsId
+        ]
+      );
       continue;
     }
 
-    await execute("UPDATE email_campaign_recipients SET status = 'sending' WHERE id = $1", [rec.id]);
     try {
       const vars = parseJsonField(rec.variables_json, {});
       const sendRes = await sendEmailMessage({
@@ -196,9 +269,21 @@ async function runCampaignDispatch(campaignId, { batchSize = 50, onlyFailed = fa
 
   const pendingRow = await queryOne("SELECT COUNT(*)::int as c FROM email_campaign_recipients WHERE campaign_id = $1 AND status = 'pending'", [campaignId]);
   const pendingLeft = pendingRow?.c || 0;
+  const sendingRow = await queryOne("SELECT COUNT(*)::int AS c FROM email_campaign_recipients WHERE campaign_id = $1 AND status = 'sending'", [campaignId]);
   const freshAfter = await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campaignId]);
 
-  if (freshAfter.status !== 'paused' && pendingLeft === 0) {
+  if (pendingLeft > 0 && freshAfter.status !== 'paused') {
+    await enqueueJob(
+      QUEUES.EMAIL_CAMPAIGN,
+      { campaignId, batchSize: effectiveBatchSize, onlyFailed: false, workspaceId: wsId },
+      {
+        startAfter: new Date(Date.now() + batchDelayMs),
+        singletonKey: `email-campaign-${campaignId}-pending-${pendingLeft}`
+      }
+    );
+  }
+
+  if (freshAfter.status !== 'paused' && pendingLeft === 0 && Number(sendingRow?.c || 0) === 0) {
     if (freshAfter.repeat_interval && freshAfter.repeat_interval !== 'none') {
       const days = freshAfter.repeat_interval === 'monthly' ? 30 : 7;
       await execute(
