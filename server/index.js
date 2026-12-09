@@ -18,9 +18,12 @@ const {
 } = require('./middleware/auth');
 const { requestLoggerMiddleware, logger } = require('./services/logger');
 const { initializeSchemas } = require('./bootstrap/schemas');
-const { dbHealthCheck, closePool } = require('./config/postgres');
+const { dbHealthCheck, getPool, closePool } = require('./config/postgres');
 const { startBoss, stopBoss } = require('./jobs/boss');
 const { storageHealthCheck } = require('./services/mediaStorage');
+const { isHttpPollerEnabled, startTelegramPolling, stopTelegramPolling } = require('./services/telegram');
+
+const SINGLETON_POLLER_ADVISORY_LOCK_KEY = 7712301;
 
 function createApp() {
   const authRoutes = require('./routes/auth');
@@ -207,16 +210,52 @@ async function startServer() {
     logger.warn('pgboss_producer_init_deferred', { error: safeErrorMessage(err) });
   }
 
-  if (process.env.RUN_EMBEDDED_WORKER === 'true') {
+  const embeddedWorkerEnabled = String(process.env.RUN_EMBEDDED_WORKER || '').toLowerCase() === 'true';
+  const httpPollerEnabled = isHttpPollerEnabled();
+  logger.info('telegram_poller_startup_check', {
+    httpPollerEnabled,
+    embeddedWorkerEnabled,
+    enableHttpPollerEnv: process.env.ENABLE_HTTP_POLLER ?? null,
+    disableWorkerPollersEnv: process.env.DISABLE_WORKER_POLLERS ?? null
+  });
+
+  let standalonePollerLockClient = null;
+  if (embeddedWorkerEnabled) {
     const { startWorker } = require('./worker');
     await startWorker();
+  } else if (httpPollerEnabled) {
+    try {
+      const client = await getPool().connect();
+      const lockRes = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [SINGLETON_POLLER_ADVISORY_LOCK_KEY]);
+      if (lockRes.rows[0]?.locked) {
+        standalonePollerLockClient = client;
+        global.__telegramPollerOwner = true;
+        await startTelegramPolling();
+      } else {
+        client.release();
+        logger.info('telegram_poller_skipped', {
+          reason: 'singleton_lock_held_elsewhere',
+          lockKey: SINGLETON_POLLER_ADVISORY_LOCK_KEY
+        });
+        console.log('[Telegram Poller] Skipped in HTTP server because singleton worker already holds poller lock.');
+      }
+    } catch (err) {
+      logger.warn('telegram_poller_startup_failed', { error: safeErrorMessage(err) });
+      console.warn(`[Telegram Poller] Startup failed: ${safeErrorMessage(err)}`);
+    }
+  } else {
+    console.log('[Telegram Poller] Disabled by environment configuration.');
   }
 
   const app = createApp();
   const PORT = process.env.PORT || 5000;
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    logger.info('server_listening', { port: PORT, embeddedWorker: process.env.RUN_EMBEDDED_WORKER === 'true' });
+    logger.info('server_listening', {
+      port: PORT,
+      embeddedWorker: embeddedWorkerEnabled,
+      httpPollerEnabled
+    });
     console.log(`\n=================================================`);
     console.log(`🚀 Social Manager Server running at http://localhost:${PORT}`);
     console.log(`📡 API Endpoints available at http://localhost:${PORT}/api`);
@@ -225,6 +264,15 @@ async function startServer() {
 
   const gracefulShutdown = async (signal) => {
     logger.info('server_shutting_down', { signal });
+    global.__telegramPollerOwner = false;
+    try { stopTelegramPolling(); } catch {}
+    if (standalonePollerLockClient) {
+      try {
+        await standalonePollerLockClient.query('SELECT pg_advisory_unlock($1)', [SINGLETON_POLLER_ADVISORY_LOCK_KEY]);
+      } catch {}
+      try { standalonePollerLockClient.release(); } catch {}
+      standalonePollerLockClient = null;
+    }
     server.close(async () => {
       try { await stopBoss(); } catch {}
       try { await closePool(); } catch {}

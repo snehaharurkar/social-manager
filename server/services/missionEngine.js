@@ -875,17 +875,29 @@ async function replanMission(missionId, actor, {
     message: `Dynamic replan #${nextReplan} started${instructions ? `: ${sanitizeForLogs(instructions).slice(0, 120)}` : ''}`
   });
 
-  const plan = await planMission({
-    mission: updated,
-    actor: verifiedActor,
-    replanContext: {
-      replanCount: nextReplan,
-      instructions: sanitizeForLogs(String(instructions || '')),
-      previousError: mission.error_message || null,
-      alreadyCompletedTaskKeys: Array.from(completedKeys)
-    },
-    fetchImpl
-  });
+  let plan;
+  try {
+    plan = await planMission({
+      mission: updated,
+      actor: verifiedActor,
+      replanContext: {
+        replanCount: nextReplan,
+        instructions: sanitizeForLogs(String(instructions || '')),
+        previousError: mission.error_message || null,
+        alreadyCompletedTaskKeys: Array.from(completedKeys)
+      },
+      fetchImpl
+    });
+  } catch (planErr) {
+    const cleanErr = sanitizeForLogs(planErr.message || 'Replanning failed');
+    await transitionMissionStatus(updated, 'FAILED', {
+      actorId: verifiedActor.id,
+      eventType: 'planning_failed',
+      message: `Replanning failed: ${cleanErr}`,
+      extraFields: { errorMessage: cleanErr.slice(0, 500) }
+    });
+    return await getMissionDetails(missionId, wsId);
+  }
 
   await execute(
     `UPDATE missions

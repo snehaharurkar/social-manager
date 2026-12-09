@@ -13,7 +13,7 @@ import { CrmView } from './components/CrmView';
 import { AutomationsView } from './components/AutomationsView';
 import { MissionsView } from './components/MissionsView';
 import { TelegramView } from './components/TelegramView';
-import { EmailView } from './components/email/EmailView';
+import { EmailView, type LegacyOrCurrentEmailTab } from './components/email/EmailView';
 import { WhatsAppView } from './components/WhatsAppView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ActivityLogView } from './components/ActivityLogView';
@@ -28,7 +28,7 @@ import { CheckCircle2, AlertCircle } from 'lucide-react';
 
 export const App: React.FC = () => {
   const [currentTab, setCurrentTab] = useState('overview');
-  const [emailSubTab, setEmailSubTab] = useState<'inbox' | 'campaigns' | 'contacts' | 'automations' | 'calendar' | 'analytics' | 'settings'>('inbox');
+  const [emailSubTab, setEmailSubTab] = useState<LegacyOrCurrentEmailTab>('overview');
   const [loading, setLoading] = useState(true);
   const [backendHealth, setBackendHealth] = useState<BackendHealthState | 'checking'>('checking');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -132,8 +132,8 @@ export const App: React.FC = () => {
     // Check URL params for OAuth results
     const params = new URLSearchParams(window.location.search);
     const requestedEmailTab = params.get('emailTab');
-    if (requestedEmailTab && ['inbox', 'campaigns', 'contacts', 'automations', 'calendar', 'analytics', 'settings'].includes(requestedEmailTab)) {
-      setEmailSubTab(requestedEmailTab as any);
+    if (requestedEmailTab && ['overview', 'inbox', 'campaigns', 'contacts', 'automations', 'reports', 'calendar', 'analytics', 'settings'].includes(requestedEmailTab)) {
+      setEmailSubTab(requestedEmailTab as LegacyOrCurrentEmailTab);
     }
     if (params.get('connected')) {
       const platform = params.get('connected') || 'channel';

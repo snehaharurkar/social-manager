@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { api, getApiBase } from '../../api';
 import type { EmailAccount, EmailContact } from '../../types';
+import { getAccountDisplayName } from './emailUiUtils';
 
 interface EmailComposerModalProps {
   open: boolean;
@@ -230,7 +231,7 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
                 ) : (
                   accounts.map(a => (
                     <option key={a.id} value={a.id}>
-                      {a.custom_label || a.display_name} &lt;{a.email_address}&gt; ({a.provider.replace('_oauth', '')})
+                      {getAccountDisplayName(a)} &lt;{a.email_address}&gt; ({a.provider.replace('_oauth', '')})
                     </option>
                   ))
                 )}

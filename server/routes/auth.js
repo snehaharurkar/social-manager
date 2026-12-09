@@ -704,6 +704,10 @@ router.get('/gmail/callback', async (req, res) => {
     const existingCountRow = await queryOne('SELECT COUNT(*)::int AS c FROM email_accounts WHERE workspace_id = $1', [wsId]);
     const existingCount = Number(existingCountRow?.c || 0);
 
+    const safeDisplayName = tokens.displayName && String(tokens.displayName).trim().toLowerCase() !== 'null'
+      ? String(tokens.displayName).trim()
+      : tokens.email;
+
     await execute(
       `INSERT INTO email_accounts (
         id, workspace_id, provider, email_address, display_name, custom_label, avatar_url,
@@ -713,7 +717,7 @@ router.get('/gmail/callback', async (req, res) => {
         status, last_error, updated_at
       ) VALUES ($1,$2,'gmail_oauth',$3,$4,NULL,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),NOW(),'active',NULL,NOW())
       ON CONFLICT(id) DO UPDATE SET
-        display_name = COALESCE(NULLIF(email_accounts.custom_label, ''), excluded.display_name),
+        display_name = COALESCE(NULLIF(NULLIF(BTRIM(email_accounts.custom_label), ''), 'null'), excluded.display_name),
         avatar_url = excluded.avatar_url,
         oauth_access_token_enc = excluded.oauth_access_token_enc,
         oauth_refresh_token_enc = COALESCE(excluded.oauth_refresh_token_enc, email_accounts.oauth_refresh_token_enc),
@@ -726,7 +730,7 @@ router.get('/gmail/callback', async (req, res) => {
         last_error = NULL,
         updated_at = NOW()`,
       [
-        accountId, wsId, tokens.email, tokens.displayName, tokens.avatarUrl, tokens.displayName, tokens.email,
+        accountId, wsId, tokens.email, safeDisplayName, tokens.avatarUrl, safeDisplayName, tokens.email,
         existingCount === 0 ? 1 : 0,
         encryptSecret(tokens.accessToken),
         tokens.refreshToken ? encryptSecret(tokens.refreshToken) : null,
@@ -789,6 +793,10 @@ router.get('/outlook/callback', async (req, res) => {
     const accountId = wsId === DEFAULT_WORKSPACE_ID ? baseAcctId : `${baseAcctId}_${wsId.slice(0, 8)}`;
     const existingCount = Number((await queryOne('SELECT COUNT(*)::int AS c FROM email_accounts WHERE workspace_id = $1', [wsId]))?.c || 0);
 
+    const safeDisplayName = tokens.displayName && String(tokens.displayName).trim().toLowerCase() !== 'null'
+      ? String(tokens.displayName).trim()
+      : tokens.email;
+
     await execute(
       `INSERT INTO email_accounts (
         id, workspace_id, provider, email_address, display_name, custom_label,
@@ -796,7 +804,7 @@ router.get('/outlook/callback', async (req, res) => {
         oauth_access_token_enc, oauth_refresh_token_enc, token_expires_at, scopes, metadata_json, status, last_error, updated_at
       ) VALUES ($1,$2,'microsoft_oauth',$3,$4,NULL,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'active',NULL,NOW())
       ON CONFLICT(id) DO UPDATE SET
-        display_name = COALESCE(NULLIF(email_accounts.custom_label, ''), excluded.display_name),
+        display_name = COALESCE(NULLIF(NULLIF(BTRIM(email_accounts.custom_label), ''), 'null'), excluded.display_name),
         oauth_access_token_enc = excluded.oauth_access_token_enc,
         oauth_refresh_token_enc = COALESCE(excluded.oauth_refresh_token_enc, email_accounts.oauth_refresh_token_enc),
         token_expires_at = excluded.token_expires_at,
@@ -805,7 +813,7 @@ router.get('/outlook/callback', async (req, res) => {
         last_error = NULL,
         updated_at = NOW()`,
       [
-        accountId, wsId, tokens.email, tokens.displayName, tokens.displayName, tokens.email,
+        accountId, wsId, tokens.email, safeDisplayName, safeDisplayName, tokens.email,
         existingCount === 0 ? 1 : 0,
         encryptSecret(tokens.accessToken),
         tokens.refreshToken ? encryptSecret(tokens.refreshToken) : null,

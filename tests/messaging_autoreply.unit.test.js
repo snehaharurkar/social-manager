@@ -60,6 +60,9 @@ function createTelegramUpdate({ id = 100, type = 'private', isBot = false, userI
 describe('Telegram inbound AI replies', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    generateTelegramChatReply.mockReset();
+    retrieveMessagingKnowledge.mockReset();
+    generateAiCompletion.mockReset();
     sentTelegramMessageIds.clear();
     seenWhatsAppEventKeys.clear();
     query.mockResolvedValue([]);
@@ -131,7 +134,10 @@ describe('Telegram inbound AI replies', () => {
   });
 
   it.each(['private', 'group', 'supergroup'])('answers supported %s messages with AI', async (chatType) => {
-    const update = createTelegramUpdate({ id: 100 + chatType.length, type: chatType });
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ id: 'chunk-1', sourceId: 'src-1', content: 'Generative AI course lasts 2 months.' }]
+    });
+    const update = createTelegramUpdate({ id: 100 + chatType.length, type: chatType, text: 'What is the Generative AI duration?' });
     const result = await telegram.processTelegramUpdate(update, 'tg-bot-1', 'telegram-mock-token', 'support_bot', WORKSPACE_ID);
 
     expect(result).toEqual({ status: 'processed' });
@@ -162,7 +168,10 @@ describe('Telegram inbound AI replies', () => {
   });
 
   it('deduplicates Telegram update IDs before generating a second response', async () => {
-    const update = createTelegramUpdate({ id: 130 });
+    retrieveMessagingKnowledge.mockResolvedValue({
+      chunks: [{ id: 'chunk-1', sourceId: 'src-1', content: 'Generative AI course lasts 2 months.' }]
+    });
+    const update = createTelegramUpdate({ id: 130, text: 'What is the Generative AI duration?' });
 
     await telegram.processTelegramUpdate(update, 'tg-bot-1', 'token', 'support_bot', WORKSPACE_ID);
     await telegram.processTelegramUpdate(update, 'tg-bot-1', 'token', 'support_bot', WORKSPACE_ID);
@@ -208,8 +217,9 @@ describe('Telegram inbound AI replies', () => {
     retrieveMessagingKnowledge.mockResolvedValueOnce({ chunks: [] });
     const fallback = await telegram.answerTelegramWithAi('What are the course fees?', 'Customer', null, 'tg-bot-1', WORKSPACE_ID);
     expect(fallback.usedFallback).toBe(true);
-    expect(fallback.fallbackReason).toBe('course_question_without_retrieved_knowledge');
-    expect(fallback.answer).toBe('I will connect you with our team.');
+    expect(fallback.fallbackReason).toBe('question_without_retrieved_knowledge');
+    expect(fallback.answer).not.toMatch(/knowledge hub/i);
+    expect(fallback.answer).toContain('I will connect you with our team.');
     expect(generateTelegramChatReply).toHaveBeenCalledTimes(0);
   });
 
@@ -234,7 +244,7 @@ describe('Telegram inbound AI replies', () => {
       systemPrompt: expect.stringContaining('The published course fee is 1200 credits.')
     }));
     expect(generateTelegramChatReply.mock.calls[0][0].systemPrompt).toContain(
-      "Reply in the user's language unless they ask you to use another language."
+      "Reply in simple, clear, professional English in the user's language unless they ask for another language."
     );
     expect(answer.usedFallback).toBe(false);
     expect(answer.answer).toContain('1200 credits');
@@ -254,11 +264,6 @@ describe('Telegram inbound AI replies', () => {
 
   it('uses the safe handoff when an unrelated question has no retrieved knowledge', async () => {
     retrieveMessagingKnowledge.mockResolvedValueOnce({ chunks: [] });
-    generateTelegramChatReply.mockResolvedValueOnce({
-      reply: '[FALLBACK]',
-      provider: 'mock',
-      model: 'mock-model'
-    });
 
     const answer = await telegram.answerTelegramWithAi(
       'What is the current balance of my private bank account?',
@@ -270,12 +275,10 @@ describe('Telegram inbound AI replies', () => {
 
     expect(answer).toMatchObject({
       usedFallback: true,
-      fallbackReason: 'model_requested_handoff',
-      answer: 'I will connect you with our team.'
+      fallbackReason: 'question_without_retrieved_knowledge',
+      answer: expect.stringContaining('I will connect you with our team.')
     });
-    expect(generateTelegramChatReply.mock.calls[0][0].systemPrompt).toContain(
-      '(No business knowledge base items uploaded yet'
-    );
+    expect(generateTelegramChatReply).not.toHaveBeenCalled();
   });
 
   it('records a safe fallback reason when AI generation fails despite retrieved knowledge', async () => {
@@ -410,15 +413,12 @@ describe('Telegram inbound AI replies', () => {
     expect(getCourseTopicQuery(courseButton.callback_data)).toContain('Python Essentials');
   });
 
-  it('shows a knowledge-grounded inline menu on /start and sends it through the Telegram API', async () => {
+  it('shows inline 2-column 8-button main menu on /start with zero ReplyKeyboardMarkup', async () => {
     const sentRequests = [];
     mswServer.use(http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request }) => {
       sentRequests.push(await request.json());
       return HttpResponse.json({ ok: true, result: { message_id: 501 } });
     }));
-    retrieveMessagingKnowledge.mockResolvedValueOnce({
-      chunks: [{ content: 'Available courses:\n- Python Essentials\n\nSyllabus includes programming fundamentals.' }]
-    });
 
     await telegram.processTelegramUpdate(
       createTelegramUpdate({ id: 140, text: '/start' }),
@@ -429,13 +429,22 @@ describe('Telegram inbound AI replies', () => {
     );
 
     expect(sentRequests).toHaveLength(1);
-    expect(sentRequests[0].text).toContain('Welcome');
-    expect(sentRequests[0].text).toContain('type any question');
-    expect(sentRequests[0].reply_markup.inline_keyboard.flat().some((button) => button.text === 'Python Essentials')).toBe(true);
-    expect(sentRequests[0].reply_markup.inline_keyboard.flat().some((button) => button.callback_data === 'cmd_human')).toBe(true);
+    expect(sentRequests[0].text).toBe(
+      "Welcome to VirajeTech! 👋\n\nI'm the VirajeTech course assistant. I can help you explore our programs, understand course details, and connect with our admissions team.\n\nHow can I help you today?"
+    );
+    expect(sentRequests[0].reply_markup.keyboard).toBeUndefined();
+    expect(sentRequests[0].reply_markup.is_persistent).toBeUndefined();
+    expect(sentRequests[0].reply_markup.resize_keyboard).toBeUndefined();
+    expect(sentRequests[0].reply_markup.one_time_keyboard).toBeUndefined();
+    expect(sentRequests[0].reply_markup.inline_keyboard.map((row) => row.map((b) => b.text))).toEqual([
+      ['📚 Course Details', '💰 Fees'],
+      ['💻 Online Classes', '🕒 Class Timings'],
+      ['🏢 About Company', '👤 Talk to Human'],
+      ['🌐 Explore All Courses', '🏠 Main Menu']
+    ]);
   });
 
-  it('acknowledges callback queries and routes menu selections through Knowledge Hub with navigation buttons', async () => {
+  it('acknowledges callback queries and routes menu selections through Knowledge Hub using inline navigation only', async () => {
     const requests = [];
     mswServer.use(
       http.post('https://api.telegram.org/bottelegram-mock-token/answerCallbackQuery', async ({ request }) => {
@@ -478,9 +487,11 @@ describe('Telegram inbound AI replies', () => {
       channelId: 'tg-bot-1'
     }));
     const sent = requests.find((request) => request.path.endsWith('/sendMessage'));
-    expect(sent.body.reply_markup.inline_keyboard.flat().map((button) => button.callback_data)).toEqual(
-      expect.arrayContaining(['menu:main', 'cmd_human'])
-    );
+    expect(sent.body.reply_markup.keyboard).toBeUndefined();
+    expect(sent.body.reply_markup.inline_keyboard.flat().map((b) => b.callback_data)).toEqual([
+      'cmd_menu',
+      'cmd_human'
+    ]);
   });
 
   it('deduplicates callback updates so one button press creates only one AI reply', async () => {
@@ -507,8 +518,13 @@ describe('Telegram inbound AI replies', () => {
     expect(sentRequests).toHaveLength(1);
   });
 
-  it('pauses and escalates the conversation when course knowledge is unavailable', async () => {
+  it('offers human assistance without locking the bot when Knowledge Hub lacks an answer', async () => {
     retrieveMessagingKnowledge.mockResolvedValueOnce({ chunks: [] });
+    const sentRequests = [];
+    mswServer.use(http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request }) => {
+      sentRequests.push(await request.json());
+      return HttpResponse.json({ ok: true, result: { message_id: 504 } });
+    }));
 
     const result = await telegram.handleIncomingTelegramMessage({
       chatId: '10001',
@@ -516,22 +532,361 @@ describe('Telegram inbound AI replies', () => {
       firstName: 'Customer',
       text: 'What are the course fees?',
       messageId: 'missing-course-fees',
-      source: 'simulator',
+      source: 'bot_direct',
       workspaceId: WORKSPACE_ID
     });
 
     expect(result.type).toBe('human_handoff');
-    expect(execute.mock.calls.some(([sql]) => sql.includes("SET status = 'escalated', bot_paused = 1"))).toBe(true);
-    expect(createNotification).toHaveBeenCalledWith(
-      expect.stringContaining('Telegram Human Handoff'),
-      expect.any(String),
-      'telegram',
-      'warning',
-      'telegram',
-      '10001',
-      null,
+    expect(result.usedFallback).toBe(true);
+    expect(result.reply).not.toMatch(/knowledge hub/i);
+    expect(result.reply).toContain('I will connect you with our team.');
+    expect(execute.mock.calls.some(([sql]) => sql.includes('bot_paused = 1'))).toBe(false);
+    expect(sentRequests[0].reply_markup.keyboard).toBeUndefined();
+    expect(sentRequests[0].reply_markup.inline_keyboard.flat().map((b) => b.callback_data)).toEqual([
+      'cmd_menu',
+      'cmd_human'
+    ]);
+  });
+
+  it('displays welcome menu automatically for greetings without repeating welcome banner for returning users', async () => {
+    const sentRequests = [];
+    mswServer.use(http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request }) => {
+      sentRequests.push(await request.json());
+      return HttpResponse.json({ ok: true, result: { message_id: 510 + sentRequests.length } });
+    }));
+
+    await telegram.processTelegramUpdate(
+      createTelegramUpdate({ id: 201, text: 'Hello!' }),
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
       WORKSPACE_ID
     );
+    expect(sentRequests).toHaveLength(1);
+    expect(sentRequests[0].text).toContain('Welcome to VirajeTech!');
+    expect(sentRequests[0].reply_markup.keyboard).toBeUndefined();
+    expect(sentRequests[0].reply_markup.inline_keyboard.flat().map((b) => b.text)).toEqual([
+      '📚 Course Details',
+      '💰 Fees',
+      '💻 Online Classes',
+      '🕒 Class Timings',
+      '🏢 About Company',
+      '👤 Talk to Human',
+      '🌐 Explore All Courses',
+      '🏠 Main Menu'
+    ]);
+
+    // Simulate returning user (prior outbound message exists)
+    queryOne.mockImplementation(async (sql) => {
+      if (sql.includes('FROM channels')) return botRow;
+      if (sql.includes('FROM telegram_leads')) return leadRow;
+      if (sql.includes('FROM telegram_messages') && sql.includes("direction = 'outbound'")) return { id: 'tg_out_1' };
+      return null;
+    });
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ id: 'c-1', sourceId: 's-1', content: 'Generative AI course is 2 months.' }]
+    });
+    generateTelegramChatReply.mockResolvedValueOnce({
+      reply: 'The Generative AI course is 2 months long.',
+      provider: 'mock',
+      model: 'mock-model'
+    });
+
+    await telegram.processTelegramUpdate(
+      createTelegramUpdate({ id: 202, text: 'How long is Generative AI?' }),
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
+      WORKSPACE_ID
+    );
+    expect(sentRequests).toHaveLength(2);
+    expect(sentRequests[1].text).toBe('The Generative AI course is 2 months long.');
+    expect(sentRequests[1].text).not.toContain('Welcome');
+    expect(sentRequests[1].reply_markup.keyboard).toBeUndefined();
+    expect(sentRequests[1].reply_markup.inline_keyboard.flat().map((b) => b.text)).toContain('🏠 Main Menu');
+  });
+
+  it.each([
+    ['menu:course_details', /course|syllabus|curriculum/i],
+    ['menu:fees_payment', /fee|payment|installment/i],
+    ['menu:online_classes', /online|live|instructor/i],
+    ['menu:class_timings', /timing|schedule|batch|hours/i],
+    ['menu:about_company', /company|contact|services/i],
+    ['menu:help_support', /support|admissions|help/i]
+  ])('handles menu callback %s via Knowledge Hub and keeps persistent ReplyKeyboard visible', async (callbackData, queryPattern) => {
+    const requests = [];
+    mswServer.use(
+      http.post('https://api.telegram.org/bottelegram-mock-token/answerCallbackQuery', async ({ request }) => {
+        requests.push({ path: 'ack', body: await request.json() });
+        return HttpResponse.json({ ok: true, result: true });
+      }),
+      http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request }) => {
+        requests.push({ path: 'send', body: await request.json() });
+        return HttpResponse.json({ ok: true, result: { message_id: 601 } });
+      })
+    );
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ id: 'c-topic', sourceId: 's-topic', content: `Grounded content for ${callbackData}` }]
+    });
+    generateTelegramChatReply.mockResolvedValueOnce({
+      reply: `Grounded answer for ${callbackData}`,
+      provider: 'mock',
+      model: 'mock-model'
+    });
+
+    const out = await telegram.processTelegramUpdate({
+      update_id: 300 + callbackData.length,
+      callback_query: {
+        id: `cb-${callbackData}`,
+        data: callbackData,
+        from: { id: 70001, first_name: 'Customer' },
+        message: { message_id: 199, chat: { id: 10001, type: 'private' } }
+      }
+    }, 'tg-bot-1', 'telegram-mock-token', 'support_bot', WORKSPACE_ID);
+
+    expect(out.status).toBe('processed_callback');
+    expect(requests.find((r) => r.path === 'ack')?.body).toEqual({ callback_query_id: `cb-${callbackData}` });
+    expect(retrieveMessagingKnowledge).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.stringMatching(queryPattern),
+      integration: 'telegram',
+      workspaceId: WORKSPACE_ID
+    }));
+    const sent = requests.find((r) => r.path === 'send')?.body;
+    if (callbackData === 'menu:fees_payment') {
+      expect(sent.text).toContain('For course fee details, please connect with our admissions team.');
+    } else if (callbackData === 'menu:class_timings') {
+      expect(sent.text).toContain('For the latest batch schedules and class timings, please contact our admissions team.');
+    } else {
+      expect(sent.text).toContain(`Grounded answer for ${callbackData}`);
+    }
+    expect(sent.reply_markup.keyboard).toBeUndefined();
+    expect(sent.reply_markup.inline_keyboard.flat().map((b) => b.callback_data)).toContain('cmd_human');
+  });
+
+  it('handles reply keyboard button text, Help/Main Menu, broad course queries, paused recovery, and channel_post ignore', async () => {
+    const sentRequests = [];
+    mswServer.use(
+      http.post('https://api.telegram.org/bottelegram-mock-token/answerCallbackQuery', () =>
+        HttpResponse.json({ ok: true, result: true })
+      ),
+      http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request }) => {
+        sentRequests.push(await request.json());
+        return HttpResponse.json({ ok: true, result: { message_id: 701 + sentRequests.length } });
+      })
+    );
+
+    // Even if user was previously paused after escalation, tapping Class Timings works & unpauses
+    leadRow = { id: 41, bot_paused: 1, status: 'escalated' };
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ id: 'c-timings', sourceId: 's-1', content: '20 hours a week live online classes.' }]
+    });
+
+    await telegram.processTelegramUpdate(
+      createTelegramUpdate({ id: 401, text: 'Class Timings' }),
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
+      WORKSPACE_ID
+    );
+    expect(retrieveMessagingKnowledge).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.stringMatching(/timing|schedule|batch/i)
+    }));
+    expect(sentRequests[0].text).toContain('For the latest batch schedules and class timings, please contact our admissions team.');
+    expect(sentRequests[0].reply_markup.keyboard).toBeUndefined();
+    expect(sentRequests[0].reply_markup.inline_keyboard.flat().map((b) => b.callback_data)).toContain('cmd_menu');
+    expect(execute.mock.calls.some(([sql]) => sql.includes('bot_paused = 0'))).toBe(true);
+
+    // Broad question "What courses do you offer?" uses AI + Knowledge Hub directly (not bypassed)
+    leadRow = { id: 41, bot_paused: 0, status: 'contacted' };
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ id: 'c-courses', sourceId: 's-1', content: 'We offer Generative AI and Python Essentials.' }]
+    });
+    generateTelegramChatReply.mockResolvedValueOnce({
+      reply: 'We offer Generative AI and Python Essentials.',
+      provider: 'mock',
+      model: 'mock-model'
+    });
+    await telegram.processTelegramUpdate(
+      createTelegramUpdate({ id: 402, text: 'What courses do you offer?' }),
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
+      WORKSPACE_ID
+    );
+    expect(sentRequests[1].text).toContain('Generative AI and Python Essentials');
+
+    // Help and Main Menu buttons
+    await telegram.processTelegramUpdate(
+      createTelegramUpdate({ id: 403, text: 'Help' }),
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
+      WORKSPACE_ID
+    );
+    expect(sentRequests[2].text).toContain('Course Details');
+    expect(sentRequests[2].text).toContain('Talk to Human');
+    expect(sentRequests[2].reply_markup.inline_keyboard.flat().map((b) => b.text)).toContain('🏠 Main Menu');
+
+    await telegram.processTelegramUpdate(
+      createTelegramUpdate({ id: 404, text: 'Main Menu' }),
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
+      WORKSPACE_ID
+    );
+    expect(sentRequests[3].text).toContain('Please select an option below to get started.');
+    expect(sentRequests[3].reply_markup.keyboard).toBeUndefined();
+    expect(sentRequests[3].reply_markup.inline_keyboard.flat().map((b) => b.text)).toHaveLength(8);
+
+    // Channel posts are ignored (private bot menu is not applied to channel broadcasts)
+    const chOut = await telegram.processTelegramUpdate(
+      { update_id: 405, channel_post: { message_id: 99, chat: { id: -100999, type: 'channel' }, text: 'Channel update' } },
+      'tg-bot-1',
+      'telegram-mock-token',
+      'support_bot',
+      WORKSPACE_ID
+    );
+    expect(chOut.status).toBe('ignored_channel_broadcast');
+
+    // Custom Message Builder inline callback label
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ id: 'c-genai', sourceId: 's-2', content: 'Generative AI syllabus covers transformers and LLMs.' }]
+    });
+    generateTelegramChatReply.mockResolvedValueOnce({
+      reply: 'The Generative AI syllabus covers transformers and LLMs.',
+      provider: 'mock',
+      model: 'mock-model'
+    });
+
+    await telegram.processTelegramUpdate({
+      update_id: 406,
+      callback_query: {
+        id: 'cb-custom-builder',
+        data: 'custom_genai_btn',
+        from: { id: 70001, first_name: 'Customer' },
+        message: {
+          message_id: 210,
+          chat: { id: 10001, type: 'private' },
+          reply_markup: {
+            inline_keyboard: [[{ text: 'Generative AI Syllabus', callback_data: 'custom_genai_btn' }]]
+          }
+        }
+      }
+    }, 'tg-bot-1', 'telegram-mock-token', 'support_bot', WORKSPACE_ID);
+
+    expect(retrieveMessagingKnowledge).toHaveBeenLastCalledWith(expect.objectContaining({
+      query: 'Generative AI Syllabus'
+    }));
+    expect(sentRequests[4].text).toContain('Generative AI syllabus covers transformers and LLMs.');
+  });
+
+  it('unpauses paused users on greetings and evaluates ENABLE_HTTP_POLLER + startBotPolling update offset safely', async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVitest = process.env.VITEST;
+    const prevPoller = process.env.ENABLE_HTTP_POLLER;
+    const prevDisable = process.env.DISABLE_WORKER_POLLERS;
+    try {
+      expect(telegram.isHttpPollerEnabled()).toBe(false);
+      delete process.env.NODE_ENV;
+      delete process.env.VITEST;
+      delete process.env.DISABLE_WORKER_POLLERS;
+      process.env.ENABLE_HTTP_POLLER = 'true';
+      expect(telegram.isHttpPollerEnabled()).toBe(true);
+      process.env.ENABLE_HTTP_POLLER = 'false';
+      expect(telegram.isHttpPollerEnabled()).toBe(false);
+      process.env.ENABLE_HTTP_POLLER = 'true';
+      process.env.DISABLE_WORKER_POLLERS = 'true';
+      expect(telegram.isHttpPollerEnabled()).toBe(false);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevVitest !== undefined) process.env.VITEST = prevVitest;
+      else delete process.env.VITEST;
+      if (prevPoller !== undefined) process.env.ENABLE_HTTP_POLLER = prevPoller;
+      else delete process.env.ENABLE_HTTP_POLLER;
+      if (prevDisable !== undefined) process.env.DISABLE_WORKER_POLLERS = prevDisable;
+      else delete process.env.DISABLE_WORKER_POLLERS;
+    }
+
+    botRow = { ...botRow, status: 'active' };
+    leadRow = { id: 41, bot_paused: 1, status: 'escalated' };
+    let polledOnce = false;
+    const sentRequests = [];
+    let resolvePollDone;
+    const pollDone = new Promise((resolve) => { resolvePollDone = resolve; });
+    mswServer.use(
+      http.get('https://api.telegram.org/bottelegram-mock-token/getUpdates', () => {
+        if (!polledOnce) {
+          polledOnce = true;
+          return HttpResponse.json({
+            ok: true,
+            result: [createTelegramUpdate({ id: 901, text: 'hi' })]
+          });
+        }
+        telegram.stopBotPolling('tg-bot-1');
+        resolvePollDone();
+        return HttpResponse.json({ ok: true, result: [] });
+      }),
+      http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request }) => {
+        sentRequests.push(await request.json());
+        return HttpResponse.json({ ok: true, result: { message_id: 990 } });
+      })
+    );
+    telegram.startBotPolling({
+      id: 'tg-bot-1',
+      workspace_id: WORKSPACE_ID,
+      platform_id: 'bot_901',
+      username: '@support_bot',
+      access_token: 'telegram-mock-token',
+      metadata: { lastUpdateId: 900, botId: 'bot_901' }
+    });
+
+    await pollDone;
+    telegram.stopBotPolling('tg-bot-1');
+
+    expect(sentRequests.length).toBeGreaterThanOrEqual(1);
+    expect(sentRequests[0].reply_markup.inline_keyboard.flat().map((b) => b.text)).toHaveLength(8);
+    expect(sentRequests[0].reply_markup.keyboard).toBeUndefined();
+    expect(execute.mock.calls.some(([sql]) => sql.includes('bot_paused = 0'))).toBe(true);
+    expect(execute.mock.calls.some(([sql]) => sql.includes("jsonb_set") && sql.includes("lastUpdateId"))).toBe(true);
+  });
+
+  it('supports follow-up questions using prior conversation history', async () => {
+    query.mockImplementation(async (sql) => {
+      if (sql.includes('FROM telegram_messages')) {
+        return [
+          { direction: 'inbound', message_text: 'What is the duration?' },
+          { direction: 'outbound', message_text: 'Prompt Engineering covers GPT prompting techniques.' },
+          { direction: 'inbound', message_text: 'Tell me about Prompt Engineering' }
+        ];
+      }
+      return [];
+    });
+    retrieveMessagingKnowledge
+      .mockResolvedValueOnce({ chunks: [{ id: 'c-gen', sourceId: 's-1', content: 'Generative AI duration: 2 months.' }] })
+      .mockResolvedValueOnce({ chunks: [{ id: 'c-pe', sourceId: 's-2', content: 'Prompt Engineering duration: 35 hours.' }] });
+    generateTelegramChatReply.mockResolvedValueOnce({
+      reply: 'The Prompt Engineering program duration is 35 hours.',
+      provider: 'mock',
+      model: 'mock-model'
+    });
+
+    const answer = await telegram.answerTelegramWithAi(
+      'What is the duration?',
+      'Customer',
+      '10001',
+      'tg-bot-1',
+      WORKSPACE_ID
+    );
+
+    expect(retrieveMessagingKnowledge).toHaveBeenCalledTimes(2);
+    expect(retrieveMessagingKnowledge.mock.calls[1][0].query).toContain('prompt');
+    expect(generateTelegramChatReply).toHaveBeenCalledWith(expect.objectContaining({
+      history: expect.arrayContaining([
+        expect.objectContaining({ role: 'user', content: 'Tell me about Prompt Engineering' })
+      ]),
+      systemPrompt: expect.stringContaining('Prompt Engineering duration: 35 hours.')
+    }));
+    expect(answer.answer).toContain('35 hours');
   });
 
   it('creates a handoff notification when a user selects Talk to a Human', async () => {
@@ -575,6 +930,42 @@ describe('Telegram inbound AI replies', () => {
 
     expect(result).toEqual({ status: 'bot_not_found' });
     expect(generateTelegramChatReply).not.toHaveBeenCalled();
+  });
+
+  it('never sends a secondary callback error message if post-delivery logging throws after reply succeeded', async () => {
+    const sentRequests = [];
+    mswServer.use(
+      http.post('https://api.telegram.org/bottelegram-mock-token/answerCallbackQuery', () =>
+        HttpResponse.json({ ok: true, result: true })
+      ),
+      http.post('https://api.telegram.org/bottelegram-mock-token/sendMessage', async ({ request: req }) => {
+        sentRequests.push(await req.json());
+        return HttpResponse.json({ ok: true, result: { message_id: 991 } });
+      })
+    );
+    retrieveMessagingKnowledge.mockResolvedValueOnce({
+      chunks: [{ content: 'Our training programs run live online.' }]
+    });
+    generateTelegramChatReply.mockResolvedValueOnce({
+      reply: 'VirajeTech runs live online programs.',
+      provider: 'mock',
+      model: 'mock-model'
+    });
+    logAutomationExecution.mockRejectedValueOnce(new Error('Transient logging failure'));
+
+    const res = await telegram.processTelegramUpdate({
+      update_id: 890,
+      callback_query: {
+        id: 'cb-post-err',
+        data: 'menu:online_classes',
+        from: { id: 70001, first_name: 'Customer' },
+        message: { message_id: 211, chat: { id: 10001, type: 'private' } }
+      }
+    }, 'tg-bot-1', 'telegram-mock-token', 'support_bot', WORKSPACE_ID);
+
+    expect(res.status).toBe('processed_callback');
+    expect(sentRequests).toHaveLength(1);
+    expect(sentRequests[0].text).not.toContain('Sorry, I had trouble handling that button right now');
   });
 });
 

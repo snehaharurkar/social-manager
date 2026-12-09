@@ -6,12 +6,12 @@ const {
 } = require('../db');
 const { runFullSync } = require('../services/scheduler');
 const { getUplikaInstagramAccounts } = require('../services/uplika');
-const { verifyTelegramBot, verifyTelegramChannel, startBotPolling, stopBotPolling } = require('../services/telegram');
+const { verifyTelegramBot, verifyTelegramChannel, isHttpPollerEnabled, startBotPolling, stopBotPolling } = require('../services/telegram');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { listUnifiedPublishingTargets } = require('../services/targetResolver');
 
-const enableHttpPoller = () => String(process.env.RUN_EMBEDDED_WORKER || 'false').toLowerCase() === 'true';
+const enableHttpPoller = () => isHttpPollerEnabled() && (Boolean(global.__telegramPollerOwner) || String(process.env.RUN_EMBEDDED_WORKER || 'false').toLowerCase() === 'true');
 
 router.get('/targets', async (req, res) => {
   try {
@@ -333,6 +333,7 @@ router.post('/connect-telegram', async (req, res) => {
       targetChatId: cleanTarget || prevMeta.targetChatId || '',
       aiConfig: prevMeta.aiConfig || {
         autoReplyEnabled: true,
+        autoWelcomeMenu: true,
         provider: 'auto',
         style: 'conversational',
         personality: `Helpful Telegram assistant for ${bot.firstName}.`

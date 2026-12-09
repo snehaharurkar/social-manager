@@ -861,11 +861,139 @@ async function triggerEmailEvent(eventType, payload = {}, workspaceId = null) {
   return { triggered: rules.length, results };
 }
 
+async function previewAutomationWorkflow(wf, payload = {}, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId || wf.workspace_id);
+  const nodes = parseJsonField(wf.nodes_json, []);
+  const edges = parseJsonField(wf.edges_json, []);
+
+  let contact = null;
+  if (payload.contactId) {
+    const row = await queryOne('SELECT * FROM email_contacts WHERE id = $1 AND workspace_id = $2', [payload.contactId, wsId]);
+    if (row) contact = formatContactRow(row);
+  } else if (payload.email) {
+    const row = await queryOne('SELECT * FROM email_contacts WHERE workspace_id = $1 AND email = $2', [wsId, String(payload.email).toLowerCase()]);
+    if (row) contact = formatContactRow(row);
+    else contact = { email: String(payload.email).trim().toLowerCase(), name: payload.name || 'Sample Contact', lead_status: 'new', tags: [] };
+  } else {
+    contact = { email: 'sample@example.com', name: 'Sample Contact', lead_status: 'new', tags: [] };
+  }
+
+  const context = { event: payload, contact };
+  const steps = [];
+  let currentNode = nodes.find((n) => n.type !== 'trigger') || nodes[0] || null;
+  let guard = 0;
+
+  while (currentNode && guard < 20) {
+    guard++;
+    const cfg = currentNode.config || {};
+    if (currentNode.type === 'condition' || currentNode.type === 'branch') {
+      const passed = await evaluateCondition(cfg, context, wsId);
+      steps.push({
+        nodeId: currentNode.id,
+        type: currentNode.type,
+        label: currentNode.label || 'Check Condition',
+        outcome: passed ? 'matched' : 'skipped',
+        detail: `Condition (${cfg.field || cfg.type || 'rule'} ${cfg.operator || 'equals'} "${cfg.value ?? ''}") evaluated to ${passed}.`
+      });
+      const nextId = getNextNodeId(nodes, edges, currentNode, passed ? 'true' : 'false');
+      currentNode = nextId ? nodes.find((n) => String(n.id) === String(nextId)) : null;
+      continue;
+    }
+
+    steps.push({
+      nodeId: currentNode.id,
+      type: currentNode.type,
+      label: currentNode.label || currentNode.type,
+      outcome: 'simulated',
+      detail:
+        currentNode.type === 'send_email' || currentNode.type === 'send_followup'
+          ? `Would send "${renderTemplateVariables(cfg.subject || 'Automated email', contact)}" to ${cfg.toEmail || contact.email}`
+          : currentNode.type === 'wait' || currentNode.type === 'delay'
+            ? `Would wait ${cfg.delayValue || 1} ${cfg.delayUnit || 'hours'}`
+            : currentNode.type === 'assign_contact'
+              ? `Would assign contact to ${cfg.assignedTo || '(unassigned)'}`
+              : currentNode.type === 'create_task'
+                ? `Would create follow-up task "${renderTemplateVariables(cfg.title || 'Follow up with {{name}}', contact)}"`
+                : `Would run ${currentNode.type}`
+    });
+    const nextId = getNextNodeId(nodes, edges, currentNode);
+    currentNode = nextId ? nodes.find((n) => String(n.id) === String(nextId)) : null;
+  }
+
+  return {
+    dryRun: true,
+    automationId: wf.id,
+    name: wf.name,
+    triggerType: wf.trigger_type,
+    contactEmail: contact.email,
+    steps
+  };
+}
+
+async function testAutomationWorkflowById(automationId, payload = {}, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId || payload.workspaceId);
+  const wf = await queryOne('SELECT * FROM email_automations WHERE id = $1 AND workspace_id = $2', [Number(automationId), wsId]);
+  if (!wf) throw new Error('Automation not found');
+
+  if (payload.dryRun) {
+    return await previewAutomationWorkflow(wf, payload, wsId);
+  }
+
+  let contact = null;
+  if (payload.contactId) {
+    const row = await queryOne('SELECT * FROM email_contacts WHERE id = $1 AND workspace_id = $2', [payload.contactId, wsId]);
+    if (row) contact = formatContactRow(row);
+  } else if (payload.email && String(payload.email).trim()) {
+    const cleanEmail = String(payload.email).trim().toLowerCase();
+    const row = await queryOne('SELECT * FROM email_contacts WHERE workspace_id = $1 AND email = $2', [wsId, cleanEmail]);
+    if (row) {
+      contact = formatContactRow(row);
+    } else {
+      contact = (
+        await upsertEmailContact(
+          {
+            email: cleanEmail,
+            name: payload.name || undefined,
+            company: payload.company || undefined,
+            source: 'automation_test'
+          },
+          wsId
+        )
+      ).contact;
+    }
+  }
+
+  const nodes = parseJsonField(wf.nodes_json, []);
+  const startNode = nodes.find((n) => n.type !== 'trigger') || nodes[0];
+  const runRow = await queryOne(
+    `INSERT INTO email_automation_runs (
+       workspace_id, automation_id, contact_id, email, trigger_event, context_json,
+       current_node_id, next_run_at, status, log_json, dedup_key
+     ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,NOW(),'running','[]'::jsonb,NULL)
+     RETURNING id`,
+    [
+      wsId,
+      wf.id,
+      contact?.id || null,
+      contact?.email || payload.email || null,
+      `${wf.trigger_type} (test)`,
+      JSON.stringify({ event: payload, contact, isTest: true }),
+      startNode ? String(startNode.id) : null
+    ]
+  );
+
+  await execute('UPDATE email_automations SET run_count = COALESCE(run_count, 0) + 1, last_run_at = NOW() WHERE id = $1', [wf.id]);
+  const executed = await executeAutomationRun(Number(runRow.id));
+  return { started: 1, runs: [executed], isTest: true };
+}
+
 registerAutomationTriggerHook(triggerAutomationsByEvent);
 
 module.exports = {
   evaluateCondition,
   triggerAutomationsByEvent,
+  previewAutomationWorkflow,
+  testAutomationWorkflowById,
   executeAutomationRun,
   processDueAutomationRuns,
   enrollInSequence,

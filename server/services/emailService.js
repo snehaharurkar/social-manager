@@ -36,18 +36,30 @@ function registerAutomationTriggerHook(fn) {
   triggerEmailAutomationHook = fn;
 }
 
+function cleanAccountLabel(value) {
+  if (value === null || value === undefined) return '';
+  const trimmed = String(value).trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'undefined') return '';
+  return trimmed;
+}
+
 function sanitizeAccount(row) {
   if (!row) return null;
   const metadata = parseJsonField(row.metadata_json, {});
+  const customLabel = cleanAccountLabel(row.custom_label);
+  const rawDisplayName = cleanAccountLabel(row.display_name);
+  const rawSenderName = cleanAccountLabel(row.sender_name);
+  const emailAddress = cleanAccountLabel(row.email_address);
+  const resolvedDisplayName = customLabel || rawDisplayName || rawSenderName || emailAddress || 'Email Account';
   return {
     id: row.id,
     workspace_id: row.workspace_id,
     provider: row.provider,
     email_address: row.email_address,
-    display_name: row.custom_label || row.display_name || row.email_address,
-    custom_label: row.custom_label || null,
+    display_name: resolvedDisplayName,
+    custom_label: customLabel || null,
     avatar_url: row.avatar_url || null,
-    sender_name: row.sender_name || row.custom_label || row.display_name || '',
+    sender_name: rawSenderName || customLabel || rawDisplayName || '',
     reply_to: row.reply_to || row.email_address,
     signature_html: row.signature_html || '',
     is_default: Number(row.is_default || 0),

@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { query, queryOne, execute, parseJsonField, getSetting, setSetting, logActivity } = require('../db');
+const { query, queryOne, execute, parseJsonField, decryptChannelRow, getSetting, setSetting, logActivity } = require('../db');
 const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
 const { maskSecret, isMaskedPlaceholder } = require('../services/cryptoVault');
 const { verifyTelegramWebhookRequest, persistWebhookOutboxEvent, computeBodyHash } = require('../middleware/webhookSecurity');
@@ -11,12 +11,14 @@ const {
   verifyTelegramChannel,
   resolveBotChannelRow,
   getBotAiConfig,
+  buildTelegramReplyMarkup,
   sendTelegramMessage,
   sendRichTelegramMessage,
   sendTelegramPoll,
   syncTelegramBotCommands,
   handleIncomingTelegramMessage,
   dispatchScheduledTelegramMessageById,
+  isHttpPollerEnabled,
   startBotPolling,
   stopBotPolling
 } = require('../services/telegram');
@@ -75,6 +77,9 @@ router.put('/bots/:botId/settings', async (req, res) => {
     if (updatedAi.autoReplyEnabled !== undefined) {
       meta.autoReplyEnabled = Boolean(updatedAi.autoReplyEnabled);
     }
+    if (updatedAi.autoWelcomeMenu !== undefined) {
+      meta.autoWelcomeMenu = Boolean(updatedAi.autoWelcomeMenu);
+    }
 
     const nextLabel = custom_label !== undefined ? String(custom_label).trim() || null : bot.custom_label;
     const finalStatus = nextStatus || bot.status;
@@ -90,10 +95,10 @@ router.put('/bots/:botId/settings', async (req, res) => {
       [nextLabel, nextLabel || bot.display_name, JSON.stringify(meta), finalStatus, botId, wsId]
     );
 
-    if (process.env.RUN_EMBEDDED_WORKER === 'true') {
+    if (isHttpPollerEnabled() && (Boolean(global.__telegramPollerOwner) || String(process.env.RUN_EMBEDDED_WORKER || '').toLowerCase() === 'true')) {
       stopBotPolling(botId);
       if (finalStatus === 'active') {
-        const fresh = await queryOne('SELECT * FROM channels WHERE id = $1', [botId]);
+        const fresh = decryptChannelRow(await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [botId, wsId]));
         startBotPolling(fresh);
       }
     }
@@ -1178,6 +1183,252 @@ router.post('/webhook/:botId?', async (req, res) => {
   }
 });
 
+// ============================================================================
+// MESSAGE & POLL BUILDER SAVED DRAFTS / CONFIGURATIONS (/api/telegram/drafts)
+// ============================================================================
+function normalizeDraftPayload(body = {}) {
+  const keyboardType = ['none', 'inline', 'reply'].includes(body.keyboardType) ? body.keyboardType : 'none';
+  const rawButtonRows = Array.isArray(body.buttonRows) ? body.buttonRows : [];
+  const cleanButtonRows = rawButtonRows.map((row) =>
+    (Array.isArray(row) ? row : []).map((btn) => ({
+      text: String(btn?.text || ''),
+      actionType: btn?.actionType === 'url' ? 'url' : 'callback',
+      value: String(btn?.value ?? btn?.callback_data ?? btn?.url ?? '')
+    }))
+  );
+
+  let replyMarkup = body.replyMarkup || null;
+  if (!replyMarkup && keyboardType !== 'none') {
+    const builtRows = cleanButtonRows
+      .map((row) =>
+        row
+          .filter((btn) => btn.text.trim())
+          .map((btn) =>
+            keyboardType === 'inline'
+              ? btn.actionType === 'url'
+                ? { text: btn.text.trim(), url: btn.value.trim() || 'https://t.me' }
+                : { text: btn.text.trim(), callback_data: btn.value.trim() || btn.text.trim().slice(0, 64) }
+              : { text: btn.text.trim() }
+          )
+      )
+      .filter((r) => r.length > 0);
+    if (builtRows.length > 0) {
+      replyMarkup = buildTelegramReplyMarkup({
+        type: keyboardType,
+        rows: builtRows,
+        oneTime: body.oneTimeReplyKeyboard !== false,
+        resize: true
+      });
+    }
+  } else if (replyMarkup) {
+    replyMarkup = buildTelegramReplyMarkup(replyMarkup) || null;
+  }
+
+  const messageType = ['text', 'photo', 'video', 'document', 'poll', 'quiz'].includes(body.messageType)
+    ? body.messageType
+    : 'text';
+  const sendMode = ['now', 'schedule', 'broadcast'].includes(body.sendMode) ? body.sendMode : 'now';
+  const targetMode = body.targetMode === 'manual' ? 'manual' : 'destinations';
+  const destinationIds = Array.isArray(body.destinationIds)
+    ? body.destinationIds.map((id) => Number(id)).filter((id) => Number.isFinite(id))
+    : [];
+
+  const title = String(body.title || '');
+  const content = String(body.content || '');
+  const pollConfig = body.pollConfig && typeof body.pollConfig === 'object' ? body.pollConfig : null;
+  const fallbackName =
+    String(body.draftName || '').trim() ||
+    title.trim() ||
+    String(pollConfig?.question || '').trim() ||
+    content.trim().slice(0, 50) ||
+    `${messageType.toUpperCase()} Draft`;
+
+  return {
+    botChannelId: String(body.botChannelId || '').trim(),
+    draftName: fallbackName.slice(0, 120),
+    messageType,
+    sendMode,
+    targetMode,
+    destinationIds,
+    chatId: String(body.chatId || '').trim(),
+    audience: String(body.audience || 'subscribers'),
+    targetStatus: String(body.targetStatus || 'all'),
+    title,
+    content,
+    mediaUrl: String(body.mediaUrl || '').trim(),
+    linkUrl: String(body.linkUrl || '').trim(),
+    disableLinkPreview: body.disableLinkPreview ? 1 : 0,
+    keyboardType,
+    buttonRows: cleanButtonRows,
+    oneTimeReplyKeyboard: body.oneTimeReplyKeyboard === false ? 0 : 1,
+    replyMarkup,
+    pollConfig,
+    scheduledAt: String(body.scheduledAt || '').trim(),
+    repeatInterval: ['none', 'daily', 'weekly'].includes(body.repeatInterval) ? body.repeatInterval : 'none'
+  };
+}
+
+function serializeDraftRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    workspaceId: row.workspace_id,
+    botChannelId: row.bot_channel_id || '',
+    draftName: row.draft_name,
+    messageType: row.message_type,
+    sendMode: row.send_mode,
+    targetMode: row.target_mode,
+    destinationIds: parseJsonField(row.destination_ids_json, []),
+    chatId: row.chat_id || '',
+    audience: row.audience || 'subscribers',
+    targetStatus: row.target_status || 'all',
+    title: row.title || '',
+    content: row.content || '',
+    mediaUrl: row.media_url || '',
+    linkUrl: row.link_url || '',
+    disableLinkPreview: Boolean(row.disable_link_preview),
+    keyboardType: row.keyboard_type || 'none',
+    buttonRows: parseJsonField(row.button_rows_json, []),
+    oneTimeReplyKeyboard: row.one_time_reply_keyboard !== 0,
+    replyMarkup: parseJsonField(row.reply_markup_json, null),
+    pollConfig: parseJsonField(row.poll_config_json, null),
+    scheduledAt: row.scheduled_at || '',
+    repeatInterval: row.repeat_interval || 'none',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+router.get('/drafts', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const { botChannelId } = req.query;
+    const rows = botChannelId && botChannelId !== 'all'
+      ? await query(
+          `SELECT * FROM telegram_message_drafts
+           WHERE workspace_id = $1 AND is_active = 1 AND (bot_channel_id = $2 OR bot_channel_id = '')
+           ORDER BY CASE WHEN bot_channel_id = $2 THEN 0 ELSE 1 END, updated_at DESC, id DESC
+           LIMIT 30`,
+          [wsId, String(botChannelId)]
+        )
+      : await query(
+          `SELECT * FROM telegram_message_drafts
+           WHERE workspace_id = $1 AND is_active = 1
+           ORDER BY updated_at DESC, id DESC
+           LIMIT 30`,
+          [wsId]
+        );
+    res.json({ success: true, drafts: rows.map(serializeDraftRow) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/drafts', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const d = normalizeDraftPayload(req.body || {});
+    const existingId = req.body?.id ? Number(req.body.id) : null;
+
+    if (existingId && Number.isFinite(existingId)) {
+      const existing = await queryOne('SELECT id FROM telegram_message_drafts WHERE id = $1 AND workspace_id = $2', [existingId, wsId]);
+      if (existing) {
+        const updated = await queryOne(
+          `UPDATE telegram_message_drafts
+           SET bot_channel_id = $1, draft_name = $2, message_type = $3, send_mode = $4, target_mode = $5,
+               destination_ids_json = $6::jsonb, chat_id = $7, audience = $8, target_status = $9,
+               title = $10, content = $11, media_url = $12, link_url = $13, disable_link_preview = $14,
+               keyboard_type = $15, button_rows_json = $16::jsonb, one_time_reply_keyboard = $17,
+               reply_markup_json = $18::jsonb, poll_config_json = $19::jsonb, scheduled_at = $20,
+               repeat_interval = $21, updated_at = NOW()
+           WHERE id = $22 AND workspace_id = $23
+           RETURNING *`,
+          [
+            d.botChannelId, d.draftName, d.messageType, d.sendMode, d.targetMode,
+            JSON.stringify(d.destinationIds), d.chatId, d.audience, d.targetStatus,
+            d.title, d.content, d.mediaUrl, d.linkUrl, d.disableLinkPreview,
+            d.keyboardType, JSON.stringify(d.buttonRows), d.oneTimeReplyKeyboard,
+            d.replyMarkup ? JSON.stringify(d.replyMarkup) : null,
+            d.pollConfig ? JSON.stringify(d.pollConfig) : null,
+            d.scheduledAt, d.repeatInterval,
+            existingId, wsId
+          ]
+        );
+        await logActivity('telegram', 'draft_saved', 'success', `Saved Telegram message draft "${d.draftName}"`, wsId);
+        return res.json({ success: true, draft: serializeDraftRow(updated) });
+      }
+    }
+
+    const inserted = await queryOne(
+      `INSERT INTO telegram_message_drafts (
+         workspace_id, bot_channel_id, draft_name, message_type, send_mode, target_mode,
+         destination_ids_json, chat_id, audience, target_status, title, content, media_url, link_url,
+         disable_link_preview, keyboard_type, button_rows_json, one_time_reply_keyboard,
+         reply_markup_json, poll_config_json, scheduled_at, repeat_interval
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19::jsonb,$20::jsonb,$21,$22)
+       RETURNING *`,
+      [
+        wsId, d.botChannelId, d.draftName, d.messageType, d.sendMode, d.targetMode,
+        JSON.stringify(d.destinationIds), d.chatId, d.audience, d.targetStatus,
+        d.title, d.content, d.mediaUrl, d.linkUrl, d.disableLinkPreview,
+        d.keyboardType, JSON.stringify(d.buttonRows), d.oneTimeReplyKeyboard,
+        d.replyMarkup ? JSON.stringify(d.replyMarkup) : null,
+        d.pollConfig ? JSON.stringify(d.pollConfig) : null,
+        d.scheduledAt, d.repeatInterval
+      ]
+    );
+    await logActivity('telegram', 'draft_saved', 'success', `Saved Telegram message draft "${d.draftName}"`, wsId);
+    res.status(201).json({ success: true, draft: serializeDraftRow(inserted) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.put('/drafts/:id', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const draftId = Number(req.params.id);
+    const existing = await queryOne('SELECT id FROM telegram_message_drafts WHERE id = $1 AND workspace_id = $2', [draftId, wsId]);
+    if (!existing) return res.status(404).json({ success: false, error: 'Saved draft not found' });
+
+    const d = normalizeDraftPayload(req.body || {});
+    const updated = await queryOne(
+      `UPDATE telegram_message_drafts
+       SET bot_channel_id = $1, draft_name = $2, message_type = $3, send_mode = $4, target_mode = $5,
+           destination_ids_json = $6::jsonb, chat_id = $7, audience = $8, target_status = $9,
+           title = $10, content = $11, media_url = $12, link_url = $13, disable_link_preview = $14,
+           keyboard_type = $15, button_rows_json = $16::jsonb, one_time_reply_keyboard = $17,
+           reply_markup_json = $18::jsonb, poll_config_json = $19::jsonb, scheduled_at = $20,
+           repeat_interval = $21, updated_at = NOW()
+       WHERE id = $22 AND workspace_id = $23
+       RETURNING *`,
+      [
+        d.botChannelId, d.draftName, d.messageType, d.sendMode, d.targetMode,
+        JSON.stringify(d.destinationIds), d.chatId, d.audience, d.targetStatus,
+        d.title, d.content, d.mediaUrl, d.linkUrl, d.disableLinkPreview,
+        d.keyboardType, JSON.stringify(d.buttonRows), d.oneTimeReplyKeyboard,
+        d.replyMarkup ? JSON.stringify(d.replyMarkup) : null,
+        d.pollConfig ? JSON.stringify(d.pollConfig) : null,
+        d.scheduledAt, d.repeatInterval,
+        draftId, wsId
+      ]
+    );
+    await logActivity('telegram', 'draft_saved', 'success', `Updated Telegram message draft "${d.draftName}"`, wsId);
+    res.json({ success: true, draft: serializeDraftRow(updated) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/drafts/:id', async (req, res) => {
+  try {
+    await execute('DELETE FROM telegram_message_drafts WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.get('/settings', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
@@ -1190,6 +1441,7 @@ router.get('/settings', async (req, res) => {
         TELEGRAM_BOT_USERNAME: (await getSetting('TELEGRAM_BOT_USERNAME', wsId)) || '',
         TELEGRAM_CHANNEL_ID: (await getSetting('TELEGRAM_CHANNEL_ID', wsId)) || '',
         TELEGRAM_AUTO_REPLY_ENABLED: (await getSetting('TELEGRAM_AUTO_REPLY_ENABLED', wsId)) || '1',
+        TELEGRAM_AUTO_WELCOME_MENU: (await getSetting('TELEGRAM_AUTO_WELCOME_MENU', wsId)) || '1',
         TELEGRAM_HUMAN_HELP_NAME: (await getSetting('TELEGRAM_HUMAN_HELP_NAME', wsId)) || 'Support Manager',
         TELEGRAM_HUMAN_HELP_PHONE: (await getSetting('TELEGRAM_HUMAN_HELP_PHONE', wsId)) || '',
         TELEGRAM_HUMAN_HELP_EMAIL: (await getSetting('TELEGRAM_HUMAN_HELP_EMAIL', wsId)) || '',
@@ -1221,6 +1473,7 @@ router.post('/settings', async (req, res) => {
       'TELEGRAM_BOT_USERNAME',
       'TELEGRAM_CHANNEL_ID',
       'TELEGRAM_AUTO_REPLY_ENABLED',
+      'TELEGRAM_AUTO_WELCOME_MENU',
       'TELEGRAM_HUMAN_HELP_NAME',
       'TELEGRAM_HUMAN_HELP_PHONE',
       'TELEGRAM_HUMAN_HELP_EMAIL',

@@ -35,6 +35,27 @@ const STATUS_BADGE: Record<string, string> = {
 
 const ACTIVE_STATUSES = new Set(['SUBMITTED', 'PLANNING', 'PLAN_READY', 'EXECUTING', 'VERIFYING']);
 
+function formatMissionError(rawError?: string | null): string {
+  const text = String(rawError || '').trim();
+  if (!text) return '';
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed) && parsed.length > 0 && (parsed[0]?.path || parsed[0]?.message || parsed[0]?.code)) {
+        const readable = parsed.slice(0, 3).map((issue: any) => {
+          const field = Array.isArray(issue?.path) && issue.path.length > 0 ? issue.path.join('.') : 'plan';
+          if (issue?.code === 'invalid_type' && /received undefined/i.test(String(issue?.message || ''))) {
+            return `missing required field "${field}"`;
+          }
+          return `${field}: ${issue?.message || 'invalid value'}`;
+        });
+        return `Mission planning failed (${readable.join('; ')}). Click "Replan Remaining Tasks" to retry.`;
+      }
+    } catch {}
+  }
+  return text;
+}
+
 export const MissionsView: React.FC = () => {
   const [missions, setMissions] = useState<MissionRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -206,7 +227,7 @@ export const MissionsView: React.FC = () => {
         {errorMsg && (
           <div className="mt-3 flex items-center gap-2 rounded-xl bg-rose-50 border border-rose-200 px-4 py-2.5 text-xs text-rose-700">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>{errorMsg}</span>
+            <span>{formatMissionError(errorMsg)}</span>
           </div>
         )}
       </div>
@@ -332,7 +353,7 @@ export const MissionsView: React.FC = () => {
 
                 {mission.error_message && (
                   <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700">
-                    {mission.error_message}
+                    {formatMissionError(mission.error_message)}
                   </div>
                 )}
 

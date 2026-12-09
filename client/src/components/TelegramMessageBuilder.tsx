@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
@@ -8,6 +8,7 @@ import {
   Clock,
   FileText,
   Film,
+  FolderOpen,
   HelpCircle,
   Image as ImageIcon,
   Link2,
@@ -15,13 +16,15 @@ import {
   MessageSquare,
   Plus,
   Radio,
+  Save,
   Send,
+  Sparkles,
   Trash2,
   Upload,
   Users
 } from 'lucide-react';
 import { api } from '../api';
-import type { TelegramBotAccount, TelegramDestination } from '../types';
+import type { TelegramBotAccount, TelegramDestination, TelegramMessageDraft } from '../types';
 
 interface InlineButtonDraft {
   text: string;
@@ -43,6 +46,15 @@ interface TelegramMessageBuilderProps {
   defaultChatId?: string;
   bots?: TelegramBotAccount[];
   destinations?: TelegramDestination[];
+  conversations?: Array<{
+    id: number | string;
+    chat_id: string;
+    bot_channel_id?: string | null;
+    first_name?: string | null;
+    last_name?: string | null;
+    username?: string | null;
+    source?: string | null;
+  }>;
   selectedBotId?: string;
   onSuccess?: (msg: string) => void;
   onError?: (msg: string) => void;
@@ -52,6 +64,7 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
   defaultChatId = '',
   bots = [],
   destinations = [],
+  conversations = [],
   selectedBotId = '',
   onSuccess,
   onError
@@ -61,8 +74,8 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
   const [botChannelId, setBotChannelId] = useState<string>(
     selectedBotId && selectedBotId !== 'all' ? selectedBotId : bots[0]?.id || ''
   );
-  const [targetMode, setTargetMode] = useState<'destinations' | 'manual'>(
-    destinations.length > 0 ? 'destinations' : 'manual'
+  const [targetMode, setTargetMode] = useState<'private' | 'destinations' | 'manual'>(
+    conversations.length > 0 ? 'private' : destinations.length > 0 ? 'destinations' : 'manual'
   );
   const [selectedDestinationIds, setSelectedDestinationIds] = useState<number[]>(() =>
     destinations.length > 0 ? [destinations[0].id] : []
@@ -86,14 +99,35 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
     return matched.length > 0 ? matched : destinations;
   }, [destinations, botChannelId]);
 
+  const availablePrivateChats = useMemo(() => {
+    return conversations.filter((conv) => {
+      const cid = String(conv.chat_id || '').trim();
+      if (!cid || cid.startsWith('-')) return false;
+      if (!botChannelId) return true;
+      return !conv.bot_channel_id || conv.bot_channel_id === botChannelId;
+    });
+  }, [conversations, botChannelId]);
+
   useEffect(() => {
+    if (targetMode === 'private' && availablePrivateChats.length > 0) {
+      const hasCurrent = availablePrivateChats.some((c) => String(c.chat_id) === String(chatId));
+      if (!hasCurrent) {
+        setChatId(String(availablePrivateChats[0].chat_id));
+      }
+      return;
+    }
+    if (availablePrivateChats.length > 0 && !chatId) {
+      setChatId(String(availablePrivateChats[0].chat_id));
+    }
     if (availableDestinations.length > 0 && selectedDestinationIds.length === 0) {
       setSelectedDestinationIds([availableDestinations[0].id]);
-      setTargetMode('destinations');
-    } else if (destinations.length === 0 && targetMode === 'destinations') {
-      setTargetMode('manual');
     }
-  }, [availableDestinations.length, destinations.length]);
+    if (targetMode === 'destinations' && destinations.length === 0) {
+      setTargetMode(availablePrivateChats.length > 0 ? 'private' : 'manual');
+    } else if (targetMode === 'private' && availablePrivateChats.length === 0 && conversations.length === 0) {
+      setTargetMode(destinations.length > 0 ? 'destinations' : 'manual');
+    }
+  }, [availableDestinations.length, availablePrivateChats.length, destinations.length, conversations.length, targetMode]);
 
   const toggleDestinationId = (id: number) => {
     setSelectedDestinationIds(prev =>
@@ -136,9 +170,196 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
 
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [loadingDrafts, setLoadingDrafts] = useState(false);
+  const [drafts, setDrafts] = useState<TelegramMessageDraft[]>([]);
+  const [activeDraftId, setActiveDraftId] = useState<number | null>(null);
+  const [draftName, setDraftName] = useState('');
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const hasLoadedInitialDraftRef = useRef(false);
 
   const isPollOrQuiz = messageType === 'poll' || messageType === 'quiz';
+
+  const applyDraftToForm = (draft: TelegramMessageDraft) => {
+    setActiveDraftId(draft.id ?? null);
+    setDraftName(draft.draftName || '');
+    setMessageType(draft.messageType || 'text');
+    setSendMode(draft.sendMode || 'now');
+    if (draft.botChannelId) setBotChannelId(draft.botChannelId);
+    setTargetMode(draft.targetMode || (destinations.length > 0 ? 'destinations' : 'manual'));
+    setSelectedDestinationIds(Array.isArray(draft.destinationIds) ? draft.destinationIds : []);
+    setChatId(draft.chatId ?? defaultChatId);
+    setAudience(draft.audience || 'subscribers');
+    setTargetStatus(draft.targetStatus || 'all');
+    setTitle(draft.title || '');
+    setContent(draft.content || '');
+    setMediaUrl(draft.mediaUrl || '');
+    setLinkUrl(draft.linkUrl || '');
+    setDisableLinkPreview(Boolean(draft.disableLinkPreview));
+    setKeyboardType(draft.keyboardType || 'none');
+    setButtonRows(
+      Array.isArray(draft.buttonRows) && draft.buttonRows.length > 0
+        ? draft.buttonRows
+        : [[{ text: 'Visit Website', actionType: 'url', value: 'https://' }]]
+    );
+    setOneTimeReplyKeyboard(Boolean(draft.oneTimeReplyKeyboard));
+    if (draft.pollConfig) {
+      setPollQuestion(draft.pollConfig.question || '');
+      setPollOptions(
+        Array.isArray(draft.pollConfig.options) && draft.pollConfig.options.length >= 2
+          ? draft.pollConfig.options
+          : ['Option A', 'Option B']
+      );
+      setIsAnonymous(draft.pollConfig.isAnonymous !== false);
+      setAllowsMultipleAnswers(Boolean(draft.pollConfig.allowsMultipleAnswers));
+      setCorrectOptionId(Number(draft.pollConfig.correctOptionId || 0));
+      setQuizExplanation(draft.pollConfig.explanation || '');
+      setOpenPeriod(Number(draft.pollConfig.openPeriod || 0));
+      setAllowAddingOptions(Boolean(draft.pollConfig.allowAddingOptions));
+      setShuffleOptions(Boolean(draft.pollConfig.shuffleOptions));
+      setHideResultsUntilClose(Boolean(draft.pollConfig.hideResultsUntilClose));
+    }
+    if (draft.scheduledAt) setScheduledAt(draft.scheduledAt);
+    if (draft.repeatInterval) setRepeatInterval(draft.repeatInterval);
+  };
+
+  const resetBuilderToNewDraft = () => {
+    setActiveDraftId(null);
+    setDraftName('');
+    setMessageType('text');
+    setSendMode('now');
+    setTitle('');
+    setContent('');
+    setMediaUrl('');
+    setLinkUrl('');
+    setDisableLinkPreview(false);
+    setKeyboardType('none');
+    setButtonRows([[{ text: 'Visit Website', actionType: 'url', value: 'https://' }]]);
+    setOneTimeReplyKeyboard(false);
+    setPollQuestion('');
+    setPollOptions(['Option A', 'Option B']);
+    setStatusMsg(null);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingDrafts(true);
+    api
+      .getTelegramDrafts(botChannelId || undefined)
+      .then((list: TelegramMessageDraft[]) => {
+        if (cancelled) return;
+        setDrafts(list);
+        if (!hasLoadedInitialDraftRef.current && list.length > 0) {
+          hasLoadedInitialDraftRef.current = true;
+          applyDraftToForm(list[0]);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingDrafts(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [botChannelId]);
+
+  const insertCourseEnquiryMenuPreset = () => {
+    setKeyboardType('inline');
+    setButtonRows([
+      [
+        { text: 'Course Details', actionType: 'callback', value: 'menu:course_details' },
+        { text: 'Fees', actionType: 'callback', value: 'menu:fees_payment' }
+      ],
+      [
+        { text: 'Online Classes', actionType: 'callback', value: 'menu:online_classes' },
+        { text: 'Class Timings', actionType: 'callback', value: 'menu:class_timings' }
+      ],
+      [
+        { text: 'About Company', actionType: 'callback', value: 'menu:about_company' },
+        { text: '🌐 Explore All Courses', actionType: 'url', value: 'https://virajetechcontent.netlify.app/' }
+      ],
+      [
+        { text: 'Talk to Human', actionType: 'callback', value: 'cmd_human' },
+        { text: 'Main Menu', actionType: 'callback', value: 'cmd_menu' }
+      ]
+    ]);
+  };
+
+  const handleSaveDraft = async () => {
+    setStatusMsg(null);
+    const replyMarkup = buildReplyMarkupPayload();
+    const pollConfig = isPollOrQuiz
+      ? {
+          question: pollQuestion.trim(),
+          options: pollOptions.map(o => o.trim()).filter(Boolean),
+          isAnonymous,
+          allowsMultipleAnswers: messageType === 'quiz' ? false : allowsMultipleAnswers,
+          correctOptionId: messageType === 'quiz' ? correctOptionId : undefined,
+          explanation: messageType === 'quiz' ? quizExplanation.trim() : undefined,
+          openPeriod: openPeriod >= 5 ? openPeriod : undefined,
+          allowAddingOptions,
+          shuffleOptions,
+          hideResultsUntilClose,
+          introMediaUrl: mediaUrl.trim() || undefined
+        }
+      : null;
+
+    setSavingDraft(true);
+    try {
+      const saved: TelegramMessageDraft = await api.saveTelegramDraft({
+        id: activeDraftId || undefined,
+        botChannelId: botChannelId || '',
+        draftName: draftName.trim() || title.trim() || pollQuestion.trim() || content.trim().slice(0, 40) || 'Saved Message Draft',
+        messageType,
+        sendMode,
+        targetMode,
+        destinationIds: selectedDestinationIds,
+        chatId: chatId.trim(),
+        audience,
+        targetStatus,
+        title: title.trim(),
+        content: content.trim(),
+        mediaUrl: mediaUrl.trim(),
+        linkUrl: linkUrl.trim(),
+        disableLinkPreview,
+        keyboardType,
+        buttonRows,
+        oneTimeReplyKeyboard,
+        replyMarkup,
+        pollConfig,
+        scheduledAt,
+        repeatInterval
+      });
+      setActiveDraftId(saved.id ?? null);
+      setDraftName(saved.draftName || '');
+      setDrafts(prev => {
+        const filtered = prev.filter(d => d.id !== saved.id);
+        return [saved, ...filtered];
+      });
+      const okMsg = `Saved configuration "${saved.draftName}" as a draft without sending.`;
+      setStatusMsg({ type: 'ok', text: okMsg });
+      onSuccess?.(okMsg);
+    } catch (err: any) {
+      const errMsg = err.message || 'Failed to save draft';
+      setStatusMsg({ type: 'err', text: errMsg });
+      onError?.(errMsg);
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleDeleteDraft = async (id: number) => {
+    try {
+      await api.deleteTelegramDraft(id);
+      setDrafts(prev => prev.filter(d => d.id !== id));
+      if (activeDraftId === id) {
+        setActiveDraftId(null);
+      }
+      setStatusMsg({ type: 'ok', text: 'Deleted saved draft.' });
+    } catch (err: any) {
+      setStatusMsg({ type: 'err', text: err.message || 'Failed to delete draft' });
+    }
+  };
 
   const handleFileUpload = async (file: File) => {
     setUploading(true);
@@ -173,6 +394,7 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
       type: keyboardType,
       rows,
       oneTime: oneTimeReplyKeyboard,
+      isPersistent: keyboardType === 'reply' ? !oneTimeReplyKeyboard : undefined,
       resize: true
     };
   };
@@ -221,7 +443,7 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
   const handleSubmit = async () => {
     setStatusMsg(null);
     setDeliveryResults([]);
-    const cleanTarget = chatId.trim() || defaultChatId.trim();
+    const cleanTarget = targetMode === 'private' ? chatId.trim() : (chatId.trim() || defaultChatId.trim());
     const useDestinationList =
       sendMode !== 'broadcast' &&
       targetMode === 'destinations' &&
@@ -371,6 +593,62 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* Saved Drafts & Configuration Bar */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+            <FolderOpen className="w-3.5 h-3.5 text-sky-600" /> Saved Configurations
+          </span>
+          <select
+            aria-label="Saved Configurations"
+            value={activeDraftId ? String(activeDraftId) : ''}
+            onChange={e => {
+              const id = Number(e.target.value);
+              const found = drafts.find(d => d.id === id);
+              if (found) applyDraftToForm(found);
+            }}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium min-w-[180px]"
+          >
+            <option value="">
+              {loadingDrafts ? 'Loading saved drafts...' : drafts.length > 0 ? 'Select a saved draft...' : 'No saved drafts yet'}
+            </option>
+            {drafts.map(d => (
+              <option key={d.id} value={d.id}>
+                {d.draftName} ({d.messageType})
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            aria-label="Draft Name"
+            value={draftName}
+            onChange={e => setDraftName(e.target.value)}
+            placeholder="Draft name (optional)..."
+            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs min-w-[170px]"
+          />
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={resetBuilderToNewDraft}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+          >
+            New Draft
+          </button>
+          {activeDraftId && (
+            <button
+              type="button"
+              onClick={() => handleDeleteDraft(activeDraftId)}
+              className="px-2.5 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-rose-700 flex items-center gap-1"
+              title="Delete Selected Draft"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Delete
+            </button>
+          )}
+        </div>
+      </div>
+
       {statusMsg && (
         <div
           className={`p-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
@@ -500,29 +778,46 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
               ) : (
                 <div>
                   <label className="text-xs font-semibold text-slate-700 block mb-1">Target Mode</label>
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={availablePrivateChats.length === 0}
+                      onClick={() => {
+                        setTargetMode('private');
+                        if (availablePrivateChats.length > 0) {
+                          setChatId(String(availablePrivateChats[0].chat_id));
+                        }
+                      }}
+                      className={`px-2 py-2 rounded-xl border text-[11px] font-semibold transition ${
+                        targetMode === 'private' && availablePrivateChats.length > 0
+                          ? 'bg-sky-600 border-sky-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-600 disabled:opacity-50'
+                      }`}
+                    >
+                      Private Bot ({availablePrivateChats.length})
+                    </button>
                     <button
                       type="button"
                       disabled={destinations.length === 0}
                       onClick={() => setTargetMode('destinations')}
-                      className={`px-2.5 py-2 rounded-xl border text-[11px] font-semibold transition ${
+                      className={`px-2 py-2 rounded-xl border text-[11px] font-semibold transition ${
                         targetMode === 'destinations' && destinations.length > 0
                           ? 'bg-sky-600 border-sky-600 text-white'
                           : 'bg-white border-slate-200 text-slate-600 disabled:opacity-50'
                       }`}
                     >
-                      Registered ({availableDestinations.length})
+                      Channels ({availableDestinations.length})
                     </button>
                     <button
                       type="button"
                       onClick={() => setTargetMode('manual')}
-                      className={`px-2.5 py-2 rounded-xl border text-[11px] font-semibold transition ${
-                        targetMode === 'manual' || destinations.length === 0
+                      className={`px-2 py-2 rounded-xl border text-[11px] font-semibold transition ${
+                        targetMode === 'manual' || (destinations.length === 0 && availablePrivateChats.length === 0)
                           ? 'bg-sky-600 border-sky-600 text-white'
                           : 'bg-white border-slate-200 text-slate-600'
                       }`}
                     >
-                      Manual Chat ID
+                      Manual ID
                     </button>
                   </div>
                 </div>
@@ -603,7 +898,30 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
               </div>
             )}
 
-            {sendMode !== 'broadcast' && (targetMode === 'manual' || availableDestinations.length === 0) && (
+            {sendMode !== 'broadcast' && targetMode === 'private' && availablePrivateChats.length > 0 && (
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1">
+                  Target Private Bot Conversation
+                </label>
+                <select
+                  value={chatId}
+                  onChange={e => setChatId(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-medium"
+                >
+                  {availablePrivateChats.map(conv => {
+                    const displayName = [conv.first_name, conv.last_name].filter(Boolean).join(' ')
+                      || (conv.username ? `@${conv.username}` : `User ${conv.chat_id}`);
+                    return (
+                      <option key={conv.id || conv.chat_id} value={conv.chat_id}>
+                        {displayName} ({conv.chat_id})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
+
+            {sendMode !== 'broadcast' && targetMode === 'manual' && (
               <div>
                 <label className="text-xs font-semibold text-slate-700 block mb-1">
                   Target Channel / Group / User Chat ID
@@ -905,7 +1223,16 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
           {/* Interactive Keyboard Builder */}
           <div className="p-4 bg-sky-50/60 border border-sky-200 rounded-xl space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-bold text-sky-900">Interactive Buttons / Keyboard</span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-sky-900">Interactive Buttons / Keyboard</span>
+                <button
+                  type="button"
+                  onClick={insertCourseEnquiryMenuPreset}
+                  className="px-2 py-0.5 rounded-md bg-white border border-sky-300 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 flex items-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3" /> Load Enquiry Menu
+                </button>
+              </div>
               <div className="flex items-center gap-1">
                 {(['none', 'inline', 'reply'] as const).map(k => (
                   <button
@@ -1026,29 +1353,41 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
             </div>
           )}
 
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={handleSubmit}
-            className="w-full py-2.5 px-4 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition shadow-xs disabled:opacity-50"
-          >
-            {submitting ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : sendMode === 'schedule' ? (
-              <Calendar className="w-4 h-4" />
-            ) : sendMode === 'broadcast' ? (
-              <Radio className="w-4 h-4" />
-            ) : (
-              <Send className="w-4 h-4" />
-            )}
-            <span>
-              {sendMode === 'now'
-                ? `Send ${isPollOrQuiz ? (messageType === 'quiz' ? 'Quiz' : 'Poll') : 'Message'} Now`
-                : sendMode === 'schedule'
-                  ? 'Queue Scheduled Delivery'
-                  : 'Launch Telegram Broadcast'}
-            </span>
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={savingDraft || submitting}
+              onClick={handleSaveDraft}
+              className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition shadow-2xs disabled:opacity-50"
+            >
+              {savingDraft ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4 text-sky-600" />}
+              <span>Save Draft</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={submitting || savingDraft}
+              onClick={handleSubmit}
+              className="w-full py-2.5 px-4 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition shadow-xs disabled:opacity-50"
+            >
+              {submitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : sendMode === 'schedule' ? (
+                <Calendar className="w-4 h-4" />
+              ) : sendMode === 'broadcast' ? (
+                <Radio className="w-4 h-4" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+              <span>
+                {sendMode === 'now'
+                  ? `Send ${isPollOrQuiz ? (messageType === 'quiz' ? 'Quiz' : 'Poll') : 'Message'} Now`
+                  : sendMode === 'schedule'
+                    ? 'Queue Scheduled Delivery'
+                    : 'Launch Telegram Broadcast'}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Live Visual Telegram Preview */}
@@ -1121,15 +1460,19 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
 
             {/* Preview Inline or Reply Keyboard */}
             {keyboardType === 'inline' && (
-              <div className="space-y-1">
+              <div className="space-y-1" data-testid="preview-inline-keyboard">
                 {buttonRows.map((row, ri) => (
                   <div key={ri} className="flex gap-1">
                     {row.filter(b => b.text.trim()).map((b, bi) => (
                       <div
                         key={bi}
+                        title={b.actionType === 'url' ? `URL: ${b.value || 'https://t.me'}` : `Callback: ${b.value || b.text}`}
                         className="flex-1 py-1.5 px-2 bg-white/95 border border-sky-200 rounded-lg text-center text-xs font-semibold text-sky-700 shadow-2xs"
                       >
-                        {b.text} {b.actionType === 'url' ? '↗' : ''}
+                        <span>{b.text}</span>
+                        <span className="ml-1 text-[10px] opacity-75">
+                          {b.actionType === 'url' ? '↗' : '⚡'}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -1138,8 +1481,10 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
             )}
 
             {keyboardType === 'reply' && (
-              <div className="bg-slate-200/80 rounded-xl p-2 space-y-1 border border-slate-300">
-                <div className="text-[9px] font-bold uppercase text-slate-500 text-center">Reply Keyboard</div>
+              <div className="bg-slate-200/80 rounded-xl p-2 space-y-1 border border-slate-300" data-testid="preview-reply-keyboard">
+                <div className="text-[9px] font-bold uppercase text-slate-500 text-center">
+                  Reply Keyboard {oneTimeReplyKeyboard ? '• One-Time' : '• Persistent'}
+                </div>
                 {buttonRows.map((row, ri) => (
                   <div key={ri} className="flex gap-1">
                     {row.filter(b => b.text.trim()).map((b, bi) => (

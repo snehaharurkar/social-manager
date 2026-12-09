@@ -53,7 +53,6 @@ const MODEL_PRICING_PER_1M = {
   'claude-sonnet-4-20250514': [3.00, 15.00],
   'openai/gpt-oss-120b': [0.05, 0.08],
   'openai/gpt-oss-20b': [0.05, 0.08]
-
 };
 
 const DEFAULT_FALLBACK_ORDER = [

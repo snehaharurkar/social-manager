@@ -56,6 +56,7 @@ export interface TelegramBotAccount extends Channel {
   aiConfig?: {
     botName?: string;
     autoReplyEnabled?: boolean;
+    autoWelcomeMenu?: boolean;
     provider?: string;
     model?: string;
     personality?: string;
@@ -68,6 +69,33 @@ export interface TelegramBotAccount extends Channel {
   };
   destinationsCount?: number;
   subscribersCount?: number;
+}
+
+export interface TelegramMessageDraft {
+  id?: number;
+  botChannelId: string;
+  draftName: string;
+  messageType: 'text' | 'photo' | 'video' | 'document' | 'poll' | 'quiz';
+  sendMode: 'now' | 'schedule' | 'broadcast';
+  targetMode: 'private' | 'destinations' | 'manual';
+  destinationIds: number[];
+  chatId: string;
+  audience: 'subscribers' | 'channel' | 'selected_destinations' | 'all';
+  targetStatus: string;
+  title: string;
+  content: string;
+  mediaUrl: string;
+  linkUrl: string;
+  disableLinkPreview: boolean;
+  keyboardType: 'none' | 'inline' | 'reply';
+  buttonRows: Array<Array<{ text: string; actionType: 'url' | 'callback'; value: string }>>;
+  oneTimeReplyKeyboard: boolean;
+  replyMarkup?: any;
+  pollConfig?: any;
+  scheduledAt?: string;
+  repeatInterval?: 'none' | 'daily' | 'weekly';
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Rule {

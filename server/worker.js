@@ -17,7 +17,7 @@ const { handleTelegramScheduledJob } = require('./jobs/handlers/telegramJobsHand
 const { handleCallingCampaignJob } = require('./jobs/handlers/callingJobsHandler');
 const { processOutboxEventById, sweepPendingOutboxEvents } = require('./jobs/outboxDispatcher');
 const { logger } = require('./services/logger');
-const { startTelegramPolling, stopTelegramPolling } = require('./services/telegram');
+const { isHttpPollerEnabled, startTelegramPolling, stopTelegramPolling } = require('./services/telegram');
 const { syncAllActiveEmailAccounts, processDueScheduledEmails } = require('./services/emailService');
 const { retryNotificationLog } = require('./services/notificationsEngine');
 const { startWhatsAppWeb } = require('./services/baileys');
@@ -67,10 +67,18 @@ async function acquireSingletonPollerLock(workerId) {
 }
 
 async function startSingletonPollers() {
-  try {
-    await startTelegramPolling();
-  } catch (err) {
-    logger.warn('worker_telegram_poller_error', { error: err.message });
+  if (isHttpPollerEnabled()) {
+    try {
+      global.__telegramPollerOwner = true;
+      await startTelegramPolling();
+    } catch (err) {
+      logger.warn('worker_telegram_poller_error', { error: err.message });
+    }
+  } else {
+    logger.info('worker_telegram_poller_disabled', {
+      enableHttpPollerEnv: process.env.ENABLE_HTTP_POLLER ?? null,
+      disableWorkerPollersEnv: process.env.DISABLE_WORKER_POLLERS ?? null
+    });
   }
 
   try {
@@ -212,6 +220,7 @@ async function startWorker() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info('worker_shutting_down', { workerId, signal });
+    global.__telegramPollerOwner = false;
     clearInterval(heartbeatInterval);
     try { stopTelegramPolling(); } catch {}
     await writeHeartbeat(workerId, { status: 'stopped', singletonLeader: false });

@@ -29,6 +29,84 @@ function createRelaxedSearchQuery(query) {
   return [...new Set(terms)].slice(0, 20).join(' ');
 }
 
+const GENERIC_FILLER_WORDS = new Set([
+  'about', 'available', 'options', 'option', 'details', 'detail', 'information', 'info',
+  'tell', 'give', 'list', 'provide', 'provided', 'offered', 'offer', 'offers',
+  'explain', 'describe', 'related', 'know', 'want', 'need', 'looking', 'ask',
+  'anything', 'something', 'much', 'many', 'well', 'also', 'more', 'most', 'some', 'any',
+  'just', 'like', 'really', 'currently', 'current'
+]);
+
+const DOMAIN_TERM_EXPANSIONS = {
+  course: ['courses', 'program', 'programs', 'training'],
+  courses: ['course', 'program', 'programs', 'training'],
+  program: ['programs', 'course', 'courses', 'training'],
+  programs: ['program', 'course', 'courses', 'training'],
+  syllabus: ['curriculum', 'modules', 'topics'],
+  curriculum: ['syllabus', 'modules', 'topics'],
+  fee: ['fees', 'tuition', 'pricing', 'price', 'cost'],
+  fees: ['fee', 'tuition', 'pricing', 'price', 'cost'],
+  price: ['pricing', 'fee', 'fees', 'cost', 'tuition'],
+  pricing: ['price', 'fee', 'fees', 'cost', 'tuition'],
+  cost: ['fee', 'fees', 'price', 'pricing', 'tuition'],
+  tuition: ['fee', 'fees', 'price', 'pricing', 'cost'],
+  pay: ['payment', 'fees', 'installment', 'upi'],
+  payment: ['pay', 'payments', 'installment', 'installments', 'instalment', 'emi'],
+  payments: ['payment', 'pay', 'installment', 'installments', 'emi'],
+  installment: ['installments', 'instalment', 'emi', 'payment'],
+  installments: ['installment', 'instalments', 'emi', 'payment'],
+  instalment: ['installment', 'installments', 'emi', 'payment'],
+  instalments: ['installments', 'installment', 'emi', 'payment'],
+  timing: ['timings', 'schedule', 'batch', 'batches', 'hours', 'duration'],
+  timings: ['timing', 'schedule', 'schedules', 'batch', 'batches', 'hours', 'duration'],
+  schedule: ['schedules', 'timing', 'timings', 'batch', 'batches', 'hours'],
+  schedules: ['schedule', 'timing', 'timings', 'batch', 'batches', 'hours'],
+  batch: ['batches', 'schedule', 'timing', 'timings'],
+  batches: ['batch', 'schedule', 'timing', 'timings'],
+  hours: ['hour', 'duration', 'week', 'timing', 'timings'],
+  duration: ['hours', 'week', 'month', 'months', 'days'],
+  online: ['live', 'virtual', 'remote', 'instructor'],
+  class: ['classes', 'session', 'sessions', 'training', 'learning'],
+  classes: ['class', 'session', 'sessions', 'training', 'learning'],
+  company: ['virajetech', 'services', 'placement', 'admissions', 'contact'],
+  contact: ['email', 'phone', 'whatsapp', 'telegram', 'admissions'],
+  eligibility: ['eligible', 'prerequisite', 'prerequisites', 'qualification', 'requirements'],
+  requirements: ['requirement', 'eligibility', 'prerequisite'],
+  enroll: ['enrol', 'admission', 'admissions', 'registration', 'join'],
+  enrol: ['enroll', 'admission', 'admissions', 'registration', 'join'],
+  support: ['assistance', 'mentoring', 'placement', 'doubts', 'admissions']
+};
+
+function createBroadOrSearchQuery(query) {
+  if (/\d{8,}/u.test(query)) return '';
+  if (/"|\sOR\s/.test(query)) return '';
+  const relaxedTerms = (query.match(/[\p{L}\p{N}]+/gu) || [])
+    .map((term) => term.toLocaleLowerCase())
+    .filter((term) => term.length > 1 && !SEARCH_STOP_WORDS.has(term));
+  const uniqueRelaxed = [...new Set(relaxedTerms)];
+  if (uniqueRelaxed.length === 0) return '';
+
+  const focused = uniqueRelaxed.filter((term) => !GENERIC_FILLER_WORDS.has(term));
+  const baseTerms = focused.length > 0 ? focused : uniqueRelaxed;
+  if (baseTerms.length < 2 && !DOMAIN_TERM_EXPANSIONS[baseTerms[0]]) {
+    return '';
+  }
+
+  const expanded = new Set();
+  for (const term of baseTerms) {
+    expanded.add(term);
+    if (term.length > 3 && term.endsWith('s') && !term.endsWith('ss') && !term.endsWith('us')) {
+      expanded.add(term.slice(0, -1));
+    }
+    const extra = DOMAIN_TERM_EXPANSIONS[term];
+    if (extra) {
+      for (const syn of extra) expanded.add(syn);
+    }
+  }
+  const list = [...expanded].slice(0, 24);
+  return list.length >= 2 ? list.join(' OR ') : '';
+}
+
 function requireUuid(value, fieldName) {
   if (typeof value !== 'string' || !UUID_PATTERN.test(value.trim())) {
     throw new TypeError(`${fieldName} must be a valid UUID`);
@@ -183,6 +261,12 @@ function createKnowledgeRetrieval(database) {
       const relaxedQuery = createRelaxedSearchQuery(options.query);
       if (relaxedQuery && relaxedQuery !== options.query) {
         rows = await search(relaxedQuery);
+      }
+      if (rows.length === 0 && relaxedQuery) {
+        const broadOrQuery = createBroadOrSearchQuery(options.query);
+        if (broadOrQuery && broadOrQuery !== relaxedQuery) {
+          rows = await search(broadOrQuery);
+        }
       }
     }
 

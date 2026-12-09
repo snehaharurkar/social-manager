@@ -879,4 +879,186 @@ describe('Phase 2.3 Production Mission Execution Engine & E2E Autonomy', () => {
 
     await stopBoss();
   });
+
+  it('recovers missing summary when AI returns valid tasks, retries malformed planner output once, and reports readable errors without fabricating tasks', async () => {
+    // 1. Missing `summary` on "analyze my connected channels and tell me the report" -> recovered deterministically from real tasks
+    let callsAttempt = 0;
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async ({ request }) => {
+        const payload = await request.json();
+        const combined = JSON.stringify(payload.messages || []);
+        callsAttempt += 1;
+
+        if (combined.includes('AUTHORIZED TOOLS CATALOG')) {
+          if (callsAttempt === 1) {
+            return HttpResponse.json({
+              model: 'gpt-4o-mini',
+              choices: [{
+                message: {
+                  content: JSON.stringify({
+                    // `summary` intentionally omitted by LLM
+                    tasks: [
+                      {
+                        taskKey: 'inspect_channels',
+                        title: 'Analyze connected social channels',
+                        taskType: 'tool',
+                        toolId: 'social.channels.list',
+                        toolInput: { platform: 'all', limit: 20 },
+                        dependencies: []
+                      },
+                      {
+                        taskKey: 'compile_report',
+                        title: 'Tell the report findings cleanly',
+                        taskType: 'report',
+                        toolId: null,
+                        toolInput: {},
+                        dependencies: ['inspect_channels']
+                      }
+                    ]
+                  })
+                }
+              }],
+              usage: { prompt_tokens: 90, completion_tokens: 45 }
+            });
+          }
+        }
+
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                title: 'Connected Channels Report',
+                executiveSummary: 'Verified connected channels without fabricating metrics.',
+                enquiriesIdentified: [],
+                draftedResponses: [],
+                recommendations: [],
+                metrics: {}
+              })
+            }
+          }],
+          usage: { prompt_tokens: 70, completion_tokens: 30 }
+        });
+      })
+    );
+
+    const recoverRes = await request(app)
+      .post('/api/missions')
+      .set('Authorization', `Bearer ${operatorToken}`)
+      .send({
+        objective: 'analyze my connected channels and tell me the report',
+        executionMode: 'DRY_RUN',
+        executeSynchronously: true
+      });
+    expect(recoverRes.status).toBe(201);
+    expect(recoverRes.body.mission.status).toBe('COMPLETED');
+    expect(recoverRes.body.mission.plan_summary).toMatchObject({
+      summary: expect.stringContaining('Execution plan (2 steps):'),
+      taskCount: 2
+    });
+    const recoveredTasks = await query(
+      'SELECT task_key, status FROM mission_tasks WHERE mission_id = $1 ORDER BY created_at ASC',
+      [recoverRes.body.mission.id]
+    );
+    expect(recoveredTasks.map((t) => t.task_key)).toEqual(
+      expect.arrayContaining(['inspect_channels', 'compile_report'])
+    );
+    expect(recoveredTasks).toHaveLength(2);
+
+    const adminActor = { id: adminUser.id, workspaceId: defaultWsId, role: 'admin', authType: 'jwt' };
+
+    // 2. Direct planMission controlled retry: attempt 1 returns truncated JSON, attempt 2 succeeds cleanly
+    const seedMission = await createMission({
+      objective: 'Test controlled repair retry for planner output',
+      executionMode: 'DRY_RUN',
+      actor: adminActor,
+      autoEnqueue: false
+    });
+
+    let retryCount = 0;
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async () => {
+        retryCount += 1;
+        if (retryCount === 1) {
+          return HttpResponse.json({
+            model: 'gpt-4o-mini',
+            choices: [{ message: { content: '{"tasks":[{"taskKey":"bad"' } }],
+            usage: { prompt_tokens: 50, completion_tokens: 10 }
+          });
+        }
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                summary: 'Recovered plan after format repair retry',
+                tasks: [
+                  {
+                    taskKey: 'audit_channels',
+                    title: 'Read connected channels',
+                    taskType: 'tool',
+                    toolId: 'social.channels.list',
+                    toolInput: { platform: 'all', limit: 20 },
+                    dependencies: []
+                  }
+                ]
+              })
+            }
+          }],
+          usage: { prompt_tokens: 80, completion_tokens: 40 }
+        });
+      })
+    );
+
+    const plannedRetry = await planMission({ mission: seedMission, actor: adminActor });
+    expect(retryCount).toBe(2);
+    expect(plannedRetry.summary).toBe('Recovered plan after format repair retry');
+    expect(plannedRetry.tasks).toHaveLength(1);
+
+    // 3. Persistent malformed planner response fails cleanly with readable message (no raw Zod JSON, no fabricated tasks)
+    // and replanMission also transitions cleanly from PLANNING -> FAILED instead of hanging
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async () => {
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: '{}' } }],
+          usage: { prompt_tokens: 40, completion_tokens: 5 }
+        });
+      })
+    );
+
+    const failMission = await createMission({
+      objective: 'Test readable validation failure without fabricating tasks',
+      executionMode: 'DRY_RUN',
+      actor: adminActor,
+      autoEnqueue: false
+    });
+    const failedOutcome = await runMissionCycle(failMission.id, defaultWsId);
+    expect(failedOutcome.mission.status).toBe('FAILED');
+
+    const failedRow = await queryOne('SELECT status, error_message FROM missions WHERE id = $1', [failMission.id]);
+    expect(failedRow.status).toBe('FAILED');
+    expect(failedRow.error_message).not.toMatch(/^\s*\[\s*\{.*"code"\s*:/);
+    expect(failedRow.error_message).not.toMatch(/expected string, received undefined/i);
+    expect(failedRow.error_message.toLowerCase()).toContain('summary');
+
+    const fabricatedTasks = await query('SELECT id FROM mission_tasks WHERE mission_id = $1', [failMission.id]);
+    expect(fabricatedTasks).toHaveLength(0);
+
+    // Verify replanMission catches malformed planner response and records FAILED instead of staying stuck in PLANNING
+    const replanTarget = await createMission({
+      objective: 'Test replan resilience on malformed planner output',
+      executionMode: 'DRY_RUN',
+      actor: adminActor,
+      autoEnqueue: false
+    });
+    await execute("UPDATE missions SET status = 'WAITING_FOR_INPUT' WHERE id = $1", [replanTarget.id]);
+    const replanOutcome = await replanMission(replanTarget.id, adminActor, { instructions: 'Please analyze again', enqueue: false });
+    expect(replanOutcome.mission.status).toBe('FAILED');
+    expect(replanOutcome.mission.error_message.toLowerCase()).toContain('summary');
+
+    const replanAfter = await queryOne('SELECT status, error_message FROM missions WHERE id = $1', [replanTarget.id]);
+    expect(replanAfter.status).toBe('FAILED');
+    expect(replanAfter.error_message).not.toMatch(/expected string, received undefined/i);
+  });
 });

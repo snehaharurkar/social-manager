@@ -304,40 +304,192 @@ async function filterContactsBySegment({ listId = null, segmentRules = {}, exclu
   });
 }
 
+function normalizeHeaderKey(header = '') {
+  return String(header || '').trim().toLowerCase().replace(/[_\s-]+/g, ' ').trim();
+}
+
+function extractSpreadsheetHeaderAndRows(rawMatrix = []) {
+  if (!Array.isArray(rawMatrix) || rawMatrix.length === 0) {
+    throw new Error('The uploaded spreadsheet contains no data.');
+  }
+
+  let headerIndex = -1;
+  for (let i = 0; i < Math.min(rawMatrix.length, 15); i++) {
+    const row = rawMatrix[i];
+    if (Array.isArray(row) && row.filter((c) => String(c ?? '').trim() !== '').length >= 2) {
+      headerIndex = i;
+      break;
+    }
+  }
+  if (headerIndex === -1) {
+    headerIndex = rawMatrix.findIndex(
+      (row) => Array.isArray(row) && row.some((c) => String(c ?? '').trim() !== '')
+    );
+  }
+  if (headerIndex === -1) {
+    throw new Error('The uploaded spreadsheet contains no readable header row or contact data.');
+  }
+
+  const rawHeaderRow = rawMatrix[headerIndex] || [];
+  const maxWidth = rawMatrix.reduce(
+    (max, r) => (Array.isArray(r) ? Math.max(max, r.length) : max),
+    rawHeaderRow.length
+  );
+
+  const headers = [];
+  const seenHeaders = new Set();
+  for (let c = 0; c < maxWidth; c++) {
+    const rawVal = rawHeaderRow[c] !== undefined && rawHeaderRow[c] !== null ? String(rawHeaderRow[c]).trim() : '';
+    let clean = rawVal || `Column_${c + 1}`;
+    if (seenHeaders.has(clean.toLowerCase())) {
+      clean = `${clean}_${c + 1}`;
+    }
+    seenHeaders.add(clean.toLowerCase());
+    headers.push(clean);
+  }
+
+  // Trim trailing empty synthetic columns if no data rows have values there
+  let lastUsedCol = headers.length - 1;
+  while (lastUsedCol >= 0) {
+    const hasHeaderText = !headers[lastUsedCol].startsWith('Column_');
+    const hasDataInCol = rawMatrix
+      .slice(headerIndex + 1)
+      .some((r) => Array.isArray(r) && String(r[lastUsedCol] ?? '').trim() !== '');
+    if (hasHeaderText || hasDataInCol) break;
+    lastUsedCol--;
+  }
+  const finalHeaders = headers.slice(0, lastUsedCol + 1);
+
+  const rows = [];
+  let emptyRowsSkipped = 0;
+  for (let r = headerIndex + 1; r < rawMatrix.length; r++) {
+    const row = rawMatrix[r];
+    if (!Array.isArray(row) || row.every((cell) => String(cell ?? '').trim() === '')) {
+      emptyRowsSkipped++;
+      continue;
+    }
+    rows.push(finalHeaders.map((_, idx) => (row[idx] !== undefined && row[idx] !== null ? String(row[idx]).trim() : '')));
+  }
+
+  return {
+    headerIndex,
+    headers: finalHeaders,
+    rows,
+    emptyRowsSkipped
+  };
+}
+
+function autoDetectContactMapping(headers = []) {
+  const normalized = headers.map((h) => ({
+    raw: h,
+    compact: String(h || '').toLowerCase().replace(/[^a-z0-9]/g, ''),
+    spaced: normalizeHeaderKey(h)
+  }));
+
+  const findHeader = (exactCandidates = [], partialCandidates = [], excludeCompact = []) => {
+    for (const cand of exactCandidates) {
+      const hit = normalized.find((h) => h.compact === cand);
+      if (hit) return hit.raw;
+    }
+    for (const cand of partialCandidates) {
+      const hit = normalized.find(
+        (h) => h.compact.includes(cand) && !excludeCompact.some((ex) => h.compact.includes(ex))
+      );
+      if (hit) return hit.raw;
+    }
+    return '';
+  };
+
+  return {
+    email: findHeader(
+      ['email', 'emailaddress', 'emailid', 'mail', 'e_mail'],
+      ['email', 'mail']
+    ),
+    name: findHeader(
+      ['fullname', 'contactname', 'name', 'leadname', 'customername', 'clientname', 'firstname'],
+      ['fullname', 'contactname', 'name'],
+      ['company', 'organization', 'organisation', 'business', 'domain', 'filename', 'sheetname', 'lastname']
+    ),
+    first_name: findHeader(['firstname', 'fname'], ['firstname']),
+    last_name: findHeader(['lastname', 'lname', 'surname'], ['lastname']),
+    phone: findHeader(
+      ['phone', 'phonenumber', 'mobile', 'mobilenumber', 'contactnumber', 'telephone', 'tel', 'cell', 'whatsapp'],
+      ['phone', 'mobile', 'contactnumber', 'tel', 'whatsapp']
+    ),
+    company: findHeader(
+      ['company', 'companyname', 'organization', 'organisation', 'org', 'business', 'firm'],
+      ['company', 'organization', 'organisation', 'business']
+    ),
+    job_title: findHeader(
+      ['designation', 'jobtitle', 'title', 'role', 'position'],
+      ['designation', 'jobtitle', 'position']
+    ),
+    website: findHeader(
+      ['website', 'websiteurl', 'url', 'web', 'homepage', 'site'],
+      ['website', 'url']
+    ),
+    tags: findHeader(
+      ['tags', 'tag', 'segment', 'category', 'label'],
+      ['tag', 'segment']
+    )
+  };
+}
+
 async function importContactsFromSpreadsheet(filePath, { mapping = {}, listId = null, tags = [], source = 'excel_import', workspaceId = null } = {}) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const { rawMatrix } = await readSpreadsheetMatrix(filePath);
-  if (!Array.isArray(rawMatrix) || rawMatrix.length < 2) {
+  const { headers, rows } = extractSpreadsheetHeaderAndRows(rawMatrix);
+  if (rows.length === 0) {
     throw new Error('Spreadsheet must include a header row and at least one contact row.');
   }
 
-  const headers = rawMatrix[0].map((h) => String(h || '').trim());
-  const findColIdx = (mappedVal, guesses) => {
-    if (mappedVal !== undefined && mappedVal !== null && mappedVal !== '') {
-      if (typeof mappedVal === 'number') return mappedVal;
-      const idx = headers.findIndex((h) => h.toLowerCase() === String(mappedVal).toLowerCase());
-      if (idx !== -1) return idx;
-    }
-    return headers.findIndex((h) => guesses.some((g) => h.toLowerCase().includes(g)));
+  const autoMap = autoDetectContactMapping(headers);
+  const effectiveMap = {
+    email: mapping.email || autoMap.email,
+    name: mapping.name || autoMap.name,
+    first_name: mapping.first_name || autoMap.first_name,
+    last_name: mapping.last_name || autoMap.last_name,
+    company: mapping.company || autoMap.company,
+    phone: mapping.phone || autoMap.phone,
+    job_title: mapping.job_title || autoMap.job_title,
+    website: mapping.website || autoMap.website,
+    tags: mapping.tags || autoMap.tags
   };
 
-  const emailIdx = findColIdx(mapping.email, ['email', 'e-mail', 'mail']);
+  const resolveColIdx = (mappedVal) => {
+    if (mappedVal === undefined || mappedVal === null || mappedVal === '') return -1;
+    if (typeof mappedVal === 'number') return mappedVal;
+    return headers.findIndex((h) => h.toLowerCase() === String(mappedVal).trim().toLowerCase());
+  };
+
+  const emailIdx = resolveColIdx(effectiveMap.email);
   if (emailIdx === -1) {
-    throw new Error('Could not find an Email column. Please verify your spreadsheet headers.');
+    throw new Error('Could not find an Email column. Please map the Email column before importing.');
   }
-  const nameIdx = findColIdx(mapping.name, ['full name', 'name', 'contact']);
-  const firstIdx = findColIdx(mapping.first_name, ['first name', 'firstname', 'first']);
-  const lastIdx = findColIdx(mapping.last_name, ['last name', 'lastname', 'last']);
-  const companyIdx = findColIdx(mapping.company, ['company', 'organization', 'business', 'org']);
-  const phoneIdx = findColIdx(mapping.phone, ['phone', 'mobile', 'tel']);
-  const titleIdx = findColIdx(mapping.job_title, ['title', 'role', 'position']);
-  const tagsIdx = findColIdx(mapping.tags, ['tag', 'segment', 'category']);
+  const nameIdx = resolveColIdx(effectiveMap.name);
+  const firstIdx = resolveColIdx(effectiveMap.first_name);
+  const lastIdx = resolveColIdx(effectiveMap.last_name);
+  const companyIdx = resolveColIdx(effectiveMap.company);
+  const phoneIdx = resolveColIdx(effectiveMap.phone);
+  const titleIdx = resolveColIdx(effectiveMap.job_title);
+  const websiteIdx = resolveColIdx(effectiveMap.website);
+  const tagsIdx = resolveColIdx(effectiveMap.tags);
 
-  const reservedIndices = new Set([emailIdx, nameIdx, firstIdx, lastIdx, companyIdx, phoneIdx, titleIdx, tagsIdx].filter((i) => i >= 0));
-  const summary = { totalRows: rawMatrix.length - 1, created: 0, updated: 0, skippedInvalid: 0, contactIds: [] };
+  const reservedIndices = new Set(
+    [emailIdx, nameIdx, firstIdx, lastIdx, companyIdx, phoneIdx, titleIdx, websiteIdx, tagsIdx].filter((i) => i >= 0)
+  );
+  const summary = {
+    totalRows: rows.length,
+    created: 0,
+    updated: 0,
+    skippedInvalid: 0,
+    duplicatesInSheet: 0,
+    contactIds: []
+  };
+  const seenEmailsInSheet = new Set();
 
-  for (let r = 1; r < rawMatrix.length; r++) {
-    const row = rawMatrix[r];
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
     if (!Array.isArray(row) || row.every((cell) => !String(cell || '').trim())) continue;
     const rawEmail = String(row[emailIdx] || '').trim();
     if (!isValidEmailAddress(rawEmail)) {
@@ -345,7 +497,17 @@ async function importContactsFromSpreadsheet(filePath, { mapping = {}, listId = 
       continue;
     }
 
+    const cleanEmail = normalizeEmail(rawEmail);
+    if (seenEmailsInSheet.has(cleanEmail)) {
+      summary.duplicatesInSheet++;
+    } else {
+      seenEmailsInSheet.add(cleanEmail);
+    }
+
     const customFields = {};
+    if (websiteIdx >= 0 && row[websiteIdx] !== undefined && String(row[websiteIdx]).trim() !== '') {
+      customFields.website = String(row[websiteIdx]).trim();
+    }
     headers.forEach((h, idx) => {
       if (!reservedIndices.has(idx) && h && row[idx] !== undefined && String(row[idx]).trim() !== '') {
         customFields[h] = String(row[idx]).trim();
@@ -404,7 +566,7 @@ async function exportContactsToXlsxBuffer(contacts = []) {
     Replies: Number(c.emails_replied_count || 0),
     CreatedAt: c.created_at || ''
   }));
-  return await writeObjectsToXlsxBuffer(rows, { sheetName: 'Email Contacts' });
+  return await writeObjectsToXlsxBuffer(rows, 'Email Contacts');
 }
 
 module.exports = {
@@ -419,6 +581,8 @@ module.exports = {
   formatContactRow,
   syncCallingAndExternalLeadsToEmailContacts,
   filterContactsBySegment,
+  extractSpreadsheetHeaderAndRows,
+  autoDetectContactMapping,
   importContactsFromSpreadsheet,
   exportContactsToXlsxBuffer
 };

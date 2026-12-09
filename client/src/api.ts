@@ -967,6 +967,34 @@ export const api = {
     return data;
   },
 
+  async getTelegramDrafts(botChannelId?: string): Promise<any[]> {
+    const qs = botChannelId ? `?botChannelId=${encodeURIComponent(botChannelId)}` : '';
+    const res = await fetch(`${getApiBase()}/telegram/drafts${qs}`);
+    const data = await safeJson(res, 'Failed to fetch Telegram message drafts');
+    return data.drafts || [];
+  },
+
+  async saveTelegramDraft(payload: any): Promise<any> {
+    const isUpdate = Boolean(payload?.id);
+    const url = isUpdate
+      ? `${getApiBase()}/telegram/drafts/${payload.id}`
+      : `${getApiBase()}/telegram/drafts`;
+    const res = await fetch(url, {
+      method: isUpdate ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save Telegram draft');
+    if (!data.success) throw new Error(data.error || 'Failed to save Telegram draft');
+    return data.draft;
+  },
+
+  async deleteTelegramDraft(id: number): Promise<void> {
+    const res = await fetch(`${getApiBase()}/telegram/drafts/${id}`, { method: 'DELETE' });
+    const data = await safeJson(res, 'Failed to delete Telegram draft');
+    if (!data.success) throw new Error(data.error || 'Failed to delete Telegram draft');
+  },
+
   async getTelegramStatus(): Promise<{
     success: boolean;
     botConnected: boolean;
@@ -2025,7 +2053,39 @@ export const api = {
     return data.contact;
   },
   async deleteEmailContact(id: number): Promise<void> {
-    await fetch(`${getApiBase()}/email/contacts/${id}`, { method: 'DELETE' });
+    const res = await fetch(`${getApiBase()}/email/contacts/${id}`, { method: 'DELETE' });
+    const data = await safeJson(res, 'Failed to delete contact');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to delete contact');
+  },
+  async bulkDeleteEmailContacts(ids: number[]): Promise<{ deletedIds: number[]; failed: Array<{ id: number; error: string }>; deletedCount: number; failedCount: number }> {
+    const res = await fetch(`${getApiBase()}/email/contacts/bulk-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids })
+    });
+    const data = await safeJson(res, 'Bulk delete failed');
+    if (!res.ok) throw new Error(data.error || 'Bulk delete failed');
+    return data;
+  },
+  async bulkUpdateEmailContactsStatus(ids: number[], leadStatus: string): Promise<{ updatedIds: number[]; failed: Array<{ id: number; error: string }>; updatedCount: number }> {
+    const res = await fetch(`${getApiBase()}/email/contacts/bulk-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, lead_status: leadStatus })
+    });
+    const data = await safeJson(res, 'Bulk status update failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Bulk status update failed');
+    return data;
+  },
+  async bulkUpdateEmailContactsList(ids: number[], listId: number, action: 'add' | 'remove'): Promise<{ affectedCount: number; listName?: string }> {
+    const res = await fetch(`${getApiBase()}/email/contacts/bulk-list`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, listId, action })
+    });
+    const data = await safeJson(res, 'Bulk list update failed');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Bulk list update failed');
+    return data;
   },
   async syncEmailCrmLeads(): Promise<{ synced: number }> {
     const res = await fetch(`${getApiBase()}/email/contacts/sync-crm`, { method: 'POST' });
@@ -2327,8 +2387,10 @@ export const api = {
     const data = await safeJson(res, 'Failed to fetch audit logs');
     return data.logs || [];
   },
-  async getEmailAnalytics(accountId = 'all'): Promise<any> {
-    const res = await fetch(`${getApiBase()}/email/analytics?accountId=${encodeURIComponent(accountId)}`);
+  async getEmailAnalytics(accountId = 'all', days = 'all'): Promise<any> {
+    const qs = new URLSearchParams({ accountId });
+    if (days && days !== 'all') qs.set('days', days);
+    const res = await fetch(`${getApiBase()}/email/analytics?${qs.toString()}`);
     return await safeJson(res, 'Failed to fetch email analytics');
   },
   async getEmailSettings(): Promise<any> {

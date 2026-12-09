@@ -29,6 +29,186 @@ const PlanResponseSchema = z.object({
   }).optional().default({ estimatedTokens: 3000, estimatedCostUsd: 0.02, estimatedActions: 1 })
 });
 
+function parseJsonFlexible(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  const text = String(raw || '').trim();
+  if (!text) return null;
+
+  const tryParse = (candidate) => {
+    try {
+      const val = JSON.parse(candidate);
+      return val && typeof val === 'object' ? val : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(text);
+  if (direct) return direct;
+
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    const inside = tryParse(fenced[1].trim());
+    if (inside) return inside;
+  }
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const sliced = tryParse(text.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
+  const firstBracket = text.indexOf('[');
+  const lastBracket = text.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    const slicedArr = tryParse(text.slice(firstBracket, lastBracket + 1));
+    if (slicedArr) return slicedArr;
+  }
+
+  return null;
+}
+
+function unwrapPlannerObject(rawObj) {
+  if (!rawObj) return null;
+  if (Array.isArray(rawObj)) {
+    return { needsInput: false, tasks: rawObj };
+  }
+  if (typeof rawObj !== 'object') return null;
+
+  for (const wrapperKey of ['plan', 'result', 'output', 'response', 'data']) {
+    const inner = rawObj[wrapperKey];
+    if (
+      !rawObj.tasks &&
+      !rawObj.summary &&
+      inner &&
+      typeof inner === 'object' &&
+      !Array.isArray(inner) &&
+      (inner.tasks || inner.summary || inner.needsInput !== undefined)
+    ) {
+      return inner;
+    }
+  }
+  return rawObj;
+}
+
+function normalizePlannedTaskCandidate(rawTask, idx) {
+  if (!rawTask || typeof rawTask !== 'object' || Array.isArray(rawTask)) return rawTask;
+  const rawKey = rawTask.taskKey || rawTask.task_key || rawTask.key || rawTask.id || `step_${idx + 1}`;
+  const cleanKey = String(rawKey)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64) || `step_${idx + 1}`;
+  const rawDeps = Array.isArray(rawTask.dependencies)
+    ? rawTask.dependencies
+    : Array.isArray(rawTask.dependsOn)
+      ? rawTask.dependsOn
+      : Array.isArray(rawTask.depends_on)
+        ? rawTask.depends_on
+        : [];
+  const rawToolId = rawTask.toolId !== undefined
+    ? rawTask.toolId
+    : rawTask.tool_id !== undefined
+      ? rawTask.tool_id
+      : rawTask.tool;
+
+  const taskType = ['tool', 'ai_synthesis', 'verification', 'report'].includes(rawTask.taskType || rawTask.task_type)
+    ? (rawTask.taskType || rawTask.task_type)
+    : rawToolId
+      ? 'tool'
+      : 'ai_synthesis';
+
+  const parsedPriority = Number(rawTask.priority);
+  const priority = Number.isFinite(parsedPriority)
+    ? Math.max(1, Math.min(10, Math.round(parsedPriority)))
+    : 5;
+
+  return {
+    taskKey: cleanKey,
+    title: typeof rawTask.title === 'string' && rawTask.title.trim()
+      ? rawTask.title.trim().slice(0, 160)
+      : (typeof rawTask.name === 'string' ? rawTask.name.trim().slice(0, 160) : ''),
+    description: typeof rawTask.description === 'string' ? rawTask.description.trim().slice(0, 500) : '',
+    taskType,
+    toolId: typeof rawToolId === 'string' && rawToolId.trim() ? rawToolId.trim() : null,
+    toolInput: rawTask.toolInput && typeof rawTask.toolInput === 'object' && !Array.isArray(rawTask.toolInput)
+      ? rawTask.toolInput
+      : rawTask.tool_input && typeof rawTask.tool_input === 'object' && !Array.isArray(rawTask.tool_input)
+        ? rawTask.tool_input
+        : {},
+    dependencies: rawDeps.map((d) => String(d || '').trim()).filter(Boolean),
+    parallelGroup: typeof rawTask.parallelGroup === 'string' && rawTask.parallelGroup.trim()
+      ? rawTask.parallelGroup.trim().slice(0, 64)
+      : (typeof rawTask.parallel_group === 'string' && rawTask.parallel_group.trim() ? rawTask.parallel_group.trim().slice(0, 64) : null),
+    priority
+  };
+}
+
+function normalizePlannerOutput(aiRes, missionObjective) {
+  const rawCandidate = aiRes?.result && typeof aiRes.result === 'object'
+    ? aiRes.result
+    : parseJsonFlexible(aiRes?.result || aiRes?.reply);
+  const obj = unwrapPlannerObject(rawCandidate);
+  if (!obj || typeof obj !== 'object') return null;
+
+  const rawTasks = Array.isArray(obj.tasks)
+    ? obj.tasks
+    : Array.isArray(obj.steps)
+      ? obj.steps
+      : [];
+  const normalizedTasks = rawTasks.map((t, idx) => normalizePlannedTaskCandidate(t, idx));
+  const rawQuestions = Array.isArray(obj.questions) ? obj.questions.map((q) => String(q || '').trim()).filter(Boolean) : [];
+  const needsInput = Boolean(obj.needsInput ?? obj.needs_input) || (rawQuestions.length > 0 && normalizedTasks.length === 0);
+
+  let cleanSummary = [
+    obj.summary,
+    obj.planSummary,
+    obj.plan_summary,
+    obj.overview,
+    obj.description,
+    obj.objectiveSummary
+  ].find((v) => typeof v === 'string' && v.trim().length > 0);
+
+  if (cleanSummary) {
+    cleanSummary = cleanSummary.trim().slice(0, 1200);
+  } else if (normalizedTasks.length > 0) {
+    const stepTitles = normalizedTasks
+      .map((t) => t.title)
+      .filter(Boolean)
+      .slice(0, 3);
+    cleanSummary = stepTitles.length > 0
+      ? `Execution plan (${normalizedTasks.length} step${normalizedTasks.length === 1 ? '' : 's'}): ${stepTitles.join('; ')}`
+      : `Execution plan with ${normalizedTasks.length} step(s) for: ${String(missionObjective || '').trim().slice(0, 140)}`;
+  } else if (needsInput && rawQuestions.length > 0) {
+    cleanSummary = `Clarification needed before executing: ${String(missionObjective || '').trim().slice(0, 180)}`;
+  }
+
+  return {
+    needsInput,
+    questions: rawQuestions,
+    ...(cleanSummary !== undefined ? { summary: cleanSummary } : {}),
+    tasks: normalizedTasks,
+    estimatedBudget: obj.estimatedBudget || obj.estimated_budget || undefined
+  };
+}
+
+function formatPlannerValidationError(zodError) {
+  const issues = Array.isArray(zodError?.issues) ? zodError.issues : [];
+  if (issues.length === 0) {
+    return 'The AI planner returned an invalid plan format. Try running Replan Remaining Tasks.';
+  }
+  const readable = issues.slice(0, 3).map((issue) => {
+    const path = Array.isArray(issue.path) && issue.path.length > 0 ? issue.path.join('.') : 'plan';
+    if (issue.code === 'invalid_type' && /received undefined/i.test(String(issue.message || ''))) {
+      return `missing required field "${path}"`;
+    }
+    return `${path}: ${issue.message || 'invalid value'}`;
+  });
+  return `The AI planner returned an incomplete plan (${readable.join('; ')}). Please retry or click Replan Remaining Tasks.`;
+}
+
 function validateDagAcyclic(tasks) {
   const keySet = new Set(tasks.map((t) => t.taskKey));
   const visiting = new Set();
@@ -140,31 +320,68 @@ async function planMission({
 }`
     ].filter(Boolean).join('\n\n');
 
-    const aiRes = await runAiTask({
-      requestId: aiRequestId,
-      workspaceId: wsId,
-      taskType: 'mission_planner',
-      templateName: 'structured_agent',
-      workspaceContext: context,
-      userMessage: plannerPrompt,
-      temperature: 0.25,
-      maxTokens: 1600,
-      responseMimeType: 'application/json',
-      signal,
-      fetchImpl,
-      throwOnBudgetError: true
-    });
+    let parsedPlan = null;
+    let lastAiRes = null;
+    let lastValidationError = null;
 
-    if (aiRes.status === 'blocked') {
-      throw new Error(`Mission planning blocked by security guard: ${(aiRes.errors || []).join('; ')}`);
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const promptForAttempt = attempt === 1
+        ? plannerPrompt
+        : [
+            plannerPrompt,
+            `PREVIOUS OUTPUT WAS INVALID (${lastValidationError}).`,
+            'Retry and output STRICT valid JSON matching the exact schema with a non-empty string "summary" and valid "tasks" array.'
+          ].join('\n\n');
+
+      const aiRes = await runAiTask({
+        requestId: attempt === 1 ? aiRequestId : crypto.randomUUID(),
+        workspaceId: wsId,
+        taskType: 'mission_planner',
+        templateName: 'structured_agent',
+        workspaceContext: context,
+        userMessage: promptForAttempt,
+        temperature: attempt === 1 ? 0.25 : 0.1,
+        maxTokens: 2000,
+        responseMimeType: 'application/json',
+        signal,
+        fetchImpl,
+        throwOnBudgetError: true
+      });
+      lastAiRes = aiRes;
+
+      if (aiRes.status === 'blocked') {
+        throw new Error(`Mission planning blocked by security guard: ${(aiRes.errors || []).join('; ')}`);
+      }
+      if (aiRes.status === 'error') {
+        throw new Error((aiRes.errors || []).join('; ') || 'AI planner provider call failed.');
+      }
+
+      const candidate = normalizePlannerOutput(aiRes, mission.objective);
+      if (!candidate) {
+        lastValidationError = 'Planner response did not contain a valid JSON plan object.';
+        continue;
+      }
+
+      const validated = PlanResponseSchema.safeParse(candidate);
+      if (!validated.success) {
+        lastValidationError = formatPlannerValidationError(validated.error);
+        continue;
+      }
+
+      if (!validated.data.needsInput && (!validated.data.tasks || validated.data.tasks.length === 0)) {
+        lastValidationError = 'Planner produced zero executable tasks for this objective.';
+        continue;
+      }
+
+      parsedPlan = validated.data;
+      break;
     }
 
-    const rawParsed = aiRes.result && typeof aiRes.result === 'object' ? aiRes.result : null;
-    if (!rawParsed) {
-      throw new Error('AI planner failed to produce structured JSON plan.');
+    if (!parsedPlan) {
+      throw new Error(lastValidationError || 'AI planner failed to produce a valid execution plan.');
     }
 
-    const parsedPlan = PlanResponseSchema.parse(rawParsed);
+    const aiRes = lastAiRes;
 
     if (parsedPlan.needsInput) {
       await finishAgentRun(runId, {
@@ -290,5 +507,7 @@ async function planMission({
 
 module.exports = {
   planMission,
-  validateDagAcyclic
+  validateDagAcyclic,
+  normalizePlannerOutput,
+  formatPlannerValidationError
 };

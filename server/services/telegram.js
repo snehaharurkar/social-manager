@@ -13,17 +13,18 @@ const {
   decryptChannelRow
 } = require('../db');
 const { getCurrentWorkspaceId } = require('./requestContext');
-const { generateTelegramChatReply } = require('./ai');
+const aiService = require('./ai');
 const { resolveWorkspaceMediaFile } = require('./pathSecurity');
 const { wrapUntrustedData } = require('./promptGuard');
+const messagingKnowledge = require('./knowledge/messagingKnowledge');
 const {
+  TELEGRAM_TOPIC_DEFINITIONS,
   isCourseQuestion,
   isBroadCourseQuestion,
   getCourseTopicQuery,
   getAvailableCourses,
-  getCourseMenuItems,
-  retrieveMessagingKnowledge
-} = require('./knowledge/messagingKnowledge');
+  getCourseMenuItems
+} = messagingKnowledge;
 const { logger } = require('./logger');
 
 const TG_API_BASE = 'https://api.telegram.org';
@@ -95,12 +96,18 @@ async function getBotAiConfig(botChannelId = null, workspaceId = null) {
         : meta.autoReplyEnabled !== undefined
           ? enabledFlag(meta.autoReplyEnabled)
           : enabledFlag(await getSetting('TELEGRAM_AUTO_REPLY_ENABLED', wsId)),
+    autoWelcomeMenu:
+      ai.autoWelcomeMenu !== undefined
+        ? enabledFlag(ai.autoWelcomeMenu, true)
+        : meta.autoWelcomeMenu !== undefined
+          ? enabledFlag(meta.autoWelcomeMenu, true)
+          : enabledFlag(await getSetting('TELEGRAM_AUTO_WELCOME_MENU', wsId), true),
     provider: ai.provider || (await getSetting('TELEGRAM_AI_PROVIDER', wsId)) || 'auto',
     model: ai.model !== undefined ? ai.model : ((await getSetting('TELEGRAM_AI_MODEL', wsId)) || ''),
     personality: ai.personality || (await getSetting('TELEGRAM_BOT_PERSONALITY', wsId)) || 'Helpful, concise, knowledgeable brand assistant.',
     style: ai.style || (await getSetting('TELEGRAM_BOT_STYLE', wsId)) || 'conversational',
-    welcomeMessage: ai.welcomeMessage || (await getSetting('TELEGRAM_BOT_WELCOME', wsId)) || 'Hi there! Welcome to our Telegram assistant.',
-    fallbackMessage: ai.fallbackMessage || (await getSetting('TELEGRAM_BOT_FALLBACK', wsId)) || 'I do not have that specific detail yet, let me connect you with a human team member.',
+    welcomeMessage: ai.welcomeMessage || (await getSetting('TELEGRAM_BOT_WELCOME', wsId)) || 'Welcome to VirajeTech! 👋\n\nExplore our courses, learn about our training programs, or connect with our team.\n\nHow can we assist you today?',
+    fallbackMessage: ai.fallbackMessage || (await getSetting('TELEGRAM_BOT_FALLBACK', wsId)) || 'I don\'t have those exact details right now. Please connect with our admissions team via Talk to Human, or tap Main Menu to explore other options.',
     knowledgeBase:
       ai.knowledgeBase !== undefined
         ? ai.knowledgeBase
@@ -225,6 +232,17 @@ async function verifyTelegramChannel(channelId, customToken = null, workspaceId 
   };
 }
 
+function truncateUtf8Bytes(value, maxBytes = 64) {
+  const str = String(value || '').trim();
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  let out = '';
+  for (const ch of str) {
+    if (Buffer.byteLength(out + ch, 'utf8') > maxBytes) break;
+    out += ch;
+  }
+  return out;
+}
+
 function buildTelegramReplyMarkup(markupInput) {
   if (!markupInput) return undefined;
   let parsed = markupInput;
@@ -237,7 +255,7 @@ function buildTelegramReplyMarkup(markupInput) {
   }
   if (!parsed || typeof parsed !== 'object') return undefined;
 
-  if (parsed.inline_keyboard || parsed.keyboard || parsed.remove_keyboard) {
+  if (parsed.inline_keyboard || parsed.remove_keyboard) {
     return parsed;
   }
 
@@ -245,23 +263,22 @@ function buildTelegramReplyMarkup(markupInput) {
     return { remove_keyboard: true };
   }
 
-  const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
-  if (parsed.type === 'reply') {
-    const cleanRows = rows
+  // Never emit ReplyKeyboardMarkup in Telegram bot responses: convert any legacy reply keyboard payloads to inline buttons.
+  if (Array.isArray(parsed.keyboard)) {
+    const convertedInline = parsed.keyboard
       .map((row) =>
         (Array.isArray(row) ? row : [])
           .filter((btn) => btn && String(btn.text || '').trim())
-          .map((btn) => ({ text: String(btn.text).trim() }))
+          .map((btn) => {
+            const label = String(btn.text).trim();
+            return { text: label, callback_data: truncateUtf8Bytes(btn.callback_data || label, 64) };
+          })
       )
       .filter((r) => r.length > 0);
-    if (cleanRows.length === 0) return undefined;
-    return {
-      keyboard: cleanRows,
-      resize_keyboard: parsed.resize !== false,
-      one_time_keyboard: Boolean(parsed.oneTime)
-    };
+    return convertedInline.length > 0 ? { inline_keyboard: convertedInline } : undefined;
   }
 
+  const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
   const cleanInline = rows
     .map((row) =>
       (Array.isArray(row) ? row : [])
@@ -271,9 +288,7 @@ function buildTelegramReplyMarkup(markupInput) {
           if (btn.url && String(btn.url).trim()) {
             item.url = String(btn.url).trim();
           } else {
-            item.callback_data = String(btn.callback_data || btn.callbackData || item.text)
-              .trim()
-              .slice(0, 64);
+            item.callback_data = truncateUtf8Bytes(btn.callback_data || btn.callbackData || item.text, 64);
           }
           return item;
         })
@@ -359,9 +374,10 @@ async function sendTelegramMessage(chatId, text, customToken = null, options = {
     return { success: true, messageId, simulated: true };
   }
 
+  const formattedBodyText = formatTelegramReplyHtml(text);
   const bodyPayload = {
     chat_id: chatId,
-    text,
+    text: formattedBodyText,
     parse_mode: options.parseMode || 'HTML'
   };
   if (options.disableLinkPreview !== undefined) {
@@ -379,7 +395,7 @@ async function sendTelegramMessage(chatId, text, customToken = null, options = {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.ok) {
-    const retryPayload = { ...bodyPayload };
+    const retryPayload = { ...bodyPayload, text: String(text || '') };
     delete retryPayload.parse_mode;
     const fallbackRes = await fetch(`${TG_API_BASE}/bot${token}/sendMessage`, {
       method: 'POST',
@@ -388,7 +404,15 @@ async function sendTelegramMessage(chatId, text, customToken = null, options = {
     });
     const fallbackData = await fallbackRes.json().catch(() => ({}));
     if (!fallbackRes.ok || !fallbackData.ok) {
-      throw new Error(fallbackData.description || data.description || 'Failed to send Telegram message');
+      const errMsg = fallbackData.description || data.description || 'Failed to send Telegram message';
+      logger.error('telegram_reply_failed', {
+        botChannelId: botChanId || null,
+        workspaceId: wsId,
+        chatId: String(chatId),
+        statusCode: fallbackRes.status || res.status || null,
+        error: errMsg
+      });
+      throw new Error(errMsg);
     }
     data.result = fallbackData.result;
   }
@@ -416,6 +440,14 @@ async function sendTelegramMessage(chatId, text, customToken = null, options = {
       [wsId, String(chatId), botChanId]
     );
   }
+
+  logger.info('telegram_reply_sent', {
+    botChannelId: botChanId || null,
+    workspaceId: wsId,
+    chatId: String(chatId),
+    messageId: msgId,
+    hasReplyMarkup: Boolean(replyMarkup)
+  });
 
   return { success: true, messageId: msgId, result: data.result };
 }
@@ -822,10 +854,16 @@ async function getHumanEscalationMessage(senderName, botChannelId = null, worksp
   const wsId = getCurrentWorkspaceId(workspaceId);
   const cfg = await getBotAiConfig(botChannelId, wsId);
   const custom = (cfg.handoffMessage || '').trim();
-  const helpName = (await getSetting('TELEGRAM_HUMAN_HELP_NAME', wsId)) || 'Support Team';
-  const helpPhone = (await getSetting('TELEGRAM_HUMAN_HELP_PHONE', wsId)) || '';
-  const helpEmail = (await getSetting('TELEGRAM_HUMAN_HELP_EMAIL', wsId)) || '';
+  const helpName = (await getSetting('TELEGRAM_HUMAN_HELP_NAME', wsId)) || 'Admissions & Support Team';
+  let helpPhone = (await getSetting('TELEGRAM_HUMAN_HELP_PHONE', wsId)) || '';
+  let helpEmail = (await getSetting('TELEGRAM_HUMAN_HELP_EMAIL', wsId)) || '';
   const helpHandle = (await getSetting('TELEGRAM_HUMAN_HELP_HANDLE', wsId)) || '';
+
+  if ((!helpPhone || !helpEmail) && typeof messagingKnowledge.extractVerifiedContactDetails === 'function') {
+    const verified = await messagingKnowledge.extractVerifiedContactDetails({ workspaceId: wsId }).catch(() => ({}));
+    if (!helpPhone && verified?.phone) helpPhone = verified.phone;
+    if (!helpEmail && verified?.email) helpEmail = verified.email;
+  }
 
   const contacts = [
     helpName ? `👤 <b>Contact:</b> ${escapeTelegramHtml(helpName)}` : '',
@@ -836,8 +874,13 @@ async function getHumanEscalationMessage(senderName, botChannelId = null, worksp
     .filter(Boolean)
     .join('\n');
 
-  const base = custom || `Hello ${escapeTelegramHtml(senderName || 'there')}, I am connecting you with a human team member now.`;
-  return contacts ? `${base}\n\n${contacts}` : base;
+  const legacyDefault = /^I have flagged this conversation for a human team member\.?\s*(?:Someone will assist you shortly!)?$/i.test(custom);
+  const base =
+    custom && !legacyDefault
+      ? custom
+      : `Hello ${escapeTelegramHtml(senderName || 'there')}, your enquiry has been forwarded to our admissions team.`;
+  const nextSteps = 'A team member will follow up with you directly in this chat shortly. You can tap <b>Main Menu</b> anytime to resume automated options.';
+  return [base, nextSteps, contacts].filter(Boolean).join('\n\n');
 }
 
 async function syncTelegramBotCommands(customToken = null, botChannelId = null, workspaceId = null) {
@@ -882,24 +925,167 @@ async function syncTelegramBotCommands(customToken = null, botChannelId = null, 
   return { success: true, count: deduped.length, commands: deduped };
 }
 
-async function answerTelegramWithAi(userQuestion, senderName, chatId = null, botChannelId = null, workspaceId = null, telegramUserId = null) {
+const VIRAJETECH_WELCOME_MESSAGE = [
+  'Welcome to VirajeTech! 👋',
+  '',
+  "I'm the VirajeTech course assistant. I can help you explore our programs, understand course details, and connect with our admissions team.",
+  '',
+  'How can I help you today?'
+].join('\n');
+
+const VIRAJETECH_PORTAL_URL = 'https://virajetechcontent.netlify.app/';
+
+function resolveWelcomeBannerText(configuredWelcome) {
+  const clean = String(configuredWelcome || '').trim();
+  if (
+    !clean
+    || /^Hi there! Welcome to our Telegram (course )?assistant\.?/i.test(clean)
+    || /^Hello\s*\{?(?:user_)?name\}?!\s*Welcome to/i.test(clean)
+    || /Explore our courses, learn about our training programs/i.test(clean)
+    || /^Welcome to VirajeTech!\s*(?:👋)?\s+How can we help you today\?/i.test(clean)
+  ) {
+    return VIRAJETECH_WELCOME_MESSAGE;
+  }
+  return clean;
+}
+
+function formatTelegramReplyHtml(text) {
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return '';
+  // Convert markdown bold **...** into clean Telegram HTML <b>...</b> without exposing raw asterisks or HTML injection
+  const placeholders = [];
+  const withPlaceholders = raw.replace(/<(b|strong|i|em|u|s|code)>([\s\S]*?)<\/\1>/gi, (m, tag, inner) => {
+    const idx = placeholders.length;
+    placeholders.push(`<${tag.toLowerCase()}>${escapeTelegramHtml(inner)}</${tag.toLowerCase()}>`);
+    return `\u0000TAG${idx}\u0000`;
+  });
+  let formatted = escapeTelegramHtml(withPlaceholders)
+    .replace(/\*\*([^*\n]{1,160})\*\*/g, '<b>$1</b>')
+    .replace(/__(?!_)([^_\n]{1,160})__/g, '<b>$1</b>')
+    .replace(/\bKnowledge Hub\b/gi, 'our course resources');
+  formatted = formatted.replace(/\u0000TAG(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] || '');
+  return formatted.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function buildUnavailableKnowledgeAnswer(fallbackMessage) {
+  const base = String(fallbackMessage || '').trim();
+  const safeDefault = "I don't have those exact details right now. Please connect with our admissions team via Talk to Human, or tap Main Menu to explore other options.";
+  if (!base || /knowledge hub/i.test(base)) {
+    return safeDefault;
+  }
+  return base;
+}
+
+function extractFollowUpTopicTerms(history = [], currentQuestion = '') {
+  if (!Array.isArray(history) || history.length === 0) return '';
+  const currentLower = String(currentQuestion || '').toLowerCase();
+  const stop = new Set([
+    'what', 'when', 'where', 'which', 'who', 'why', 'how', 'is', 'are', 'was', 'were',
+    'the', 'a', 'an', 'and', 'or', 'of', 'to', 'for', 'in', 'on', 'at', 'by', 'with',
+    'about', 'tell', 'me', 'you', 'your', 'please', 'can', 'could', 'would', 'do', 'does',
+    'it', 'its', 'this', 'that', 'they', 'them', 'those', 'more', 'details', 'info',
+    'hi', 'hello', 'hey', 'thanks', 'thank', 'okay', 'ok', 'yes', 'no'
+  ]);
+  const userTurns = history.filter((m) => m.role === 'user').slice(-2).reverse();
+  const terms = [];
+  for (const turn of userTurns) {
+    const words = (String(turn.content || '').match(/[\p{L}\p{N}]+/gu) || [])
+      .map((w) => w.toLowerCase())
+      .filter((w) => w.length > 2 && !stop.has(w) && !currentLower.includes(w));
+    for (const w of words) {
+      if (!terms.includes(w)) terms.push(w);
+      if (terms.length >= 4) break;
+    }
+    if (terms.length >= 4) break;
+  }
+  return terms.join(' ');
+}
+
+function isLikelyFollowUpQuestion(question, history = []) {
+  if (!Array.isArray(history) || history.length === 0) return false;
+  const text = String(question || '').trim();
+  if (!text) return false;
+  return /\b(it|its|this|that|they|them|those|same|more|above|duration|fees?|cost|price|pricing|syllabus|curriculum|modules?|eligib\w*|prerequisites?|timings?|schedule|batch|batches|online|live|certificat\w*|internship|placement|payment|installments?|instalments?|enrol\w*|admission)\b/i.test(text);
+}
+
+async function answerTelegramWithAi(userQuestion, senderName, chatId = null, botChannelId = null, workspaceId = null, telegramUserId = null, options = {}) {
   const wsId = getCurrentWorkspaceId(workspaceId);
-  const brandKnowledge = await query('SELECT title, category, content FROM brand_knowledge WHERE workspace_id = $1 ORDER BY id DESC LIMIT 20', [wsId]);
-  const brandKbText = brandKnowledge.map((k) => `[${k.category}] ${k.title}: ${k.content}`).join('\n');
   const cfg = await getBotAiConfig(botChannelId, wsId);
+  const botKey = botChannelId ? String(botChannelId) : '';
+
+  let history = [];
+  if (chatId) {
+    const rows = await query(
+      `SELECT direction, message_text
+       FROM telegram_messages
+       WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3
+         AND telegram_user_id IS NOT DISTINCT FROM $4
+         AND message_text IS NOT NULL AND TRIM(message_text) != ''
+       ORDER BY created_at DESC
+       LIMIT 11`,
+      [wsId, String(chatId), botKey, telegramUserId ? String(telegramUserId) : null]
+    );
+    const pastRows = rows[0]?.direction === 'inbound' && String(rows[0]?.message_text || '').trim() === String(userQuestion || '').trim()
+      ? rows.slice(1)
+      : rows;
+    history = pastRows.reverse().map((r) => ({
+      role: r.direction === 'outbound' ? 'assistant' : 'user',
+      content: r.message_text
+    }));
+  }
+
   let retrievedChunks = [];
   const retrievalStartedAt = Date.now();
   try {
-    const result = await retrieveMessagingKnowledge({
-      query: userQuestion,
-      integration: 'telegram',
-      workspaceId: wsId,
-      channelId: botChannelId || null
-    });
-    retrievedChunks = result.chunks || [];
+    const topicId = options?.topicId || null;
+    const result = topicId
+      ? await messagingKnowledge.retrieveTopicKnowledge({
+          topicId,
+          query: userQuestion,
+          integration: 'telegram',
+          workspaceId: wsId,
+          channelId: botChannelId || null,
+          limit: 12
+        })
+      : await messagingKnowledge.retrieveMessagingKnowledge({
+          query: userQuestion,
+          integration: 'telegram',
+          workspaceId: wsId,
+          channelId: botChannelId || null,
+          limit: 8
+        });
+    retrievedChunks = result?.chunks || [];
+
+    if (!topicId && isLikelyFollowUpQuestion(userQuestion, history)) {
+      const topicTerms = extractFollowUpTopicTerms(history, userQuestion);
+      if (topicTerms) {
+        const contextualResult = await messagingKnowledge.retrieveMessagingKnowledge({
+          query: `${topicTerms} ${userQuestion}`.trim(),
+          integration: 'telegram',
+          workspaceId: wsId,
+          channelId: botChannelId || null,
+          limit: 8
+        }).catch(() => ({ chunks: [] }));
+        const contextualChunks = contextualResult?.chunks || [];
+        if (contextualChunks.length > 0) {
+          const merged = [];
+          const seenChunkIds = new Set();
+          for (const chunk of [...contextualChunks, ...retrievedChunks]) {
+            const key = chunk.id || `${chunk.sourceId || ''}:${chunk.content}`;
+            if (!seenChunkIds.has(key)) {
+              seenChunkIds.add(key);
+              merged.push(chunk);
+            }
+          }
+          retrievedChunks = merged.slice(0, 10);
+        }
+      }
+    }
+
     logger.info('telegram_knowledge_retrieval_completed', {
       workspaceId: wsId,
       botChannelId: botChannelId || null,
+      topicId: topicId || null,
       resultCount: retrievedChunks.length,
       sourceIds: [...new Set(retrievedChunks.map((chunk) => chunk.sourceId || chunk.citation?.sourceId).filter(Boolean))],
       chunkIds: retrievedChunks.map((chunk) => chunk.id || chunk.citation?.chunkId).filter(Boolean),
@@ -912,24 +1098,30 @@ async function answerTelegramWithAi(userQuestion, senderName, chatId = null, bot
       errorName: err.name || 'Error',
       errorCode: err.code || null
     });
-  }
-
-  if (isCourseQuestion(userQuestion) && retrievedChunks.length === 0) {
-    logger.info('telegram_ai_fallback', {
-      workspaceId: wsId,
-      botChannelId: botChannelId || null,
-      reason: 'course_question_without_retrieved_knowledge',
-      resultCount: retrievedChunks.length
-    });
     return {
       usedFallback: true,
-      fallbackReason: 'course_question_without_retrieved_knowledge',
-      answer: cfg.fallbackMessage,
+      fallbackReason: 'knowledge_hub_retrieval_failed',
+      answer: buildUnavailableKnowledgeAnswer(cfg.fallbackMessage),
       modelUsed: null
     };
   }
 
-  if (isBroadCourseQuestion(userQuestion) && retrievedChunks.length > 0) {
+  if (retrievedChunks.length === 0) {
+    logger.info('telegram_ai_fallback', {
+      workspaceId: wsId,
+      botChannelId: botChannelId || null,
+      reason: 'question_without_retrieved_knowledge',
+      resultCount: 0
+    });
+    return {
+      usedFallback: true,
+      fallbackReason: 'question_without_retrieved_knowledge',
+      answer: buildUnavailableKnowledgeAnswer(cfg.fallbackMessage),
+      modelUsed: null
+    };
+  }
+
+  if (!options?.topicId && !options?.preferAiAnswer && isBroadCourseQuestion(userQuestion) && retrievedChunks.length > 0) {
     const menuItems = getCourseMenuItems(retrievedChunks);
     if (menuItems.length > 0) {
       const courses = getAvailableCourses(retrievedChunks);
@@ -950,60 +1142,41 @@ async function answerTelegramWithAi(userQuestion, senderName, chatId = null, bot
   }
 
   const hubText = retrievedChunks
-    .map((chunk) => `${chunk.citation?.sourceName || 'Knowledge Hub'}: ${chunk.content}`)
+    .map((chunk) => messagingKnowledge.cleanPdfArtifactText
+      ? messagingKnowledge.cleanPdfArtifactText(chunk.content)
+      : chunk.content)
     .join('\n\n');
-  const combinedKb = [
-    hubText ? wrapUntrustedData('telegram_knowledge_hub', hubText, { maxLength: 6000 }) : '',
-    String(cfg.knowledgeBase || '').trim(),
-    brandKbText.trim()
-  ].filter(Boolean).join('\n\n');
+  const combinedKb = wrapUntrustedData('internal_reference_info', hubText, { maxLength: 6000 });
 
   const brandTone = (await getSetting('BRAND_TONE', wsId)) || '';
-  const botKey = botChannelId ? String(botChannelId) : '';
 
-  let history = [];
-  if (chatId) {
-    const rows = await query(
-      `SELECT direction, message_text
-       FROM telegram_messages
-       WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3
-         AND telegram_user_id IS NOT DISTINCT FROM $4
-         AND message_text IS NOT NULL AND TRIM(message_text) != ''
-       ORDER BY created_at DESC
-       LIMIT 11`,
-      [wsId, String(chatId), botKey, telegramUserId ? String(telegramUserId) : null]
-    );
-    const past = rows.slice(1).reverse();
-    history = past.map((r) => ({
-      role: r.direction === 'outbound' ? 'assistant' : 'user',
-      content: r.message_text
-    }));
-  }
-
-  const systemPrompt = `You are "${cfg.botName}", a Telegram AI assistant.
+  const systemPrompt = `You are "${cfg.botName}", the official Telegram AI course enquiry advisor for VirajeTech.
 Personality: ${cfg.personality}
 Response Style: ${cfg.style}${brandTone ? ` | Brand Tone: ${brandTone}` : ''}
 Rules:
 - Understand natural-language follow-up questions using conversation history.
-- Reply in the user's language unless they ask you to use another language.
-- Keep answers clear, accurate, and concise for Telegram chat.
-- Rely strictly on the KNOWLEDGE BASE below for business facts, pricing, and policies; do NOT invent facts.
-- When retrieved Knowledge Hub content is relevant, answer from that content instead of escalating.
-- If the question clearly requires a human or asks about unavailable private account data / unsupported topics outside the knowledge base, respond ONLY with "[FALLBACK]".
+- Reply in simple, clear, professional English in the user's language unless they ask for another language.
+- Keep responses short, well-spaced, and easy to scan on mobile Telegram (2-4 short paragraphs or bullets max, minimal emojis). Never send raw document dumps or huge walls of text.
+- Rely strictly on the VERIFIED REFERENCE INFORMATION below for all course details, online classes, company background, and contact details.
+- NEVER mention "Knowledge Hub", "chunks", "documents", "PDFs", "database", or internal retrieval processes to the user.
+- NEVER invent fees, batch schedules, timings, discounts, certifications, placement guarantees, or contact details not explicitly present below.
+- If the user asks about fees/pricing/installments and exact tuition numbers are not explicitly stated, answer ONLY with: "For course fee details, please connect with our admissions team. Our team will help you with the latest fee structure and available payment options."
+- If the user asks about class timings/batch schedules and exact schedule times are not explicitly stated, answer ONLY with: "For the latest batch schedules and class timings, please contact our admissions team."
+- If the reference information does not contain the answer to the user's question at all, respond ONLY with "[FALLBACK]".
 
-KNOWLEDGE BASE & FAQS:
-${combinedKb || '(No business knowledge base items uploaded yet — answer general greetings politely or return [FALLBACK] for specific business questions.)'}`;
+VERIFIED REFERENCE INFORMATION:
+${combinedKb}`;
 
   let result;
   logger.info('telegram_ai_generation_started', {
     workspaceId: wsId,
     botChannelId: botChannelId || null,
     retrievedChunkCount: retrievedChunks.length,
-    hasAdditionalKnowledge: Boolean(String(cfg.knowledgeBase || '').trim() || brandKbText.trim()),
+    hasAdditionalKnowledge: Boolean(String(cfg.knowledgeBase || '').trim()),
     provider: cfg.provider || null
   });
   try {
-    result = await generateTelegramChatReply({
+    result = await aiService.generateTelegramChatReply({
       systemPrompt,
       history,
       userMessage: `${senderName ? `[${senderName}] ` : ''}${userQuestion}`,
@@ -1028,7 +1201,7 @@ ${combinedKb || '(No business knowledge base items uploaded yet — answer gener
     return {
       usedFallback: true,
       fallbackReason: 'ai_generation_failed',
-      answer: cfg.fallbackMessage,
+      answer: buildUnavailableKnowledgeAnswer(cfg.fallbackMessage),
       modelUsed: null
     };
   }
@@ -1072,7 +1245,7 @@ ${combinedKb || '(No business knowledge base items uploaded yet — answer gener
     return {
       usedFallback: true,
       fallbackReason,
-      answer: cfg.fallbackMessage,
+      answer: buildUnavailableKnowledgeAnswer(cfg.fallbackMessage),
       modelUsed: result?.provider && result.provider !== 'none' && result?.model
         ? `${result.provider}:${result.model}`
         : null
@@ -1091,7 +1264,7 @@ ${combinedKb || '(No business knowledge base items uploaded yet — answer gener
     return {
       usedFallback: true,
       fallbackReason: 'model_requested_handoff',
-      answer: cfg.fallbackMessage,
+      answer: buildUnavailableKnowledgeAnswer(cfg.fallbackMessage),
       modelUsed: `${result.provider}:${result.model}`
     };
   }
@@ -1105,7 +1278,9 @@ ${combinedKb || '(No business knowledge base items uploaded yet — answer gener
     provider: result.provider || null,
     model: result.model || null
   });
-  const menuItems = isCourseQuestion(userQuestion) ? getCourseMenuItems(retrievedChunks) : [];
+  const menuItems = !options?.preferAiAnswer && isCourseQuestion(userQuestion)
+    ? getCourseMenuItems(retrievedChunks)
+    : [];
   return {
     usedFallback: false,
     answer: result.reply,
@@ -1149,77 +1324,222 @@ function getTelegramInlineRows(markupInput) {
   return [];
 }
 
-function buildTelegramMainMenuMarkup(...markupInputs) {
-  const rows = [];
-  const seen = new Set();
-  for (const input of markupInputs) {
-    for (const row of getTelegramInlineRows(input)) {
-      const cleanRow = row.filter((button) => {
-        const key = button.callback_data || button.url || button.text;
-        if (!key || seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-      if (cleanRow.length > 0) rows.push(cleanRow);
-    }
-  }
+const TELEGRAM_MAIN_MENU_ROWS = [
+  [
+    { text: '📚 Course Details', callback_data: 'menu:course_details' },
+    { text: '💰 Fees', callback_data: 'menu:fees_payment' }
+  ],
+  [
+    { text: '💻 Online Classes', callback_data: 'menu:online_classes' },
+    { text: '🕒 Class Timings', callback_data: 'menu:class_timings' }
+  ],
+  [
+    { text: '🏢 About Company', callback_data: 'menu:about_company' },
+    { text: '👤 Talk to Human', callback_data: 'cmd_human' }
+  ],
+  [
+    { text: '🌐 Explore All Courses', url: VIRAJETECH_PORTAL_URL },
+    { text: '🏠 Main Menu', callback_data: 'cmd_menu' }
+  ]
+];
 
-  if (!seen.has('menu:courses')) {
-    rows.push([{ text: 'Browse courses', callback_data: 'menu:courses' }]);
-  }
-  if (!seen.has('cmd_human')) {
-    rows.push([{ text: 'Talk to a human', callback_data: 'cmd_human' }]);
-  }
-  return { inline_keyboard: rows };
+function buildTelegramMainMenuMarkup(..._markupInputs) {
+  return {
+    inline_keyboard: TELEGRAM_MAIN_MENU_ROWS.map((row) => row.map((btn) => ({ ...btn })))
+  };
+}
+
+function buildTelegramPersistentMenuMarkup() {
+  return buildTelegramMainMenuMarkup();
 }
 
 function addTelegramConversationNavigation(markupInput) {
-  const rows = getTelegramInlineRows(markupInput);
-  rows.push([
-    { text: 'Back to Main Menu', callback_data: 'menu:main' },
-    { text: 'Talk to a Human', callback_data: 'cmd_human' }
-  ]);
-  return { inline_keyboard: rows };
-}
-
-async function getTelegramMainMenuMarkup(botChannelId, workspaceId, configuredMarkup = null) {
-  let knowledgeMarkup = null;
-  try {
-    const result = await retrieveMessagingKnowledge({
-      query: 'What courses and course topics are available?',
-      integration: 'telegram',
-      workspaceId,
-      channelId: botChannelId || null
-    });
-    const items = getCourseMenuItems(result.chunks || []);
-    knowledgeMarkup = {
-      inline_keyboard: items.map((item) => [{ text: item.title, callback_data: item.id }])
-    };
-  } catch (err) {
-    logger.warn('telegram_menu_knowledge_retrieval_failed', {
-      workspaceId,
-      botChannelId: botChannelId || null,
-      error: err.message
-    });
+  const existing = buildTelegramReplyMarkup(markupInput);
+  if (existing?.inline_keyboard && existing.inline_keyboard.length > 0) {
+    return existing;
   }
-
-  return buildTelegramMainMenuMarkup(configuredMarkup, knowledgeMarkup);
+  return {
+    inline_keyboard: [[
+      { text: '🏠 Main Menu', callback_data: 'cmd_menu' },
+      { text: '👤 Talk to Human', callback_data: 'cmd_human' }
+    ]]
+  };
 }
 
-function mapTelegramCallbackText(data) {
-  if (data === 'course_topic:counsellor') return '/human';
-  const selectedTopic = getCourseTopicQuery(data);
+async function getTelegramMainMenuMarkup(_botChannelId, _workspaceId, _configuredMarkup = null) {
+  return buildTelegramMainMenuMarkup();
+}
+
+async function dismissLegacyReplyKeyboardIfNeeded({
+  chatId,
+  botToken,
+  effectiveBotKey,
+  participantId,
+  wsId,
+  cfg,
+  simulate = false,
+  isStartCmd = false,
+  hasPriorOutbound = false
+}) {
+  if (!chatId || simulate) return false;
+  const latestKeyboardEvent = await queryOne(
+    `SELECT reply_markup_json
+     FROM telegram_messages
+     WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3
+       AND telegram_user_id IS NOT DISTINCT FROM $4
+       AND direction = 'outbound'
+       AND reply_markup_json IS NOT NULL
+       AND (
+         jsonb_exists(reply_markup_json, 'keyboard')
+         OR jsonb_exists(reply_markup_json, 'remove_keyboard')
+       )
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [wsId, String(chatId), effectiveBotKey, participantId]
+  ).catch(() => null);
+  const parsed = parseJsonField(latestKeyboardEvent?.reply_markup_json, null);
+  if (parsed?.remove_keyboard) return false;
+  const hadRecordedReplyKeyboard = Boolean(parsed?.keyboard);
+  const returningUserMissingRemoval = !latestKeyboardEvent && isStartCmd && hasPriorOutbound;
+  if (!hadRecordedReplyKeyboard && !returningUserMissingRemoval) return false;
+
+  await sendTelegramMessage(chatId, 'Updating menu...', botToken, {
+    botChannelId: effectiveBotKey,
+    telegramUserId: participantId,
+    replyMarkup: { remove_keyboard: true },
+    senderName: cfg?.botName,
+    simulate,
+    workspaceId: wsId
+  }).catch(() => {});
+  return true;
+}
+
+const MENU_TEXT_TO_TOPIC = {
+  'course details': 'menu:course_details',
+  'courses': 'menu:course_details',
+  'back to courses': 'menu:course_details',
+  'fees': 'menu:fees_payment',
+  'fees & payment': 'menu:fees_payment',
+  'fees and payment': 'menu:fees_payment',
+  'online classes': 'menu:online_classes',
+  'online class': 'menu:online_classes',
+  'class timings': 'menu:class_timings',
+  'class timing': 'menu:class_timings',
+  'timings': 'menu:class_timings',
+  'about company': 'menu:about_company',
+  'company info': 'menu:about_company',
+  'about us': 'menu:about_company',
+  'about virajetech': 'menu:about_company',
+  'explore all courses': 'menu:explore_all',
+  '🌐 explore all courses': 'menu:explore_all',
+  'help & support': 'menu:help_support',
+  'help and support': 'menu:help_support'
+};
+
+const CALLBACK_ALIASES = {
+  'course_details': 'menu:course_details',
+  'back_to_courses': 'menu:course_details',
+  'fees': 'menu:fees_payment',
+  'fees_payment': 'menu:fees_payment',
+  'online_classes': 'menu:online_classes',
+  'class_timings': 'menu:class_timings',
+  'about_company': 'menu:about_company',
+  'explore_all': 'menu:explore_all',
+  'help_support': 'menu:help_support',
+  'human': 'cmd_human',
+  'start': 'cmd_start',
+  'menu': 'cmd_menu',
+  'main_menu': 'cmd_menu',
+  'back_to_main': 'cmd_menu',
+  'help': 'cmd_help'
+};
+
+function mapTelegramCallbackText(data, buttonLabel = null) {
+  const raw = String(data || '').trim();
+  if (/^(course_src|course_pdf):[0-9a-f-]{36}$/i.test(raw)) {
+    return raw;
+  }
+  const normalized = CALLBACK_ALIASES[raw.toLowerCase()] || raw;
+  if (normalized === 'course_topic:counsellor') return '/human';
+  const selectedTopic = getCourseTopicQuery(normalized);
   if (selectedTopic) return selectedTopic;
-  if (data === 'menu:main' || data === 'cmd_start') return '/start';
-  if (data === 'menu:courses' || data === 'menu:topics') return 'What courses do you offer?';
-  if (data === 'cmd_human') return '/human';
-  if (data === 'cmd_help') return '/help';
-  if (data.startsWith('cmd_')) return `/${data.slice(4)}`;
-  return data;
+  if (normalized === 'cmd_start') return '/start';
+  if (normalized === 'menu:main' || normalized === 'cmd_menu') return '/menu';
+  if (normalized === 'menu:explore_all') return '🌐 Explore All Courses';
+  if (normalized === 'menu:courses' || normalized === 'menu:topics') return 'Course Details';
+  if (TELEGRAM_TOPIC_DEFINITIONS[normalized]) {
+    return TELEGRAM_TOPIC_DEFINITIONS[normalized].promptQuery;
+  }
+  if (normalized === 'cmd_human') return '/human';
+  if (normalized === 'cmd_help') return '/help';
+  if (normalized.startsWith('cmd_')) return `/${normalized.slice(4)}`;
+
+  const labelMenu = buttonLabel ? mapTelegramMenuText(buttonLabel) : null;
+  if (labelMenu) return labelMenu;
+  const textMenu = mapTelegramMenuText(normalized);
+  if (textMenu) return textMenu;
+  if (buttonLabel && String(buttonLabel).trim()) return String(buttonLabel).trim();
+  if (/^[a-z0-9]+([_-][a-z0-9]+)+$/i.test(normalized)) {
+    return normalized.replace(/[_-]+/g, ' ');
+  }
+  return normalized;
+}
+
+function stripLeadingMenuEmoji(text) {
+  return String(text || '').trim().toLocaleLowerCase().replace(/^[^\p{L}\p{N}/]+/gu, '').trim();
+}
+
+function mapTelegramMenuText(text) {
+  const raw = String(text || '').trim().toLocaleLowerCase();
+  const clean = stripLeadingMenuEmoji(raw);
+  if (clean === 'talk to human' || clean === 'talk to a human') return '/human';
+  if (clean === 'main menu' || clean === 'back to main menu') return '/menu';
+  if (clean === 'help') return '/help';
+  if (clean === 'course details' || clean === 'back to courses') return 'Course Details';
+  if (clean === 'explore all courses') return '🌐 Explore All Courses';
+  const topicId = MENU_TEXT_TO_TOPIC[raw] || MENU_TEXT_TO_TOPIC[clean];
+  if (topicId && TELEGRAM_TOPIC_DEFINITIONS[topicId]) {
+    return TELEGRAM_TOPIC_DEFINITIONS[topicId].promptQuery;
+  }
+  return null;
+}
+
+function resolveTelegramMenuTopicId({ callbackData = null, text = '', buttonLabel = null } = {}) {
+  const rawCb = String(callbackData || '').trim();
+  const normCb = CALLBACK_ALIASES[rawCb.toLowerCase()] || rawCb;
+  if (normCb === 'menu:explore_all' || TELEGRAM_TOPIC_DEFINITIONS[normCb]) return normCb;
+
+  const cleanLabel = stripLeadingMenuEmoji(buttonLabel);
+  if (MENU_TEXT_TO_TOPIC[cleanLabel]) return MENU_TEXT_TO_TOPIC[cleanLabel];
+
+  const cleanText = stripLeadingMenuEmoji(text);
+  if (MENU_TEXT_TO_TOPIC[cleanText]) return MENU_TEXT_TO_TOPIC[cleanText];
+  return null;
+}
+
+function findInlineButtonLabel(replyMarkup, callbackData) {
+  const rows = replyMarkup?.inline_keyboard;
+  if (!Array.isArray(rows) || !callbackData) return null;
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    for (const btn of row) {
+      if (btn && btn.callback_data === callbackData && btn.text) {
+        return String(btn.text).trim();
+      }
+    }
+  }
+  return null;
 }
 
 async function acknowledgeTelegramCallback(token, callbackQuery, updateId = null) {
-  if (!token || !callbackQuery?.id) return;
+  if (!callbackQuery?.id) return;
+  if (!token) {
+    logger.warn('telegram_callback_ack_failed', {
+      updateId: updateId || null,
+      error: 'Bot token is unavailable'
+    });
+    return;
+  }
   try {
     const response = await fetch(`${TG_API_BASE}/bot${token}/answerCallbackQuery`, {
       method: 'POST',
@@ -1241,11 +1561,17 @@ async function acknowledgeTelegramCallback(token, callbackQuery, updateId = null
   }
 }
 
-async function handleIncomingTelegramMessage({ chatId, botChannelId = '', username, firstName, lastName, telegramUserId = null, text, messageId, source = 'bot_direct', workspaceId = null }) {
+async function handleIncomingTelegramMessage({ chatId, botChannelId = '', username, firstName, lastName, telegramUserId = null, text, messageId, source = 'bot_direct', workspaceId = null, callbackData = null, buttonLabel = null, deliveryTracker = null }) {
   if (!chatId || !text) {
     logger.info('telegram_inbound_ignored', { reason: 'missing_chat_or_text', botChannelId: botChannelId || null });
     return null;
   }
+
+  const sendTrackedReply = async (targetChatId, replyText, token, opts = {}) => {
+    const out = await sendTelegramMessage(targetChatId, replyText, token, opts);
+    if (deliveryTracker) deliveryTracker.replySent = true;
+    return out;
+  };
 
   const botKey = botChannelId ? String(botChannelId) : '';
   const wsId = getCurrentWorkspaceId(workspaceId);
@@ -1303,6 +1629,16 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     );
   }
 
+  const priorOutbound = await queryOne(
+    `SELECT id FROM telegram_messages
+     WHERE workspace_id = $1 AND chat_id = $2 AND COALESCE(bot_channel_id, '') = $3
+       AND telegram_user_id IS NOT DISTINCT FROM $4
+       AND direction = 'outbound'
+     LIMIT 1`,
+    [wsId, String(chatId), effectiveBotKey, participantId]
+  );
+  const shouldShowWelcomeBanner = isNewLead || !priorOutbound;
+
   const insertMsg = await execute(
     `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, telegram_user_id, direction, sender_name, message_text, status)
      VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,'received')
@@ -1339,9 +1675,23 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
   }
 
   const trimmed = String(text).trim();
+  const topicId = resolveTelegramMenuTopicId({ callbackData, text: trimmed, buttonLabel });
+  const mappedText = mapTelegramMenuText(trimmed) || trimmed;
 
-  if (trimmed.startsWith('/')) {
-    const cmdToken = trimmed.split(/\s+/)[0].split('@')[0].slice(1).toLowerCase();
+  await dismissLegacyReplyKeyboardIfNeeded({
+    chatId,
+    botToken,
+    effectiveBotKey,
+    participantId,
+    wsId,
+    cfg,
+    simulate: source === 'simulator',
+    isStartCmd: /^\/(start|menu)\b/i.test(mappedText),
+    hasPriorOutbound: Boolean(priorOutbound)
+  });
+
+  if (mappedText.startsWith('/')) {
+    const cmdToken = mappedText.split(/\s+/)[0].split('@')[0].slice(1).toLowerCase();
     const cmdRow = await queryOne(
       `SELECT * FROM telegram_commands
        WHERE workspace_id = $1 AND LOWER(command) = $2 AND is_active = 1 AND (bot_channel_id = $3 OR COALESCE(bot_channel_id, '') = '')
@@ -1350,18 +1700,19 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
       [wsId, cmdToken, effectiveBotKey]
     );
 
-    if (cmdToken === 'start') {
+    if (cmdToken === 'start' || cmdToken === 'menu') {
       await execute('UPDATE telegram_leads SET bot_paused = 0 WHERE id = $1', [lead.id]);
-      const welcomeText = await renderCommandResponse(
-        cfg.welcomeMessage || cmdRow?.response_text || 'Hi there! Welcome to our Telegram assistant.',
+      const baseWelcome = await renderCommandResponse(
+        resolveWelcomeBannerText(cfg.welcomeMessage),
         fullName,
         effectiveBotKey,
         wsId
       );
-      const responseText = `${welcomeText}\n\nChoose an option below or type any question.`;
-      const configuredMarkup = cmdRow ? parseJsonField(cmdRow.reply_markup_json, null) : null;
-      const replyMarkup = await getTelegramMainMenuMarkup(effectiveBotKey, wsId, configuredMarkup);
-      await sendTelegramMessage(chatId, responseText, botToken, {
+      const responseText = cmdToken === 'menu'
+        ? 'Please select an option below to get started.'
+        : baseWelcome;
+      const replyMarkup = buildTelegramMainMenuMarkup();
+      await sendTrackedReply(chatId, responseText, botToken, {
         botChannelId: effectiveBotKey,
         telegramUserId: participantId,
         replyMarkup,
@@ -1370,25 +1721,60 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
         workspaceId: wsId
       });
       await logAutomationExecution({
-        workspace_id: wsId,
-        rule_name: `${cfg.botName} /start`,
+        workspaceId: wsId,
+        ruleName: `${cfg.botName} /${cmdToken}`,
         platform: 'telegram',
-        trigger_type: 'telegram_command',
-        input_content: trimmed,
-        author_name: fullName,
-        output_content: responseText,
-        action_taken: 'start_menu',
+        triggerType: 'telegram_command',
+        inputContent: trimmed,
+        authorName: fullName,
+        outputContent: responseText,
+        actionTaken: 'start_menu',
         status: 'success'
       });
-      return { type: 'start_menu', command: 'start', reply: responseText, leadId: lead.id };
+      return { type: 'start_menu', command: cmdToken, reply: responseText, leadId: lead.id };
+    }
+
+    if (cmdToken === 'help') {
+      await execute('UPDATE telegram_leads SET bot_paused = 0 WHERE id = $1', [lead.id]);
+      const rawHelpText = String(cmdRow?.response_text || '');
+      const isGenericDefaultHelp = !rawHelpText
+        || rawHelpText.startsWith('Available commands:\n/start - Welcome message')
+        || rawHelpText.startsWith('Here is what I can help with:\n• Answer questions using our knowledge base')
+        || rawHelpText.startsWith('Here is what I can help you with using the service menu below:');
+      const customHelp = !isGenericDefaultHelp
+        ? await renderCommandResponse(rawHelpText, fullName, effectiveBotKey, wsId)
+        : null;
+      const helpText = customHelp || `Hi ${fullName}! Use any button below (Course Details, Fees, Online Classes, Class Timings, About Company, Talk to Human, Explore All Courses, or Main Menu), or type any question directly.`;
+      const replyMarkup = buildTelegramMainMenuMarkup();
+      await sendTrackedReply(chatId, helpText, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup,
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await logAutomationExecution({
+        workspaceId: wsId,
+        ruleName: `${cfg.botName} /help`,
+        platform: 'telegram',
+        triggerType: 'telegram_command',
+        inputContent: trimmed,
+        authorName: fullName,
+        outputContent: helpText,
+        actionTaken: 'command_reply',
+        status: 'success'
+      });
+      return { type: 'command', command: 'help', reply: helpText, leadId: lead.id };
     }
 
     if (cmdToken === 'human') {
       const escalationReply = await getHumanEscalationMessage(fullName, effectiveBotKey, wsId);
       await execute("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = NOW() WHERE id = $1", [lead.id]);
-      await sendTelegramMessage(chatId, escalationReply, botToken, {
+      await sendTrackedReply(chatId, escalationReply, botToken, {
         botChannelId: effectiveBotKey,
         telegramUserId: participantId,
+        replyMarkup: { inline_keyboard: [[{ text: '🏠 Main Menu', callback_data: 'cmd_menu' }]] },
         senderName: `${cfg.botName} (Handoff)`,
         simulate: source === 'simulator',
         workspaceId: wsId
@@ -1411,30 +1797,38 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     if (cmdRow) {
       const responseText = await renderCommandResponse(cmdRow.response_text, fullName, effectiveBotKey, wsId);
       const parsedMarkup = parseJsonField(cmdRow.reply_markup_json, null);
-      await sendTelegramMessage(chatId, responseText, botToken, {
+      const replyMarkup = cfg.autoWelcomeMenu
+        ? addTelegramConversationNavigation(parsedMarkup)
+        : parsedMarkup;
+      await sendTrackedReply(chatId, responseText, botToken, {
         botChannelId: effectiveBotKey,
         telegramUserId: participantId,
-        replyMarkup: parsedMarkup,
+        replyMarkup,
         senderName: cfg.botName,
         simulate: source === 'simulator',
         workspaceId: wsId
       });
       await logAutomationExecution({
-        workspace_id: wsId,
-        rule_name: `${cfg.botName} /${cmdRow.command}`,
+        workspaceId: wsId,
+        ruleName: `${cfg.botName} /${cmdRow.command}`,
         platform: 'telegram',
-        trigger_type: 'telegram_command',
-        input_content: trimmed,
-        author_name: fullName,
-        output_content: responseText,
-        action_taken: 'command_reply',
+        triggerType: 'telegram_command',
+        inputContent: trimmed,
+        authorName: fullName,
+        outputContent: responseText,
+        actionTaken: 'command_reply',
         status: 'success'
       });
       return { type: 'command', command: cmdRow.command, reply: responseText, leadId: lead.id };
     }
   }
 
-  if (!cfg.autoReplyEnabled || lead.bot_paused === 1) {
+  const coursePdfMatch = String(callbackData || trimmed).trim().match(/^course_pdf:([0-9a-f-]{36})$/i);
+  const courseSrcMatch = String(callbackData || trimmed).trim().match(/^course_src:([0-9a-f-]{36})$/i);
+  const isInlineButton = source === 'inline_button';
+  const isGreeting = !topicId && !coursePdfMatch && !courseSrcMatch && /^(hi+|hello+|hey+|good morning|good afternoon|good evening|howdy|namaste|menu|options|start over)(\s+(there|bot|team|assistant))?[!. ,]*$/i.test(mappedText);
+  const isMenuAction = isInlineButton || Boolean(topicId) || isGreeting || Boolean(coursePdfMatch) || Boolean(courseSrcMatch);
+  if (!cfg.autoReplyEnabled || (lead.bot_paused === 1 && !isMenuAction)) {
     logger.info('telegram_inbound_ignored', {
       reason: lead.bot_paused === 1 ? 'bot_paused' : 'auto_reply_disabled',
       botChannelId: effectiveBotKey,
@@ -1443,13 +1837,17 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     });
     return { status: lead.bot_paused === 1 ? 'bot_paused_human_handoff' : 'received_no_autoreply', leadId: lead.id };
   }
+  if (lead.bot_paused === 1 && isMenuAction) {
+    await execute("UPDATE telegram_leads SET bot_paused = 0, updated_at = NOW() WHERE id = $1", [lead.id]);
+  }
 
-  if (await isHumanEscalationRequested(text, effectiveBotKey, wsId)) {
+  if (!topicId && !coursePdfMatch && !courseSrcMatch && await isHumanEscalationRequested(mappedText, effectiveBotKey, wsId)) {
     const escalationReply = await getHumanEscalationMessage(fullName, effectiveBotKey, wsId);
     await execute("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = NOW() WHERE id = $1", [lead.id]);
-    await sendTelegramMessage(chatId, escalationReply, botToken, {
+    await sendTrackedReply(chatId, escalationReply, botToken, {
       botChannelId: effectiveBotKey,
       telegramUserId: participantId,
+      replyMarkup: { inline_keyboard: [[{ text: '🏠 Main Menu', callback_data: 'cmd_menu' }]] },
       senderName: `${cfg.botName} (Handoff)`,
       simulate: source === 'simulator',
       workspaceId: wsId
@@ -1458,7 +1856,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     await logActivity('telegram', 'telegram_escalation', 'success', `[${cfg.botName}] Escalated Telegram chat ${chatId} (${fullName}) to human contact`, wsId);
     await createNotification(
       `Telegram Human Handoff (${cfg.botName}): ${fullName}`,
-      `User asked: "${text.slice(0, 80)}"`,
+      `User asked: "${trimmed.slice(0, 80)}"`,
       'telegram',
       'warning',
       'telegram',
@@ -1469,12 +1867,424 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     return { type: 'escalated', reply: escalationReply, leadId: lead.id, leadStatus: 'escalated' };
   }
 
-  const aiResult = await answerTelegramWithAi(text, fullName, chatId, effectiveBotKey, wsId, participantId);
+  if (isGreeting) {
+    const isMenuShortcut = /^(menu|options|start over)$/i.test(mappedText);
+    const greetingText = !isMenuShortcut && shouldShowWelcomeBanner
+      ? await renderCommandResponse(resolveWelcomeBannerText(cfg.welcomeMessage), fullName, effectiveBotKey, wsId)
+      : isMenuShortcut
+        ? 'Please select an option below to get started.'
+        : `Hi ${fullName}! How can I help you today? Feel free to choose an option below or type your question.`;
+    const menuMarkup = isMenuShortcut || shouldShowWelcomeBanner
+      ? buildTelegramMainMenuMarkup()
+      : addTelegramConversationNavigation(null);
+    await sendTrackedReply(chatId, greetingText, botToken, {
+      botChannelId: effectiveBotKey,
+      telegramUserId: participantId,
+      replyMarkup: menuMarkup,
+      senderName: cfg.botName,
+      simulate: source === 'simulator',
+      workspaceId: wsId
+    });
+    await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+    await logAutomationExecution({
+      workspaceId: wsId,
+      ruleName: `${cfg.botName} Welcome Menu`,
+      platform: 'telegram',
+      triggerType: 'telegram_dm',
+      inputContent: text,
+      authorName: fullName,
+      outputContent: greetingText,
+      actionTaken: 'welcome_menu',
+      status: 'success'
+    });
+    return { type: 'welcome_menu', reply: greetingText, leadId: lead.id };
+  }
 
-  await sendTelegramMessage(chatId, aiResult.answer, botToken, {
+  // Explore All Courses URL card
+  if (topicId === 'menu:explore_all') {
+    const portalMsg = 'Browse our full course catalog and program details on the VirajeTech portal:';
+    const portalMarkup = {
+      inline_keyboard: [
+        [{ text: 'Explore All Courses', url: VIRAJETECH_PORTAL_URL }],
+        [{ text: '🏠 Main Menu', callback_data: 'cmd_menu' }]
+      ]
+    };
+    await sendTrackedReply(chatId, portalMsg, botToken, {
+      botChannelId: effectiveBotKey,
+      telegramUserId: participantId,
+      replyMarkup: portalMarkup,
+      senderName: cfg.botName,
+      simulate: source === 'simulator',
+      workspaceId: wsId
+    });
+    await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+    return { type: 'explore_all', reply: portalMsg, leadId: lead.id };
+  }
+
+  // Course PDF direct delivery callback
+  if (coursePdfMatch) {
+    const sourceId = coursePdfMatch[1];
+    const course = typeof messagingKnowledge.getKnowledgeCourseById === 'function'
+      ? await messagingKnowledge.getKnowledgeCourseById({ workspaceId: wsId, sourceId })
+      : null;
+    const navMarkup = {
+      inline_keyboard: [[
+        { text: '⬅️ Back to Courses', callback_data: 'menu:course_details' },
+        { text: '🏠 Main Menu', callback_data: 'cmd_menu' }
+      ]]
+    };
+
+    if (!course || !course.pdfAvailable) {
+      const errReply = 'Sorry, the brochure PDF for this course is currently unavailable. Please choose another course or contact our admissions team.';
+      await sendTelegramMessage(chatId, errReply, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: navMarkup,
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      return { type: 'course_pdf_unavailable', sourceId, reply: errReply, leadId: lead.id };
+    }
+
+    const { pdfAccess } = course;
+    const isSimulated = source === 'simulator' || !botToken || /^(sim_|test_)/i.test(String(chatId));
+    if (isSimulated) {
+      const simDocId = `tg_doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      await execute(
+        `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json, telegram_user_id)
+         VALUES ($1,$2,$3,$4,'outbound',$5,$6,'simulated',0,'document',$7::jsonb,$8)`,
+        [simDocId, wsId, String(chatId), effectiveBotKey, cfg.botName, `${course.title} (${pdfAccess.fileName})`, JSON.stringify(navMarkup), participantId]
+      );
+      return { type: 'course_pdf_sent', sourceId, fileName: pdfAccess.fileName, simulated: true, leadId: lead.id };
+    }
+
+    let docResData = null;
+    if (pdfAccess.driver === 'local' && pdfAccess.filePath) {
+      const buffer = fs.readFileSync(pdfAccess.filePath);
+      const blob = new Blob([buffer], { type: 'application/pdf' });
+      const formData = new FormData();
+      formData.append('chat_id', String(chatId));
+      formData.append('document', blob, pdfAccess.fileName);
+      formData.append('caption', `📄 ${course.title} — Official Course Brochure`);
+      formData.append('reply_markup', JSON.stringify(navMarkup));
+      const docRes = await fetch(`${TG_API_BASE}/bot${botToken}/sendDocument`, { method: 'POST', body: formData });
+      docResData = await docRes.json().catch(() => ({}));
+      if (!docRes.ok || !docResData.ok) {
+        logger.error('telegram_document_send_failed', {
+          botChannelId: effectiveBotKey || null,
+          sourceId,
+          statusCode: docRes.status,
+          error: docResData.description || `HTTP ${docRes.status}`
+        });
+        const politeErr = 'Unable to send this course brochure right now. Please try again or contact our admissions team.';
+        await sendTelegramMessage(chatId, politeErr, botToken, {
+          botChannelId: effectiveBotKey,
+          telegramUserId: participantId,
+          replyMarkup: navMarkup,
+          senderName: cfg.botName,
+          workspaceId: wsId
+        });
+        return { type: 'course_pdf_failed', sourceId, reply: politeErr, leadId: lead.id };
+      }
+    } else if (pdfAccess.signedUrl) {
+      const docRes = await fetch(`${TG_API_BASE}/bot${botToken}/sendDocument`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: String(chatId),
+          document: pdfAccess.signedUrl,
+          caption: `📄 ${course.title} — Official Course Brochure`,
+          reply_markup: navMarkup
+        })
+      });
+      docResData = await docRes.json().catch(() => ({}));
+      if (!docRes.ok || !docResData.ok) {
+        throw new Error(docResData.description || `Telegram sendDocument failed (HTTP ${docRes.status})`);
+      }
+    }
+
+    const docMsgId = String(docResData?.result?.message_id || `tg_doc_${Date.now()}`);
+    if (deliveryTracker) deliveryTracker.replySent = true;
+    await execute(
+      `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, reply_markup_json, telegram_user_id)
+       VALUES ($1,$2,$3,$4,'outbound',$5,$6,'delivered',0,'document',$7::jsonb,$8)
+       ON CONFLICT (id) DO NOTHING`,
+      [docMsgId, wsId, String(chatId), effectiveBotKey, cfg.botName, `${course.title} (${pdfAccess.fileName})`, JSON.stringify(navMarkup), participantId]
+    ).catch(() => {});
+    logger.info('telegram_document_sent', {
+      botChannelId: effectiveBotKey || null,
+      workspaceId: wsId,
+      chatId: String(chatId),
+      sourceId,
+      fileName: pdfAccess.fileName,
+      messageId: docMsgId
+    });
+    return { type: 'course_pdf_sent', sourceId, fileName: pdfAccess.fileName, messageId: docMsgId, leadId: lead.id };
+  }
+
+  // Dynamic Course Details menu
+  if (topicId === 'menu:course_details' && typeof messagingKnowledge.listKnowledgeCourses === 'function') {
+    const courses = await messagingKnowledge.listKnowledgeCourses({
+      workspaceId: wsId,
+      channelId: effectiveBotKey || null,
+      integration: 'telegram'
+    });
+    if (courses.length > 0) {
+      const rows = [];
+      for (const course of courses) {
+        rows.push([{ text: `📘 ${course.shortButtonTitle || course.title}`, callback_data: `course_src:${course.sourceId}` }]);
+      }
+      rows.push([
+        { text: '⬅️ Back to Main Menu', callback_data: 'cmd_menu' }
+      ]);
+      const menuText = 'Please select a course to view its details.';
+      await sendTrackedReply(chatId, menuText, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: { inline_keyboard: rows },
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+      return { type: 'course_menu', coursesCount: courses.length, reply: menuText, leadId: lead.id };
+    }
+  }
+
+  // Individual Course Selection (via inline callback course_src:<uuid> or exact course name text)
+  let matchedCourseId = courseSrcMatch ? courseSrcMatch[1] : null;
+  if (!matchedCourseId && !topicId && typeof messagingKnowledge.listKnowledgeCourses === 'function') {
+    const cleanInput = mappedText.toLowerCase();
+    const allCourses = await messagingKnowledge.listKnowledgeCourses({
+      workspaceId: wsId,
+      channelId: effectiveBotKey || null,
+      integration: 'telegram'
+    });
+    const exactMatch = allCourses.find((c) => {
+      const titleLower = c.title.toLowerCase();
+      return cleanInput === titleLower
+        || (c.shortButtonTitle && cleanInput === c.shortButtonTitle.toLowerCase());
+    });
+    if (exactMatch) matchedCourseId = exactMatch.sourceId;
+  }
+
+  if (matchedCourseId && typeof messagingKnowledge.getKnowledgeCourseById === 'function') {
+    const course = await messagingKnowledge.getKnowledgeCourseById({
+      workspaceId: wsId,
+      sourceId: matchedCourseId
+    });
+    if (course) {
+      const lines = [
+        `<b>${course.title}</b>`,
+        '',
+        `<b>Overview</b>\n${course.overview}`
+      ];
+      if (Array.isArray(course.topics) && course.topics.length > 0) {
+        lines.push('', '<b>Key Topics Covered</b>', ...course.topics.map((t) => `• ${t}`));
+      }
+      if (Array.isArray(course.outcomes) && course.outcomes.length > 0) {
+        lines.push('', '<b>What You Will Gain</b>', ...course.outcomes.map((o) => `• ${o}`));
+      }
+      if (!course.pdfAvailable) {
+        lines.push('', 'Note: Course PDF brochure is temporarily unavailable. Contact admissions for a copy.');
+      }
+
+      const inlineRows = [];
+      if (course.pdfAvailable) {
+        inlineRows.push([{ text: '📄 Download Course PDF', callback_data: `course_pdf:${course.sourceId}` }]);
+      }
+      inlineRows.push([
+        { text: '⬅️ Back to Courses', callback_data: 'menu:course_details' },
+        { text: '🏠 Main Menu', callback_data: 'cmd_menu' }
+      ]);
+
+      const courseReply = lines.join('\n');
+      await sendTrackedReply(chatId, courseReply, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: { inline_keyboard: inlineRows },
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+      return { type: 'course_details', sourceId: course.sourceId, title: course.title, pdfAvailable: course.pdfAvailable, reply: courseReply, leadId: lead.id };
+    }
+  }
+
+  // Fees handler — use verified tuition fees only if documented, otherwise exact admissions referral
+  if (topicId === 'menu:fees_payment') {
+    const feeSearch = await messagingKnowledge.retrieveTopicKnowledge({
+      topicId: 'menu:fees_payment',
+      query: mappedText,
+      integration: 'telegram',
+      workspaceId: wsId,
+      channelId: effectiveBotKey || null,
+      limit: 10
+    }).catch(() => ({ chunks: [] }));
+    const hasExplicitFees = typeof messagingKnowledge.hasExplicitFeeAmounts === 'function'
+      ? messagingKnowledge.hasExplicitFeeAmounts(feeSearch?.chunks || [])
+      : false;
+
+    if (!hasExplicitFees) {
+      const contacts = typeof messagingKnowledge.extractVerifiedContactDetails === 'function'
+        ? await messagingKnowledge.extractVerifiedContactDetails({ workspaceId: wsId })
+        : {};
+      const lines = [
+        '<b>Course Fees & Payment</b>',
+        '',
+        'For course fee details, please connect with our admissions team. Our team will help you with the latest fee structure and available payment options.'
+      ];
+      if (contacts.phone || contacts.email) {
+        const contactParts = [
+          contacts.phone ? `Phone: ${contacts.phone}` : '',
+          contacts.email ? `Email: ${contacts.email}` : ''
+        ].filter(Boolean);
+        lines.push('', ...contactParts);
+      }
+      const feeText = lines.join('\n');
+      await sendTrackedReply(chatId, feeText, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: addTelegramConversationNavigation(null),
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+      return { type: 'fees_admissions', reply: feeText, leadId: lead.id };
+    }
+  }
+
+  // Class Timings handler — use verified schedules only, never invent clock timings
+  if (topicId === 'menu:class_timings') {
+    const timingSearch = await messagingKnowledge.retrieveTopicKnowledge({
+      topicId: 'menu:class_timings',
+      query: mappedText,
+      integration: 'telegram',
+      workspaceId: wsId,
+      channelId: effectiveBotKey || null,
+      limit: 10
+    }).catch(() => ({ chunks: [] }));
+    const hasTimings = typeof messagingKnowledge.hasExplicitClassTimings === 'function'
+      ? messagingKnowledge.hasExplicitClassTimings(timingSearch?.chunks || [])
+      : false;
+
+    if (!hasTimings) {
+      const contacts = typeof messagingKnowledge.extractVerifiedContactDetails === 'function'
+        ? await messagingKnowledge.extractVerifiedContactDetails({ workspaceId: wsId })
+        : {};
+      const lines = [
+        '<b>Class Timings & Batch Schedules</b>',
+        '',
+        'For the latest batch schedules and class timings, please contact our admissions team.'
+      ];
+      if (contacts.phone || contacts.email) {
+        const contactParts = [
+          contacts.phone ? `Phone: ${contacts.phone}` : '',
+          contacts.email ? `Email: ${contacts.email}` : ''
+        ].filter(Boolean);
+        lines.push('', ...contactParts);
+      }
+      const timingText = lines.join('\n');
+      await sendTrackedReply(chatId, timingText, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: addTelegramConversationNavigation(null),
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+      return { type: 'class_timings_admissions', reply: timingText, leadId: lead.id };
+    }
+  }
+
+  // About Company handler — prioritize dedicated PostgreSQL Knowledge Hub company/alumni documents
+  if (topicId === 'menu:about_company' && typeof messagingKnowledge.listCompanyKnowledgeSources === 'function') {
+    const companySources = await messagingKnowledge.listCompanyKnowledgeSources({
+      workspaceId: wsId,
+      channelId: effectiveBotKey || null,
+      integration: 'telegram'
+    });
+    if (companySources.length > 0) {
+      const contacts = typeof messagingKnowledge.extractVerifiedContactDetails === 'function'
+        ? await messagingKnowledge.extractVerifiedContactDetails({ workspaceId: wsId }).catch(() => ({}))
+        : {};
+      const verifiedWebsite = contacts?.website && /virajetech\.com/i.test(contacts.website)
+        ? 'http://www.virajetech.com/'
+        : (contacts?.website || 'http://www.virajetech.com/');
+      const verifiedEmail = contacts?.email || 'info@virajetech.com';
+      const verifiedPhone = contacts?.phone || '+91-8618501719';
+
+      const companyReply = [
+        '🏢 <b>About VirajeTech</b>',
+        '',
+        'VirajeTech is a global software development, IT training, and placement company focused on helping individuals build industry-ready technology skills.',
+        '',
+        '<b>What We Do</b>',
+        '• AI & Generative AI Training',
+        '• Cloud Computing (AWS, Azure & GCP)',
+        '• DevOps and MLOps',
+        '• Agentic AI and Automation',
+        '• Practical, project-based learning',
+        '',
+        '<b>Career Support</b>',
+        '• Resume preparation',
+        '• Mock interviews',
+        '• Mentorship',
+        '• Placement assistance and HR referrals',
+        '',
+        '<b>Contact Us</b>',
+        `🌐 Website: ${verifiedWebsite}`,
+        `📧 Email: ${verifiedEmail}`,
+        `📞 Phone: ${verifiedPhone}`
+      ].join('\n');
+
+      const aboutMarkup = {
+        inline_keyboard: [
+          [{ text: '🌐 Visit Our Website', url: 'http://www.virajetech.com/' }],
+          [{ text: '📚 Explore All Courses', url: VIRAJETECH_PORTAL_URL }],
+          [
+            { text: '🏠 Main Menu', callback_data: 'cmd_menu' },
+            { text: '👤 Talk to Human', callback_data: 'cmd_human' }
+          ]
+        ]
+      };
+
+      await sendTrackedReply(chatId, companyReply, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: aboutMarkup,
+        disableLinkPreview: true,
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]).catch(() => {});
+      return { type: 'about_company', reply: companyReply, leadId: lead.id };
+    }
+  }
+
+  const aiResult = await answerTelegramWithAi(mappedText, fullName, chatId, effectiveBotKey, wsId, participantId, {
+    topicId,
+    preferAiAnswer: true
+  });
+
+  let finalAnswer = aiResult.answer;
+  if (topicId === 'menu:online_classes' && aiResult.usedFallback) {
+    finalAnswer = [
+      '<b>Online Classes at VirajeTech</b>',
+      '',
+      'Our programs are delivered through 100% live instructor-led online training with hands-on labs, real-world capstone projects, guided mentor doubt-clearing, and career placement support.'
+    ].join('\n');
+  }
+
+  await sendTrackedReply(chatId, finalAnswer, botToken, {
     botChannelId: effectiveBotKey,
     telegramUserId: participantId,
-    replyMarkup: addTelegramConversationNavigation(aiResult.replyMarkup || null),
+    replyMarkup: addTelegramConversationNavigation(null),
     aiGenerated: !aiResult.usedFallback,
     modelUsed: aiResult.modelUsed,
     senderName: `${cfg.botName} (AI)`,
@@ -1482,56 +2292,64 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     workspaceId: wsId
   });
 
-  if (aiResult.usedFallback) {
-    await execute(
-      "UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = NOW() WHERE id = $1",
-      [lead.id]
-    );
-    await execute('UPDATE telegram_messages SET is_escalated = 1, escalated_reason = $1 WHERE id = $2', ['AI fallback response sent', rawMsgId]);
-    await logActivity('telegram', 'telegram_escalation', 'warning', `[${cfg.botName}] Escalated Telegram chat ${chatId} (${fullName}) after a safe AI fallback`, wsId);
-    await createNotification(
-      `Telegram Human Handoff (${cfg.botName}): ${fullName}`,
-      `The bot could not confidently answer: "${text.slice(0, 80)}"`,
-      'telegram',
-      'warning',
-      'telegram',
-      String(chatId),
-      null,
-      wsId
-    );
+  if (aiResult.usedFallback && topicId !== 'menu:online_classes') {
+    await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+    await logActivity('telegram', 'telegram_fallback', 'warning', `[${cfg.botName}] Provided unavailable fallback with menu for chat ${chatId} (${fullName})`, wsId);
   } else {
     await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
   }
 
   await logAutomationExecution({
-    workspace_id: wsId,
-    rule_name: `${cfg.botName} AI Auto-Reply`,
+    workspaceId: wsId,
+    ruleName: `${cfg.botName} AI Auto-Reply`,
     platform: 'telegram',
-    trigger_type: 'telegram_dm',
-    input_content: text,
-    author_name: fullName,
-    output_content: aiResult.answer,
-    action_taken: aiResult.usedFallback ? 'fallback_handoff' : 'ai_reply',
-    status: aiResult.usedFallback ? 'fallback' : 'success'
+    triggerType: isInlineButton ? 'telegram_callback' : 'telegram_dm',
+    inputContent: text,
+    authorName: fullName,
+    outputContent: finalAnswer,
+    actionTaken: aiResult.usedFallback && topicId !== 'menu:online_classes' ? 'fallback_offer_human' : 'ai_reply',
+    status: aiResult.usedFallback && topicId !== 'menu:online_classes' ? 'fallback' : 'success'
   });
 
   return {
-    type: aiResult.usedFallback ? 'human_handoff' : 'ai_answered',
-    reply: aiResult.answer,
+    type: aiResult.usedFallback && topicId !== 'menu:online_classes' ? 'human_handoff' : 'ai_answered',
+    reply: finalAnswer,
     modelUsed: aiResult.modelUsed,
     leadId: lead.id,
-    ...(aiResult.usedFallback ? { leadStatus: 'escalated' } : {})
+    usedFallback: Boolean(aiResult.usedFallback && topicId !== 'menu:online_classes'),
+    fallbackReason: aiResult.fallbackReason || null
   };
 }
 
 async function processTelegramUpdate(update, botChannelId = '', customToken = null, botUsernameOverride = null, workspaceId = null) {
   if (!update || typeof update !== 'object') return;
-  const resolved = !customToken && botChannelId
-    ? await resolveBotChannelRow({ botChannelId, workspaceId })
+  const resolved = !customToken
+    ? await resolveBotChannelRow({ botChannelId: botChannelId || null, workspaceId })
     : { bot: null };
+  const effectiveBotChannelId = botChannelId || (resolved.bot?.id ? String(resolved.bot.id) : '');
   const wsId = getCurrentWorkspaceId(workspaceId || resolved.bot?.workspace_id);
   const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   const botUsername = botUsernameOverride || resolved.bot?.username?.replace(/^@/, '') || (await getSetting('TELEGRAM_BOT_USERNAME', wsId));
+  const updateType = update.callback_query
+    ? 'callback_query'
+    : update.channel_post
+      ? 'channel_post'
+      : update.message
+        ? 'message'
+        : 'other';
+  const incomingChatId = update.callback_query?.message?.chat?.id
+    || update.message?.chat?.id
+    || update.channel_post?.chat?.id
+    || null;
+
+  logger.info('telegram_update_received', {
+    botChannelId: effectiveBotChannelId || null,
+    botUsername: botUsername || null,
+    workspaceId: wsId,
+    updateId: update.update_id || null,
+    updateType,
+    chatId: incomingChatId ? String(incomingChatId) : null
+  });
 
   if (update.callback_query) {
     const cq = update.callback_query;
@@ -1540,36 +2358,75 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
     if (callbackChatType && !['private', 'group', 'supergroup'].includes(callbackChatType)) {
       logger.info('telegram_update_ignored', {
         reason: 'unsupported_callback_chat_type',
-        botChannelId: botChannelId || null,
+        botChannelId: effectiveBotChannelId || null,
         chatType: callbackChatType,
         updateId: update.update_id || null
       });
       return { status: 'ignored_callback_chat_type' };
     }
     if (cq.from?.is_bot) {
-      logger.info('telegram_update_ignored', { reason: 'callback_from_bot', botChannelId: botChannelId || null });
+      logger.info('telegram_update_ignored', { reason: 'callback_from_bot', botChannelId: effectiveBotChannelId || null });
       return { status: 'ignored_bot_callback' };
     }
     const chatId = cq.message?.chat?.id;
     const dataStr = String(cq.data || '').trim();
     if (chatId && dataStr) {
-      const result = await handleIncomingTelegramMessage({
-        chatId,
-        botChannelId,
-        telegramUserId: callbackChatType === 'private' ? null : cq.from?.id,
-        username: cq.from?.username,
-        firstName: cq.from?.first_name,
-        lastName: cq.from?.last_name,
-        text: mapTelegramCallbackText(dataStr),
-        messageId: `cb_${update.update_id || cq.id}_${cq.id}`,
-        source: 'inline_button',
-        workspaceId: wsId
-      });
-      return { status: result?.status === 'duplicate_ignored' ? 'duplicate_ignored' : 'processed_callback' };
+      const buttonLabel = findInlineButtonLabel(cq.message?.reply_markup, dataStr);
+      const mappedQuery = mapTelegramCallbackText(dataStr, buttonLabel);
+      const deliveryTracker = { replySent: false };
+      try {
+        const result = await handleIncomingTelegramMessage({
+          chatId,
+          botChannelId: effectiveBotChannelId,
+          telegramUserId: callbackChatType === 'private' ? null : cq.from?.id,
+          username: cq.from?.username,
+          firstName: cq.from?.first_name,
+          lastName: cq.from?.last_name,
+          text: mappedQuery,
+          messageId: `cb_${cq.id}`,
+          source: 'inline_button',
+          workspaceId: wsId,
+          callbackData: dataStr,
+          buttonLabel,
+          deliveryTracker
+        });
+        logger.info('telegram_message_handler_executed', {
+          botChannelId: effectiveBotChannelId || null,
+          botUsername: botUsername || null,
+          workspaceId: wsId,
+          updateId: update.update_id || null,
+          chatId: String(chatId),
+          source: 'inline_button',
+          action: result?.type || result?.status || 'handled',
+          usedFallback: Boolean(result?.usedFallback)
+        });
+        return { status: result?.status === 'duplicate_ignored' ? 'duplicate_ignored' : 'processed_callback' };
+      } catch (err) {
+        logger.error('telegram_callback_handling_failed', {
+          botChannelId: effectiveBotChannelId || null,
+          updateId: update.update_id || null,
+          errorName: err.name || 'Error',
+          replyAlreadySent: deliveryTracker.replySent
+        });
+        if (!deliveryTracker.replySent) {
+          await sendTelegramMessage(
+            chatId,
+            'Sorry, I had trouble handling that button right now. Please choose an option below or tap "Talk to Human".',
+            token,
+            {
+              botChannelId: effectiveBotChannelId,
+              telegramUserId: callbackChatType === 'private' ? null : cq.from?.id,
+              replyMarkup: addTelegramConversationNavigation(null),
+              workspaceId: wsId
+            }
+          ).catch(() => {});
+        }
+        return { status: deliveryTracker.replySent ? 'processed_callback' : 'callback_error_recovered' };
+      }
     }
     logger.info('telegram_update_ignored', {
       reason: 'callback_missing_chat_or_data',
-      botChannelId: botChannelId || null,
+      botChannelId: effectiveBotChannelId || null,
       updateId: update.update_id || null
     });
     return { status: 'ignored_callback' };
@@ -1578,7 +2435,7 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
   if (update.channel_post) {
     logger.info('telegram_update_ignored', {
       reason: 'channel_broadcast',
-      botChannelId: botChannelId || null,
+      botChannelId: effectiveBotChannelId || null,
       updateId: update.update_id || null
     });
     return { status: 'ignored_channel_broadcast' };
@@ -1590,7 +2447,7 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
     if (from.is_bot) {
       logger.info('telegram_update_ignored', {
         reason: 'message_from_bot',
-        botChannelId: botChannelId || null,
+        botChannelId: effectiveBotChannelId || null,
         updateId: update.update_id || null
       });
       return { status: 'ignored_bot_message' };
@@ -1599,30 +2456,66 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
     if (!['private', 'group', 'supergroup'].includes(chatType)) {
       logger.info('telegram_update_ignored', {
         reason: 'unsupported_chat_type',
-        botChannelId: botChannelId || null,
+        botChannelId: effectiveBotChannelId || null,
         chatType: chatType || null,
         updateId: update.update_id || null
       });
       return { status: 'ignored_chat_type' };
     }
 
-    await handleIncomingTelegramMessage({
-      chatId: msg.chat?.id,
-      botChannelId,
-      telegramUserId: chatType === 'private' ? null : from.id,
-      username: from.username || msg.chat?.username,
-      firstName: from.first_name || msg.chat?.title,
-      lastName: from.last_name,
-      text: msg.text || msg.caption,
-      messageId: `u${update.update_id || 'na'}_m${msg.message_id}`,
-      source: chatType === 'group' || chatType === 'supergroup' ? 'group' : 'bot_direct',
-      workspaceId: wsId
-    });
-    return { status: 'processed' };
+    const msgDeliveryTracker = { replySent: false };
+    try {
+      const msgSource = chatType === 'group' || chatType === 'supergroup' ? 'group' : 'bot_direct';
+      const result = await handleIncomingTelegramMessage({
+        chatId: msg.chat?.id,
+        botChannelId: effectiveBotChannelId,
+        telegramUserId: chatType === 'private' ? null : from.id,
+        username: from.username || msg.chat?.username,
+        firstName: from.first_name || msg.chat?.title,
+        lastName: from.last_name,
+        text: msg.text || msg.caption,
+        messageId: `u${update.update_id || 'na'}_m${msg.message_id}`,
+        source: msgSource,
+        workspaceId: wsId,
+        deliveryTracker: msgDeliveryTracker
+      });
+      logger.info('telegram_message_handler_executed', {
+        botChannelId: effectiveBotChannelId || null,
+        botUsername: botUsername || null,
+        workspaceId: wsId,
+        updateId: update.update_id || null,
+        chatId: String(msg.chat?.id),
+        source: msgSource,
+        action: result?.type || result?.status || 'handled',
+        usedFallback: Boolean(result?.usedFallback)
+      });
+      return { status: 'processed' };
+    } catch (err) {
+      logger.error('telegram_message_handling_failed', {
+        botChannelId: effectiveBotChannelId || null,
+        updateId: update.update_id || null,
+        errorName: err.name || 'Error',
+        replyAlreadySent: msgDeliveryTracker.replySent
+      });
+      if (!msgDeliveryTracker.replySent) {
+        await sendTelegramMessage(
+          msg.chat?.id,
+          'Sorry, I had trouble processing that message. Please choose an option below or tap "Talk to a Human".',
+          token,
+          {
+            botChannelId: effectiveBotChannelId,
+            telegramUserId: chatType === 'private' ? null : from.id,
+            replyMarkup: addTelegramConversationNavigation(null),
+            workspaceId: wsId
+          }
+        ).catch(() => {});
+      }
+      return { status: msgDeliveryTracker.replySent ? 'processed' : 'error_recovered' };
+    }
   }
   logger.info('telegram_update_ignored', {
     reason: 'unsupported_update_type',
-    botChannelId: botChannelId || null,
+    botChannelId: effectiveBotChannelId || null,
     updateId: update.update_id || null
   });
   return { status: 'ignored_update_type' };
@@ -1751,23 +2644,43 @@ async function processScheduledTelegramMessages() {
   }
 }
 
+function isHttpPollerEnabled() {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST) return false;
+  if (String(process.env.DISABLE_WORKER_POLLERS || '').toLowerCase() === 'true') return false;
+  if (process.env.ENABLE_HTTP_POLLER !== undefined && String(process.env.ENABLE_HTTP_POLLER).trim() !== '') {
+    return String(process.env.ENABLE_HTTP_POLLER).trim().toLowerCase() === 'true';
+  }
+  return true;
+}
+
+function hasActivePollers() {
+  return activePollers.size > 0;
+}
+
 function startBotPolling(botRow) {
   if (!botRow || !botRow.access_token) return;
   const botKey = String(botRow.id);
   if (activePollers.has(botKey)) return;
 
   const controller = new AbortController();
-  const state = { controller, active: true };
-  activePollers.set(botKey, state);
-
   const meta = parseJsonField(botRow.metadata, {});
+  const botId = meta.botId ? String(meta.botId) : String(botRow.platform_id || botKey);
   const botUsername = botRow.username ? botRow.username.replace(/^@/, '') : meta.botUsername || null;
   const wsId = getCurrentWorkspaceId(botRow.workspace_id);
-
-  console.log(`[Telegram Poller] Starting independent poller for ${botRow.display_name || botKey}...`);
+  const state = { controller, active: true, botId, botUsername, workspaceId: wsId };
+  activePollers.set(botKey, state);
 
   (async () => {
     let offset = Number(meta.lastUpdateId || 0) || (botKey === 'legacy' ? Number((await getSetting('TELEGRAM_LAST_UPDATE_ID', wsId)) || '0') || 0 : 0);
+    logger.info('telegram_poller_started', {
+      botChannelId: botKey === 'legacy' ? null : botKey,
+      botId,
+      botUsername,
+      workspaceId: wsId,
+      initialOffset: offset
+    });
+    console.log(`[Telegram Poller] Started for botId=${botId} (@${botUsername || 'unknown'}) offset=${offset}`);
+
     while (state.active) {
       try {
         let token = botRow.access_token;
@@ -1778,19 +2691,40 @@ function startBotPolling(botRow) {
               [botKey, wsId]
             )
           );
-          if (!fresh || fresh.status !== 'active' || !fresh.access_token) break;
+          if (!fresh || fresh.status !== 'active' || !fresh.access_token) {
+            logger.warn('telegram_poller_stopped', {
+              reason: !fresh ? 'bot_not_found' : fresh.status !== 'active' ? 'bot_inactive' : 'token_missing',
+              botChannelId: botKey,
+              botId,
+              botUsername,
+              workspaceId: wsId
+            });
+            break;
+          }
           token = fresh.access_token;
         } else {
           token = await getSetting('TELEGRAM_BOT_TOKEN', wsId);
-          if (!token) break;
+          if (!token) {
+            logger.warn('telegram_poller_stopped', {
+              reason: 'legacy_token_missing',
+              botChannelId: null,
+              botId,
+              botUsername,
+              workspaceId: wsId
+            });
+            break;
+          }
         }
 
-        const url = `${TG_API_BASE}/bot${token}/getUpdates?offset=${offset + 1}&timeout=10&allowed_updates=["message","channel_post","callback_query"]`;
+        const allowedUpdates = encodeURIComponent(JSON.stringify(['message', 'channel_post', 'callback_query']));
+        const url = `${TG_API_BASE}/bot${token}/getUpdates?offset=${offset + 1}&timeout=10&allowed_updates=${allowedUpdates}`;
         const res = await fetch(url, { signal: controller.signal });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
-          logger.warn('telegram_poll_request_failed', {
+          logger.warn(res.status === 409 ? 'telegram_poller_conflict' : 'telegram_poll_request_failed', {
             botChannelId: botKey === 'legacy' ? null : botKey,
+            botId,
+            botUsername,
             workspaceId: wsId,
             statusCode: res.status,
             error: data.description || `Telegram getUpdates returned HTTP ${res.status}`
@@ -1799,37 +2733,45 @@ function startBotPolling(botRow) {
           continue;
         }
 
-        if (Array.isArray(data.result)) {
+        if (Array.isArray(data.result) && data.result.length > 0) {
           for (const update of data.result) {
             try {
               await processTelegramUpdate(update, botKey === 'legacy' ? '' : botKey, token, botUsername, wsId);
             } catch (err) {
               logger.error('telegram_update_processing_failed', {
                 botChannelId: botKey === 'legacy' ? null : botKey,
+                botId,
+                botUsername,
                 workspaceId: wsId,
                 updateId: update.update_id || null,
                 error: err.message
               });
-              break;
             }
 
-            if (update.update_id > offset) {
-              offset = update.update_id;
+            if (Number(update.update_id) > offset) {
+              offset = Number(update.update_id);
               if (botKey === 'legacy') {
                 await setSetting('TELEGRAM_LAST_UPDATE_ID', String(offset), wsId);
               } else {
-                const row = await queryOne('SELECT metadata FROM channels WHERE id = $1 AND workspace_id = $2', [botKey, wsId]);
-                const curMeta = parseJsonField(row?.metadata, {});
-                curMeta.lastUpdateId = offset;
-                await execute('UPDATE channels SET metadata = $1 WHERE id = $2 AND workspace_id = $3', [JSON.stringify(curMeta), botKey, wsId]);
+                await execute(
+                  `UPDATE channels
+                   SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{lastUpdateId}', to_jsonb($1::bigint), true),
+                       updated_at = NOW()
+                   WHERE id = $2 AND workspace_id = $3`,
+                  [offset, botKey, wsId]
+                );
               }
             }
           }
+        } else {
+          await new Promise((r) => setTimeout(r, 50));
         }
       } catch (err) {
         if (err.name === 'AbortError') break;
         logger.warn('telegram_poll_failed', {
           botChannelId: botKey === 'legacy' ? null : botKey,
+          botId,
+          botUsername,
           workspaceId: wsId,
           error: err.message
         });
@@ -1838,7 +2780,13 @@ function startBotPolling(botRow) {
     }
     state.active = false;
     activePollers.delete(botKey);
-    console.log(`[Telegram Poller] Stopped poller for ${botKey}.`);
+    logger.info('telegram_poller_stopped', {
+      botChannelId: botKey === 'legacy' ? null : botKey,
+      botId,
+      botUsername,
+      workspaceId: wsId
+    });
+    console.log(`[Telegram Poller] Stopped poller for botId=${botId} (@${botUsername || 'unknown'}).`);
   })();
 }
 
@@ -1849,22 +2797,46 @@ function stopBotPolling(botChannelId) {
     entry.active = false;
     entry.controller.abort();
     activePollers.delete(botKey);
+    logger.info('telegram_poller_stopped', {
+      reason: 'manual_stop',
+      botChannelId: botKey === 'legacy' ? null : botKey,
+      botId: entry.botId || botKey,
+      botUsername: entry.botUsername || null,
+      workspaceId: entry.workspaceId || null
+    });
   }
 }
 
 async function startTelegramPolling() {
+  const enabled = isHttpPollerEnabled();
+  logger.info('telegram_polling_status', {
+    enabled,
+    enableHttpPollerEnv: process.env.ENABLE_HTTP_POLLER ?? null,
+    runEmbeddedWorkerEnv: process.env.RUN_EMBEDDED_WORKER ?? null,
+    disableWorkerPollersEnv: process.env.DISABLE_WORKER_POLLERS ?? null
+  });
+  if (!enabled) {
+    console.log('[Telegram Poller] Polling is disabled by environment configuration.');
+    return { started: 0, enabled: false };
+  }
+
   const tgBots = (await query("SELECT * FROM channels WHERE platform = 'telegram' AND status = 'active'")).map(decryptChannelRow);
   if (tgBots.length > 0) {
     for (const bot of tgBots) {
       startBotPolling(bot);
     }
-    return;
+    return { started: tgBots.length, enabled: true };
   }
 
   const legacyToken = await getSetting('TELEGRAM_BOT_TOKEN');
   if (legacyToken) {
     startBotPolling({ id: 'legacy', display_name: 'Legacy Bot', access_token: legacyToken });
+    return { started: 1, enabled: true };
   }
+
+  logger.info('telegram_poller_no_active_bots', { enabled: true });
+  console.log('[Telegram Poller] Polling enabled, but no active Telegram bots were found.');
+  return { started: 0, enabled: true };
 }
 
 function stopTelegramPolling() {
@@ -1874,12 +2846,19 @@ function stopTelegramPolling() {
 }
 
 module.exports = {
+  TELEGRAM_MAIN_MENU_ROWS,
   verifyTelegramBot,
   verifyTelegramChannel,
   resolveBotChannelRow,
   resolveUploadPath,
   getBotAiConfig,
   buildTelegramReplyMarkup,
+  buildTelegramPersistentMenuMarkup,
+  buildTelegramMainMenuMarkup,
+  getTelegramMainMenuMarkup,
+  addTelegramConversationNavigation,
+  mapTelegramCallbackText,
+  mapTelegramMenuText,
   sendTelegramMessage,
   sendRichTelegramMessage,
   sendTelegramPoll,
@@ -1892,6 +2871,8 @@ module.exports = {
   processTelegramUpdate,
   dispatchScheduledTelegramMessageById,
   processScheduledTelegramMessages,
+  isHttpPollerEnabled,
+  hasActivePollers,
   startBotPolling,
   stopBotPolling,
   startTelegramPolling,

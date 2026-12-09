@@ -23,6 +23,7 @@ const {
   getGmailOAuthConfigSummary,
   resolveBackendOrigin,
   resolveGmailRedirectUri,
+  resolveOutlookRedirectUri,
   testGmailOAuthConfiguration
 } = require('../services/emailProviders');
 const {
@@ -391,7 +392,13 @@ router.get('/messages', async (req, res) => {
     } = req.query;
 
     let sql = `
-      SELECT m.*, a.email_address as account_email, COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label, a.provider as account_provider
+      SELECT m.*, a.email_address as account_email,
+             COALESCE(
+               NULLIF(NULLIF(BTRIM(a.custom_label), ''), 'null'),
+               NULLIF(NULLIF(BTRIM(a.display_name), ''), 'null'),
+               a.email_address
+             ) as account_label,
+             a.provider as account_provider
       FROM email_messages m
       LEFT JOIN email_accounts a ON a.id = m.account_id
       WHERE m.workspace_id = $1
@@ -435,7 +442,12 @@ router.get('/threads/:threadId', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const messages = await query(
-      `SELECT m.*, a.email_address as account_email, COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label
+      `SELECT m.*, a.email_address as account_email,
+              COALESCE(
+                NULLIF(NULLIF(BTRIM(a.custom_label), ''), 'null'),
+                NULLIF(NULLIF(BTRIM(a.display_name), ''), 'null'),
+                a.email_address
+              ) as account_label
        FROM email_messages m
        LEFT JOIN email_accounts a ON a.id = m.account_id
        WHERE m.workspace_id = $1 AND m.thread_id = $2

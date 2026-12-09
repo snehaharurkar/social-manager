@@ -10,6 +10,8 @@ const {
   upsertEmailContact,
   filterContactsBySegment,
   isValidEmailAddress,
+  extractSpreadsheetHeaderAndRows,
+  autoDetectContactMapping,
   importContactsFromSpreadsheet,
   exportContactsToXlsxBuffer,
   syncCallingAndExternalLeadsToEmailContacts,
@@ -18,7 +20,14 @@ const {
 } = require('../services/emailContacts');
 const { sendEmailMessage, logEmailAudit } = require('../services/emailService');
 const { prepareCampaignRecipients, runCampaignDispatch } = require('../services/emailCampaigns');
-const { triggerAutomationsByEvent, enrollInSequence, processDueSequenceEnrollments, processSmartFollowUpRules, triggerEmailEvent } = require('../services/emailAutomationEngine');
+const {
+  triggerAutomationsByEvent,
+  testAutomationWorkflowById,
+  enrollInSequence,
+  processDueSequenceEnrollments,
+  processSmartFollowUpRules,
+  triggerEmailEvent
+} = require('../services/emailAutomationEngine');
 const {
   resolveSafeContainedPath,
   getWorkspaceScopedUploadDir,
@@ -41,9 +50,18 @@ const sheetUpload = multer({
   limits: { fileSize: 20 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     if (/\.(xlsx|xls|csv)$/i.test(file.originalname)) cb(null, true);
-    else cb(new Error('Upload a valid .xlsx or .csv file.'));
+    else cb(new Error('Unsupported file format. Upload a valid .xlsx, .xls, or .csv file.'));
   }
 });
+
+function handleSheetUpload(req, res, next) {
+  sheetUpload.single('file')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ success: false, error: err.message || 'Invalid spreadsheet upload.' });
+    }
+    next();
+  });
+}
 
 // ============================================================================
 // CONTACTS, LISTS, SEGMENTS, IMPORT / EXPORT & SUPPRESSIONS
@@ -141,12 +159,130 @@ router.put('/contacts/:id', async (req, res) => {
   }
 });
 
+router.post('/contacts/bulk-delete', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids = Array.from(new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0)));
+    if (ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Select at least one contact to delete.' });
+    }
+
+    const deletedIds = [];
+    const failed = [];
+    for (const id of ids) {
+      try {
+        await execute('DELETE FROM email_contact_list_members WHERE contact_id = $1 AND workspace_id = $2', [id, wsId]);
+        const deleted = await queryOne(
+          'DELETE FROM email_contacts WHERE id = $1 AND workspace_id = $2 RETURNING id, email',
+          [id, wsId]
+        );
+        if (deleted) {
+          deletedIds.push(Number(deleted.id));
+        } else {
+          failed.push({ id, error: 'Contact not found in this workspace.' });
+        }
+      } catch (err) {
+        failed.push({ id, error: err.message || 'Delete failed' });
+      }
+    }
+
+    await logEmailAudit(null, 'user', 'contacts_bulk_deleted', 'email_contacts', null, `Deleted ${deletedIds.length} contact(s)`, 'success', wsId);
+    res.json({
+      success: deletedIds.length > 0 || failed.length === 0,
+      deletedIds,
+      failed,
+      deletedCount: deletedIds.length,
+      failedCount: failed.length
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/contacts/bulk-status', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids = Array.from(new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0)));
+    const leadStatus = String(req.body?.lead_status || '').trim().toLowerCase();
+    const allowedStatuses = new Set(['new', 'contacted', 'engaged', 'interested', 'qualified', 'customer', 'converted', 'lost']);
+    if (ids.length === 0 || !allowedStatuses.has(leadStatus)) {
+      return res.status(400).json({ success: false, error: 'Provide contact IDs and a valid lead status.' });
+    }
+
+    const updatedIds = [];
+    const failed = [];
+    for (const id of ids) {
+      try {
+        const updated = await queryOne(
+          'UPDATE email_contacts SET lead_status = $1, updated_at = NOW() WHERE id = $2 AND workspace_id = $3 RETURNING id, email',
+          [leadStatus, id, wsId]
+        );
+        if (updated) {
+          updatedIds.push(Number(updated.id));
+          await triggerAutomationsByEvent('status_changed', { contactId: updated.id, email: updated.email, status: leadStatus }, wsId).catch(() => {});
+        } else {
+          failed.push({ id, error: 'Contact not found.' });
+        }
+      } catch (err) {
+        failed.push({ id, error: err.message });
+      }
+    }
+
+    res.json({ success: true, updatedIds, failed, updatedCount: updatedIds.length, failedCount: failed.length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/contacts/bulk-list', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids = Array.from(new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v > 0)));
+    const listId = Number(req.body?.listId);
+    const action = req.body?.action === 'remove' ? 'remove' : 'add';
+    if (ids.length === 0 || !Number.isInteger(listId) || listId <= 0) {
+      return res.status(400).json({ success: false, error: 'Provide contact IDs and a valid list.' });
+    }
+
+    const listRow = await queryOne('SELECT id, name FROM email_contact_lists WHERE id = $1 AND workspace_id = $2', [listId, wsId]);
+    if (!listRow) {
+      return res.status(404).json({ success: false, error: 'Contact list not found.' });
+    }
+
+    let affectedCount = 0;
+    for (const id of ids) {
+      const contactExists = await queryOne('SELECT id FROM email_contacts WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+      if (!contactExists) continue;
+      if (action === 'add') {
+        await execute(
+          'INSERT INTO email_contact_list_members (workspace_id, list_id, contact_id) VALUES ($1, $2, $3) ON CONFLICT (list_id, contact_id) DO NOTHING',
+          [wsId, listId, id]
+        );
+      } else {
+        await execute(
+          'DELETE FROM email_contact_list_members WHERE workspace_id = $1 AND list_id = $2 AND contact_id = $3',
+          [wsId, listId, id]
+        );
+      }
+      affectedCount++;
+    }
+
+    res.json({ success: true, affectedCount, listId, listName: listRow.name, action });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.delete('/contacts/:id', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
     await execute('DELETE FROM email_contact_list_members WHERE contact_id = $1 AND workspace_id = $2', [id, wsId]);
-    await execute('DELETE FROM email_contacts WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    const deleted = await queryOne('DELETE FROM email_contacts WHERE id = $1 AND workspace_id = $2 RETURNING id', [id, wsId]);
+    if (!deleted) return res.status(404).json({ success: false, error: 'Contact not found' });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -162,19 +298,27 @@ router.post('/contacts/sync-crm', async (req, res) => {
   }
 });
 
-router.post('/contacts/import/inspect', sheetUpload.single('file'), async (req, res) => {
+router.post('/contacts/import/inspect', handleSheetUpload, async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, error: 'Spreadsheet file is required' });
-    const { rawMatrix, sheetName } = await readSpreadsheetMatrix(req.file.path);
-    const headers = rawMatrix[0] || [];
-    const previewRows = rawMatrix.slice(1, 6);
+    const { rawMatrix, sheetName, sheetNames } = await readSpreadsheetMatrix(req.file.path);
+    const { headers, rows, emptyRowsSkipped } = extractSpreadsheetHeaderAndRows(rawMatrix);
+    if (rows.length === 0) {
+      throw new Error('No contact rows found beneath the header row.');
+    }
+    const suggestedMapping = autoDetectContactMapping(headers);
+    const previewRows = rows.slice(0, 50);
     res.json({
       success: true,
       filePath: req.file.filename,
       sheetName,
+      sheetNames: sheetNames || [sheetName],
       headers,
+      suggestedMapping,
+      rows: rows.slice(0, 2000),
       previewRows,
-      totalRows: Math.max(0, rawMatrix.length - 1)
+      totalRows: rows.length,
+      emptyRowsSkipped
     });
   } catch (err) {
     if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
@@ -182,7 +326,7 @@ router.post('/contacts/import/inspect', sheetUpload.single('file'), async (req, 
   }
 });
 
-router.post('/contacts/import', sheetUpload.single('file'), async (req, res) => {
+router.post('/contacts/import', handleSheetUpload, async (req, res) => {
   let resolvedTempPath = req.file?.path || null;
   try {
     const wsId = req.user.workspaceId;
@@ -441,7 +585,11 @@ router.get('/campaigns', async (req, res) => {
     const campaigns = await query(
       `SELECT c.*,
               a.email_address as account_email,
-              COALESCE(NULLIF(a.custom_label, ''), a.display_name) as account_label,
+              COALESCE(
+                NULLIF(NULLIF(BTRIM(a.custom_label), ''), 'null'),
+                NULLIF(NULLIF(BTRIM(a.display_name), ''), 'null'),
+                a.email_address
+              ) as account_label,
               (SELECT COUNT(*)::int FROM email_campaign_recipients r
                WHERE r.campaign_id = c.id AND r.workspace_id = c.workspace_id AND r.status = 'suppressed') AS suppressed_count
        FROM email_campaigns c
@@ -862,12 +1010,11 @@ router.post('/automations/:id/toggle', async (req, res) => {
 router.post('/automations/:id/trigger', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const wf = await queryOne('SELECT * FROM email_automations WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
-    if (!wf) return res.status(404).json({ success: false, error: 'Automation not found' });
-    const out = await triggerAutomationsByEvent(wf.trigger_type, req.body || {}, wsId);
+    const out = await testAutomationWorkflowById(Number(req.params.id), req.body || {}, wsId);
     res.json({ success: true, ...out });
   } catch (err) {
-    res.status(400).json({ success: false, error: err.message });
+    const status = err.message === 'Automation not found' ? 404 : 400;
+    res.status(status).json({ success: false, error: err.message });
   }
 });
 
@@ -1229,8 +1376,21 @@ router.get('/analytics', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const accountFilter = req.query.accountId && req.query.accountId !== 'all' ? String(req.query.accountId) : null;
-    const params = accountFilter ? [wsId, accountFilter] : [wsId];
-    const acctWhere = accountFilter ? 'AND account_id = $2' : '';
+    const rawDays = req.query.days && req.query.days !== 'all' ? Number(req.query.days) : null;
+    const daysFilter = rawDays && Number.isFinite(rawDays) && rawDays > 0 ? Math.min(3650, Math.floor(rawDays)) : null;
+
+    const params = [wsId];
+    let idx = 2;
+    let acctWhere = '';
+    if (accountFilter) {
+      acctWhere += ` AND account_id = $${idx++}`;
+      params.push(accountFilter);
+    }
+    let dateWhere = '';
+    if (daysFilter) {
+      dateWhere = ` AND COALESCE(sent_at, created_at) >= NOW() - ($${idx++} || ' days')::interval`;
+      params.push(String(daysFilter));
+    }
 
     const msgStats = await queryOne(
       `SELECT
@@ -1241,7 +1401,7 @@ router.get('/analytics', async (req, res) => {
          COALESCE(SUM(CASE WHEN direction = 'outbound' AND clicked_at IS NOT NULL THEN 1 ELSE 0 END), 0)::int as "uniqueClicks",
          COALESCE(SUM(CASE WHEN direction = 'outbound' AND replied_at IS NOT NULL THEN 1 ELSE 0 END), 0)::int as "uniqueReplies"
        FROM email_messages
-       WHERE workspace_id = $1 ${acctWhere}`,
+       WHERE workspace_id = $1 ${acctWhere} ${dateWhere}`,
       params
     );
 
@@ -1249,7 +1409,25 @@ router.get('/analytics', async (req, res) => {
     const totalContacts = (await queryOne('SELECT COUNT(*)::int as c FROM email_contacts WHERE workspace_id = $1', [wsId]))?.c || 0;
     const convertedContacts = (await queryOne("SELECT COUNT(*)::int as c FROM email_contacts WHERE workspace_id = $1 AND lead_status IN ('customer', 'converted')", [wsId]))?.c || 0;
 
-    const topCampaigns = await query('SELECT id, name, campaign_type, status, total_recipients, sent_count, delivered_count, failed_count, open_count, click_count, reply_count, bounce_count FROM email_campaigns WHERE workspace_id = $1 ORDER BY sent_count DESC, created_at DESC LIMIT 10', [wsId]);
+    const campParams = [wsId];
+    let campWhere = '';
+    let campIdx = 2;
+    if (accountFilter) {
+      campWhere += ` AND account_id = $${campIdx++}`;
+      campParams.push(accountFilter);
+    }
+    if (daysFilter) {
+      campWhere += ` AND created_at >= NOW() - ($${campIdx++} || ' days')::interval`;
+      campParams.push(String(daysFilter));
+    }
+
+    const topCampaigns = await query(
+      `SELECT id, name, campaign_type, status, total_recipients, sent_count, delivered_count, failed_count, open_count, click_count, reply_count, bounce_count, created_at
+       FROM email_campaigns
+       WHERE workspace_id = $1 ${campWhere}
+       ORDER BY sent_count DESC, created_at DESC LIMIT 20`,
+      campParams
+    );
     const sequenceStats = await query('SELECT id, name, sequence_type, enrolled_count, completed_count, replied_count, is_active FROM email_sequences WHERE workspace_id = $1 ORDER BY enrolled_count DESC LIMIT 10', [wsId]);
     const automationStats = await query('SELECT id, name, trigger_type, run_count, last_run_at, is_active FROM email_automations WHERE workspace_id = $1 ORDER BY run_count DESC LIMIT 10', [wsId]);
 
@@ -1259,7 +1437,7 @@ router.get('/analytics', async (req, res) => {
               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)::int as failed,
               SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END)::int as opens
        FROM email_messages
-       WHERE workspace_id = $1 AND direction = 'outbound' ${acctWhere}
+       WHERE workspace_id = $1 AND direction = 'outbound' ${acctWhere} ${dateWhere}
        GROUP BY day
        ORDER BY day DESC
        LIMIT 30`,
@@ -1315,6 +1493,8 @@ router.get('/settings', async (req, res) => {
         EMAIL_DAILY_SEND_LIMIT: (await getSetting('EMAIL_DAILY_SEND_LIMIT', wsId)) || '500',
         EMAIL_AUTO_CREATE_CONTACTS: (await getSetting('EMAIL_AUTO_CREATE_CONTACTS', wsId)) || '1',
         EMAIL_INCLUDE_UNSUBSCRIBE_DEFAULT: (await getSetting('EMAIL_INCLUDE_UNSUBSCRIBE_DEFAULT', wsId)) || '1',
+        EMAIL_ONBOARDING_DISMISSED: (await getSetting('EMAIL_ONBOARDING_DISMISSED', wsId)) || '0',
+        EMAIL_ONBOARDING_TEST_SENT: (await getSetting('EMAIL_ONBOARDING_TEST_SENT', wsId)) || '0',
         MICROSOFT_CLIENT_ID: (await getSetting('MICROSOFT_CLIENT_ID', wsId)) || '',
         MICROSOFT_TENANT_ID: (await getSetting('MICROSOFT_TENANT_ID', wsId)) || 'common',
         hasMicrosoftSecret: Boolean((await getSetting('MICROSOFT_CLIENT_SECRET', wsId)) || process.env.MICROSOFT_CLIENT_SECRET),
@@ -1342,6 +1522,8 @@ router.post('/settings', async (req, res) => {
       'EMAIL_DAILY_SEND_LIMIT',
       'EMAIL_AUTO_CREATE_CONTACTS',
       'EMAIL_INCLUDE_UNSUBSCRIBE_DEFAULT',
+      'EMAIL_ONBOARDING_DISMISSED',
+      'EMAIL_ONBOARDING_TEST_SENT',
       'MICROSOFT_CLIENT_ID',
       'MICROSOFT_CLIENT_SECRET',
       'MICROSOFT_TENANT_ID'

@@ -3,6 +3,7 @@ import { AlertCircle, CalendarClock, CheckCircle2, Loader2, Mail, Send, X } from
 import { api } from '../../api';
 import type { EmailAccount, EmailContact } from '../../types';
 import { isValidRecipientEmail, normalizeRecipientEmail } from './recipientSelection';
+import { getAccountDisplayName } from './emailUiUtils';
 
 type DispatchAction = 'send_now' | 'schedule';
 type CampaignRecipientStatus = {
@@ -323,7 +324,7 @@ export const BulkEmailComposerModal: React.FC<BulkEmailComposerModalProps> = ({
               <span className="text-xs font-bold text-slate-700">From account</span>
               <select value={accountId} onChange={(event) => setAccountId(event.target.value)} className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm">
                 <option value="">Select connected Gmail account</option>
-                {gmailAccounts.map((account) => <option key={account.id} value={account.id}>{account.custom_label || account.display_name} — {account.email_address}</option>)}
+                {gmailAccounts.map((account) => <option key={account.id} value={account.id}>{getAccountDisplayName(account)} — {account.email_address}</option>)}
               </select>
               {gmailAccounts.length === 0 && <span className="block text-xs text-rose-700">Connect an active Gmail OAuth account before sending bulk email.</span>}
             </label>

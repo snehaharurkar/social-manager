@@ -26,7 +26,7 @@ async function ensureExtendedSchema(workspaceId = null) {
         wsId,
         'start',
         'Start interacting with our AI assistant',
-        'Hello {name}! Welcome to {bot_name}. Send any question and I will respond right away, or tap an option below.',
+        'Welcome to VirajeTech! 👋\n\nExplore our courses, learn about our training programs, or connect with our team.\n\nHow can we assist you today?',
         JSON.stringify({
           type: 'inline',
           rows: [
@@ -39,8 +39,8 @@ async function ensureExtendedSchema(workspaceId = null) {
       await execute(insertSql, [
         wsId,
         'help',
-        'Show available commands and how I can assist',
-        'Here is what I can help with:\n• Answer questions using our knowledge base\n• Share product, pricing, and booking info\n• Connect you with a human team member (/human)\n\nAvailable commands:\n{commands_list}',
+        'Show available services and how to use the bot',
+        'Here is how I can help you using the menu below:\n• Course Details — Browse available courses and download PDF brochures\n• Fees — Connect with our admissions team for fee details\n• Online Classes — Learn how our online training works\n• Class Timings — Enquire about batch schedules and timings\n• About Company — Learn about VirajeTech and our training approach\n• 🌐 Explore All Courses — View our full course portal\n• Talk to Human — Connect with our team anytime\n• Main Menu — Return to the main menu',
         null,
         2
       ]);
@@ -75,7 +75,7 @@ async function ensureExtendedSchema(workspaceId = null) {
       TELEGRAM_BOT_PERSONALITY: 'Helpful, knowledgeable, concise assistant representing the brand.',
       TELEGRAM_BOT_STYLE: 'conversational',
       TELEGRAM_BOT_FALLBACK: 'Thanks for your message! I am not 100% sure about that detail yet — would you like me to connect you with a human team member?',
-      TELEGRAM_BOT_WELCOME: 'Hi there! Welcome to our Telegram assistant. Ask any question below or type /help to see commands.',
+      TELEGRAM_BOT_WELCOME: 'Welcome to VirajeTech! 👋\n\nExplore our courses, learn about our training programs, or connect with our team.\n\nHow can we assist you today?',
       TELEGRAM_AI_PROVIDER: 'auto',
       TELEGRAM_AI_MODEL: '',
       TELEGRAM_HUMAN_HANDOFF_KEYWORDS: 'human,agent,support,representative,help me,call me,complaint,refund',
