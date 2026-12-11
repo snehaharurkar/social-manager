@@ -24,6 +24,7 @@ const { runReplyGroundingAndSafetyGuards } = require('./responseGenerator');
 const { evaluateCommentEngagementPolicy } = require('./responsePolicy');
 const { qualifyAndSyncCommentLead } = require('./leadQualification');
 const { executeCommentReplyDraft } = require('./commentReplyWorker');
+const { getMatchingRulesForComment, matchAutomationRules } = require('./ruleMatcher');
 
 function checkIsOwnAccountReply({ normalizedComment, channel, existingProviderReplyIds = [] }) {
   const authorId = String(normalizedComment.authorId || '').trim();
@@ -275,9 +276,14 @@ async function ingestAndProcessComment({
       };
     }
 
-    // 4. Context assembly & knowledge retrieval
+    // 4. Context assembly, matching automation rules & knowledge retrieval
     const context = await buildCommentConversationContext({ workspaceId: wsId, socialComment, channel });
-    if (context.settings.autonomy_mode === 'disabled') {
+    const matchingRules = await getMatchingRulesForComment({
+      workspaceId: wsId,
+      channelId: channel.id,
+      postId: socialComment.post_id
+    });
+    if (context.settings.autonomy_mode === 'disabled' && matchingRules.length === 0) {
       const disabledComment = await queryOne(
         `UPDATE social_comments SET status = 'ignored', updated_at = NOW() WHERE id = $1 RETURNING *`,
         [socialComment.id]
@@ -291,9 +297,14 @@ async function ingestAndProcessComment({
       };
     }
 
+    const configuredSourceIds = Array.from(
+      new Set(matchingRules.flatMap((r) => (Array.isArray(r.knowledge_source_ids) ? r.knowledge_source_ids : [])))
+    );
+
     const knowledgeResult = await retrieveBusinessKnowledge({
       workspaceId: wsId,
-      queryText: `${socialComment.comment_text} ${context.postContext.postTitle || ''} ${context.postContext.postCaption || ''}`
+      queryText: `${socialComment.comment_text} ${context.postContext.postTitle || ''} ${context.postContext.postCaption || ''}`,
+      sourceIds: configuredSourceIds.length > 0 ? configuredSourceIds : null
     });
     await execute(
       `INSERT INTO comment_events (workspace_id, social_comment_id, event_type, actor_id, message, metadata_json)
@@ -338,15 +349,52 @@ async function ingestAndProcessComment({
 
     const analysis = { ...aiOut.analysis };
 
+    // 5b. Check configured Link Automation & AI Reply rules
+    const ruleMatch = matchAutomationRules({
+      rules: matchingRules,
+      commentText: socialComment.comment_text,
+      analysis,
+      authorName: socialComment.author_name,
+      channel
+    });
+    const allowedUrls = [];
+    if (ruleMatch.matchedRule && ruleMatch.ruleType === 'link_automation' && ruleMatch.renderedReply) {
+      analysis.suggested_response = ruleMatch.renderedReply;
+      analysis.knowledge_gaps = [];
+      analysis.escalation_reason = null;
+      if (ruleMatch.matchedRule.destination_url) {
+        allowedUrls.push(ruleMatch.matchedRule.destination_url);
+      }
+      await execute(
+        `UPDATE comment_automation_rules
+         SET match_count = match_count + 1, last_triggered_at = NOW(), updated_at = NOW()
+         WHERE id = $1 AND workspace_id = $2`,
+        [ruleMatch.matchedRule.id, wsId]
+      ).catch(() => {});
+    } else if (ruleMatch.matchedRule && ruleMatch.ruleType === 'ai_reply') {
+      await execute(
+        `UPDATE comment_automation_rules
+         SET match_count = match_count + 1, last_triggered_at = NOW(), updated_at = NOW()
+         WHERE id = $1 AND workspace_id = $2`,
+        [ruleMatch.matchedRule.id, wsId]
+      ).catch(() => {});
+    }
+
     // 6. Grounding & safety verification (and one clean rewrite if repetitive/AI-tell)
     let guards = runReplyGroundingAndSafetyGuards({
       replyText: analysis.suggested_response,
       factsBlock: knowledgeResult.factsBlock,
       postContextText: `${context.postContext.postTitle || ''}\n${context.postContext.postCaption || ''}`,
-      recentReplies: context.recentAiReplies
+      recentReplies: context.recentAiReplies,
+      allowedUrls
     });
 
-    if (guards.ok && (guards.repetitive || guards.aiTellHits.length > 0 || guards.excessiveEmojis) && analysis.suggested_response) {
+    if (
+      guards.ok &&
+      !ruleMatch.renderedReply &&
+      (guards.repetitive || guards.aiTellHits.length > 0 || guards.excessiveEmojis) &&
+      analysis.suggested_response
+    ) {
       const rewritten = await rewriteCommentReply({
         workspaceId: wsId,
         draftReply: guards.sanitizedReply,
@@ -361,7 +409,8 @@ async function ingestAndProcessComment({
           replyText: rewritten,
           factsBlock: knowledgeResult.factsBlock,
           postContextText: `${context.postContext.postTitle || ''}\n${context.postContext.postCaption || ''}`,
-          recentReplies: context.recentAiReplies
+          recentReplies: context.recentAiReplies,
+          allowedUrls
         });
       }
     }
@@ -372,7 +421,12 @@ async function ingestAndProcessComment({
       analysis,
       guards,
       knowledgeResult,
-      context: { ...context, isOwnReply }
+      context: {
+        ...context,
+        isOwnReply,
+        ruleOverride: ruleMatch.matchedRule,
+        deliveryCheck: ruleMatch.delivery
+      }
     });
 
     // 8. Save analysis
@@ -460,11 +514,14 @@ async function ingestAndProcessComment({
       const draftId = crypto.randomUUID();
       const draftText = guards.sanitizedReply || analysis.suggested_response || 'Escalated for human review — please respond manually.';
       const idempotencyKey = `comment_reply:${wsId}:${channel.platform}:${platformCommentId}`;
+      const deliveryChannel = ruleMatch.delivery?.deliveryChannel || 'public_reply';
+      const deliveryFallbackUsed = Boolean(ruleMatch.delivery?.fallbackUsed);
       draft = await queryOne(
         `INSERT INTO comment_reply_drafts (
           id, workspace_id, social_comment_id, channel_id, platform,
-          draft_text, status, idempotency_key, approved_by, approved_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+          draft_text, status, idempotency_key, approved_by, approved_at,
+          matched_rule_id, delivery_channel, delivery_fallback_used
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         RETURNING *`,
         [
           draftId,
@@ -476,13 +533,30 @@ async function ingestAndProcessComment({
           draftStatus,
           idempotencyKey,
           approvedBy,
-          approvedAt
+          approvedAt,
+          ruleMatch.matchedRule?.id || null,
+          deliveryChannel,
+          deliveryFallbackUsed
         ]
       );
       await execute(
         `INSERT INTO comment_events (workspace_id, social_comment_id, draft_id, event_type, actor_id, message, metadata_json)
-         VALUES ($1, $2, $3, 'reply_generated', 'comment_agent', 'Grounded reply draft generated.', $4::jsonb)`,
-        [wsId, socialComment.id, draft.id, JSON.stringify({ decision: policy.decision })]
+         VALUES ($1, $2, $3, 'reply_generated', 'comment_agent', $4, $5::jsonb)`,
+        [
+          wsId,
+          socialComment.id,
+          draft.id,
+          ruleMatch.matchedRule
+            ? `Reply generated via rule "${ruleMatch.matchedRule.name}" (${ruleMatch.matchReason}).`
+            : 'Grounded reply draft generated.',
+          JSON.stringify({
+            decision: policy.decision,
+            matchedRuleId: ruleMatch.matchedRule?.id || null,
+            deliveryChannel,
+            deliveryFallbackUsed,
+            unsupportedReason: ruleMatch.delivery?.unsupportedReason || null
+          })
+        ]
       );
     }
 

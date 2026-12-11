@@ -6,7 +6,7 @@ const { cancelAiRequest } = require('./ai');
 const { enqueueJob } = require('../jobs/boss');
 const { QUEUES } = require('../jobs/queues');
 const { approveToolExecution, cancelToolExecution } = require('./toolGateway');
-const { planMission } = require('./missionPlanner');
+const { planMission, validatePlanTasks } = require('./missionPlanner');
 const { executeMissionReadyBatch, abortActiveMissionExecution } = require('./missionExecutor');
 const { verifyMissionExecution } = require('./missionVerifier');
 const { attemptTaskRecovery } = require('./missionRecovery');
@@ -119,6 +119,19 @@ async function transitionMissionStatus(mission, toState, {
 }
 
 async function persistPlannedTasks(mission, planResult, { existingCompletedKeys = new Set(), replanSuffix = null } = {}) {
+  try {
+    validatePlanTasks({
+      tasks: planResult?.tasks,
+      completedTaskKeys: existingCompletedKeys,
+      validateToolInputs: true
+    });
+  } catch (validationErr) {
+    throw new MissionError(validationErr.message, {
+      statusCode: 400,
+      code: 'INVALID_PLAN'
+    });
+  }
+
   const createdTasks = [];
   const replanGen = Number(mission.replan_count || 0);
 

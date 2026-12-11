@@ -65,6 +65,7 @@ function runReplyGroundingAndSafetyGuards({
   postContextText = '',
   recentReplies = [],
   sensitiveValues = [],
+  allowedUrls = [],
   maxChars = 600
 }) {
   const raw = String(replyText || '').trim();
@@ -74,6 +75,7 @@ function runReplyGroundingAndSafetyGuards({
       sanitizedReply: '',
       unbackedNumbers: [],
       unbackedQuotes: [],
+      unbackedUrls: [],
       commitments: [],
       sensitiveHits: [],
       repetitive: false,
@@ -121,10 +123,22 @@ function runReplyGroundingAndSafetyGuards({
     }
   }
 
-  // 4. Secret / Sensitive Material Guard
+  // 4. Unbacked URL Guard: prevent LLM from inventing external product/checkout links
+  const foundUrls = scrubbed.match(/https?:\/\/[^\s<>"')]+/gi) || [];
+  const allowedUrlSet = new Set(
+    (allowedUrls || []).map((u) => String(u || '').trim().toLowerCase().replace(/\/+$/, '')).filter(Boolean)
+  );
+  const unbackedUrls = foundUrls.filter((rawUrl) => {
+    const cleanUrl = String(rawUrl || '').trim().toLowerCase().replace(/[.,!?;:]+$/, '').replace(/\/+$/, '');
+    if (allowedUrlSet.has(cleanUrl)) return false;
+    if (referenceCorpus.includes(cleanUrl)) return false;
+    return true;
+  });
+
+  // 5. Secret / Sensitive Material Guard
   const sensitiveHits = SENSITIVE_CONTENT_PATTERNS.filter((re) => re.test(scrubbed)).map((r) => r.source);
 
-  // 5. Anti-Repetition Variance Guard (adapted from comment_bot._too_similar + opensetter)
+  // 6. Anti-Repetition Variance Guard (adapted from comment_bot._too_similar + opensetter)
   const repetitive = (recentReplies || []).some((old) => {
     const normCand = normalizeText(scrubbed);
     const normOld = normalizeText(old);
@@ -132,7 +146,7 @@ function runReplyGroundingAndSafetyGuards({
     return tokenJaccardSimilarity(scrubbed, old) >= 0.75;
   });
 
-  // 6. Excessive emoji check (> 3 emojis fails style check)
+  // 7. Excessive emoji check (> 3 emojis fails style check)
   const emojiMatches = scrubbed.match(/\p{Extended_Pictographic}/gu) || [];
   const excessiveEmojis = emojiMatches.length > 3;
 
@@ -141,16 +155,23 @@ function runReplyGroundingAndSafetyGuards({
   const reasons = [];
   if (unbackedNumbers.length > 0) reasons.push(`unbacked_numbers:${unbackedNumbers.join(',')}`);
   if (unbackedQuotes.length > 0) reasons.push('unbacked_quotes');
+  if (unbackedUrls.length > 0) reasons.push(`unbacked_urls:${unbackedUrls.join(',')}`);
   if (commitments.length > 0) reasons.push(`unbacked_commitments:${commitments.join(',')}`);
   if (sensitiveHits.length > 0) reasons.push('sensitive_or_secret_material');
   if (repetitive) reasons.push('repetitive_reply');
   if (excessiveEmojis) reasons.push('excessive_emojis');
 
   return {
-    ok: unbackedNumbers.length === 0 && unbackedQuotes.length === 0 && commitments.length === 0 && sensitiveHits.length === 0,
+    ok:
+      unbackedNumbers.length === 0 &&
+      unbackedQuotes.length === 0 &&
+      unbackedUrls.length === 0 &&
+      commitments.length === 0 &&
+      sensitiveHits.length === 0,
     sanitizedReply: scrubbed,
     unbackedNumbers,
     unbackedQuotes,
+    unbackedUrls,
     commitments,
     sensitiveHits,
     repetitive,

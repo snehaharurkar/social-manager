@@ -1,19 +1,20 @@
 import React, { useState } from 'react';
-import { 
-  LayoutDashboard, 
+import {
+  LayoutDashboard,
   Share2,
-  MessageSquare, 
-  Users, 
-  Zap, 
-  PhoneCall, 
-  TrendingUp, 
-  Tv2, 
+  Calendar,
+  MessageSquare,
+  Sparkles,
+  Users,
+  Zap,
+  PhoneCall,
+  TrendingUp,
+  Tv2,
   Bell,
-  History, 
-  Settings, 
-  Sparkles, 
-  ChevronLeft, 
-  ChevronRight, 
+  History,
+  Settings,
+  ChevronLeft,
+  ChevronRight,
   X,
   Bot,
   Send,
@@ -42,33 +43,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
   leadAlertsCount = 0,
   unreadNotificationsCount = 0,
   mobileMenuOpen = false,
-  onCloseMobileMenu,
-  onOpenCopilot
+  onCloseMobileMenu
 }) => {
   const [collapsed, setCollapsed] = useState(false);
 
-  // Feature-centric, platform-independent Workspace navigation
+  // Full workspace navigation across all existing SocialManager modules
   const workspaceItems = [
-    { 
-      id: 'overview', 
-      label: 'Overview', 
-      icon: LayoutDashboard 
+    {
+      id: 'overview',
+      label: 'Overview',
+      icon: LayoutDashboard
     },
-    { 
-      id: 'content-publishing', 
-      label: 'Content & Publishing', 
-      icon: Share2,
+    {
+      id: 'content-publishing',
+      label: 'Content & Publishing',
+      icon: Share2
+    },
+    {
+      id: 'calendar-queue',
+      label: 'Calendar & Queue',
+      icon: Calendar,
       badge: pendingPostsCount > 0 ? pendingPostsCount : undefined,
       badgeColor: 'bg-purple-100 text-purple-800'
     },
     {
-      id: 'knowledge',
-      label: 'Knowledge Hub',
-      icon: Database
-    },
-    { 
-      id: 'inbox', 
-      label: 'Unified Inbox', 
+      id: 'inbox',
+      label: 'Unified Inbox',
       icon: MessageSquare,
       badge: unrepliedCount > 0 ? unrepliedCount : undefined,
       badgeColor: 'bg-indigo-100 text-indigo-800'
@@ -80,78 +80,81 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge: 'AI',
       badgeColor: 'bg-indigo-100 text-indigo-800'
     },
-    { 
-      id: 'crm', 
-      label: 'Leads & CRM', 
+    {
+      id: 'automations',
+      label: 'Social Media Automation',
+      icon: Zap
+    },
+    {
+      id: 'analytics',
+      label: 'Analytics',
+      icon: TrendingUp
+    },
+    {
+      id: 'knowledge',
+      label: 'Knowledge Hub',
+      icon: Database
+    },
+    {
+      id: 'telegram',
+      label: 'Telegram Bot & Hub',
+      icon: Send
+    },
+    {
+      id: 'whatsapp',
+      label: 'WhatsApp Automation',
+      icon: Bot,
+      badge: 'AI',
+      badgeColor: 'bg-emerald-100 text-emerald-800'
+    },
+    {
+      id: 'email',
+      label: 'Email Automation',
+      icon: Mail
+    },
+    {
+      id: 'calling',
+      label: 'AI Calling Agent',
+      icon: PhoneCall
+    },
+    {
+      id: 'crm',
+      label: 'Leads & CRM',
       icon: Users,
       badge: leadAlertsCount > 0 ? leadAlertsCount : undefined,
       badgeColor: 'bg-emerald-100 text-emerald-800'
-    },
-    { 
-      id: 'automations', 
-      label: 'AI Automations', 
-      icon: Zap 
     },
     {
       id: 'missions',
       label: 'Mission Control',
       icon: Rocket
-    },
-    {
-      id: 'telegram', 
-      label: 'Telegram Bot & Hub', 
-      icon: Send 
-    },
-    { 
-      id: 'email', 
-      label: 'Email Automation', 
-      icon: Mail 
-    },
-    { 
-      id: 'whatsapp', 
-      label: 'WhatsApp Automation', 
-      icon: Bot,
-      badge: 'AI',
-      badgeColor: 'bg-emerald-100 text-emerald-800'
-    },
-    { 
-      id: 'calling', 
-      label: 'AI Calling Agent', 
-      icon: PhoneCall,
-      badge: 'Active',
-      badgeColor: 'bg-sky-100 text-sky-800'
-    },
-    { 
-      id: 'analytics', 
-      label: 'Analytics', 
-      icon: TrendingUp 
-    },
+    }
   ];
 
   // Management navigation
   const managementItems = [
-    { 
-      id: 'channels', 
-      label: 'Connected Accounts', 
-      icon: Tv2 
+    {
+      id: 'channels',
+      label: 'Connected Accounts',
+      icon: Tv2
     },
-    { 
-      id: 'notifications', 
-      label: 'Notifications', 
+    {
+      id: 'notifications',
+      label: 'Notifications',
       icon: Bell,
       badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : undefined,
       badgeColor: 'bg-rose-100 text-rose-800'
     },
-    { 
-      id: 'activity', 
-      label: 'Activity Log', 
-      icon: History 
+    {
+      id: 'activity',
+      label: 'Activity Log',
+      icon: History
     },
-    { 
-      id: 'settings', 
-      label: 'Settings', 
-      icon: Settings 
-    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      icon: Settings
+    }
   ];
 
   const handleTabClick = (tabId: string) => {
@@ -168,10 +171,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
       {items.map((item) => {
         const Icon = item.icon;
-        // Also support mapping legacy tab IDs if still passed
-        const isActive = currentTab === item.id || 
-          (item.id === 'content-publishing' && (currentTab === 'scheduler' || currentTab === 'content-studio'));
-        
+        const isActive = currentTab === item.id ||
+          (item.id === 'content-publishing' && currentTab === 'content-studio') ||
+          (item.id === 'calendar-queue' && currentTab === 'scheduler');
+
         return (
           <button
             key={item.id}
@@ -254,22 +257,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </nav>
 
-      {/* AI Copilot & Status Footer */}
-      <div className="p-3 border-t border-slate-100 space-y-2">
-        {onOpenCopilot && (
-          <button
-            onClick={onOpenCopilot}
-            className={`w-full flex items-center ${collapsed ? 'justify-center p-2' : 'justify-between px-3 py-2'} bg-gradient-to-r from-indigo-50 to-purple-50 hover:from-indigo-100 hover:to-purple-100 border border-indigo-100 rounded-xl text-indigo-700 text-xs font-semibold transition shadow-xs group`}
-          >
-            <div className="flex items-center gap-2">
-              <Bot className="w-4 h-4 text-indigo-600 group-hover:scale-110 transition-transform" />
-              {!collapsed && <span>AI Copilot</span>}
-            </div>
-            {!collapsed && <span className="text-[10px] bg-indigo-200/60 px-1.5 py-0.5 rounded text-indigo-800">Ask</span>}
-          </button>
-        )}
-
-        {!collapsed && (
+      {/* Platform Status Footer */}
+      {!collapsed && (
+        <div className="p-3 border-t border-slate-100">
           <div className="p-2.5 bg-slate-50 border border-slate-100 rounded-xl">
             <div className="flex items-center justify-between text-[11px] text-slate-600 font-medium">
               <span className="flex items-center gap-1.5">
@@ -278,10 +268,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
               <span className="text-[10px] text-slate-400 font-mono">v1.3</span>
             </div>
-            <p className="text-[10px] text-slate-400 mt-0.5">YouTube · Instagram · Telegram</p>
+            <p className="text-[10px] text-slate-400 mt-0.5">YouTube · Instagram · Telegram · Email</p>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 
@@ -295,7 +285,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 md:hidden flex">
-          <div 
+          <div
             onClick={onCloseMobileMenu}
             className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs transition-opacity"
           />

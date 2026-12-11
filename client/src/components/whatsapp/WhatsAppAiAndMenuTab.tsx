@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import type { WhatsAppAccount } from '../../types';
+import { MultiFileUploader } from '../MultiFileUploader';
 
 interface WhatsAppAiAndMenuTabProps {
   accounts: WhatsAppAccount[];
@@ -40,6 +41,8 @@ export const WhatsAppAiAndMenuTab: React.FC<WhatsAppAiAndMenuTabProps> = ({
 
   const [knowledge, setKnowledge] = useState<any[]>([]);
   const [kbForm, setKbForm] = useState({ title: '', source_type: 'faq', content: '', tags: '' });
+  const [kbBatchFiles, setKbBatchFiles] = useState<File[]>([]);
+  const [ingestingBatch, setIngestingBatch] = useState(false);
 
   const [simPhone, setSimPhone] = useState('919876543210');
   const [simName, setSimName] = useState('Riya Sharma');
@@ -111,16 +114,48 @@ export const WhatsAppAiAndMenuTab: React.FC<WhatsAppAiAndMenuTabProps> = ({
     }
   };
 
-  const handleKbFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    setKbForm((prev) => ({
-      ...prev,
-      title: prev.title || file.name.replace(/\.[^.]+$/, ''),
-      source_type: 'document',
-      content: text.slice(0, 15000)
-    }));
+  const handleKbFilesSelected = async (files: File[]) => {
+    setKbBatchFiles(files);
+    if (files.length === 1) {
+      const file = files[0];
+      const text = await file.text();
+      setKbForm((prev) => ({
+        ...prev,
+        title: prev.title || file.name.replace(/\.[^.]+$/, ''),
+        source_type: 'document',
+        content: text.slice(0, 15000)
+      }));
+    }
+  };
+
+  const handleBulkSaveKnowledgeFiles = async () => {
+    if (kbBatchFiles.length === 0) return;
+    setIngestingBatch(true);
+    let saved = 0;
+    const failed: string[] = [];
+    for (const file of kbBatchFiles) {
+      try {
+        const text = await file.text();
+        if (!text.trim()) throw new Error('File is empty');
+        await api.saveWhatsAppKnowledge({
+          title: file.name.replace(/\.[^.]+$/, ''),
+          source_type: 'document',
+          content: text.slice(0, 15000),
+          tags: kbForm.tags || '',
+          account_id: targetAcct?.id || ''
+        });
+        saved += 1;
+      } catch (err: any) {
+        failed.push(`${file.name}: ${err.message || 'failed'}`);
+      }
+    }
+    setIngestingBatch(false);
+    if (saved > 0) {
+      await loadKnowledge();
+      onNotify('ok', `Added ${saved} document(s) to WhatsApp AI knowledge.${failed.length ? ` Failed: ${failed.join('; ')}` : ''}`);
+    } else if (failed.length > 0) {
+      onNotify('err', `Failed to save knowledge files: ${failed.join('; ')}`);
+    }
   };
 
   const handleAddMenuOption = () => {
@@ -452,18 +487,34 @@ export const WhatsAppAiAndMenuTab: React.FC<WhatsAppAiAndMenuTabProps> = ({
           <form onSubmit={handleAddKnowledge} className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 space-y-3.5">
             <h3 className="text-sm font-bold text-slate-900">Add Knowledge Source (FAQs / Docs / Catalog)</h3>
             <input required value={kbForm.title} onChange={(e) => setKbForm({ ...kbForm, title: e.target.value })} placeholder="Source Title (e.g. Pricing FAQ)" className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl" />
-            <div className="grid grid-cols-2 gap-2">
-              <select value={kbForm.source_type} onChange={(e) => setKbForm({ ...kbForm, source_type: e.target.value })} className="px-3 py-2 text-xs border border-slate-200 rounded-xl">
-                <option value="faq">Business FAQ</option>
-                <option value="product">Product Details</option>
-                <option value="document">Uploaded Document</option>
-                <option value="policy">Store / Booking Policy</option>
-              </select>
-              <label className="px-3 py-2 border border-slate-200 rounded-xl text-xs font-semibold text-center cursor-pointer hover:bg-slate-50">
-                Upload .txt/.md/.csv
-                <input type="file" accept=".txt,.md,.csv,.json" onChange={handleKbFileUpload} className="hidden" />
-              </label>
-            </div>
+            <select value={kbForm.source_type} onChange={(e) => setKbForm({ ...kbForm, source_type: e.target.value })} className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl">
+              <option value="faq">Business FAQ</option>
+              <option value="product">Product Details</option>
+              <option value="document">Uploaded Document</option>
+              <option value="policy">Store / Booking Policy</option>
+            </select>
+            <MultiFileUploader
+              compact
+              ariaLabel="Upload WhatsApp knowledge documents"
+              multiple
+              maxFiles={10}
+              maxFileSizeBytes={5 * 1024 * 1024}
+              accept=".txt,.md,.markdown,.csv,.json"
+              allowedExtensions={['.txt', '.md', '.markdown', '.csv', '.json']}
+              hint="Select 1 file to edit in form, or multiple .txt/.md/.csv/.json docs for bulk save"
+              externalBusy={ingestingBatch}
+              onFilesChange={(valid) => void handleKbFilesSelected(valid)}
+            />
+            {kbBatchFiles.length > 1 && (
+              <button
+                type="button"
+                disabled={ingestingBatch}
+                onClick={handleBulkSaveKnowledgeFiles}
+                className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold disabled:opacity-50"
+              >
+                {ingestingBatch ? 'Saving Multiple Documents...' : `Save ${kbBatchFiles.length} Documents Separately`}
+              </button>
+            )}
             <textarea required rows={7} value={kbForm.content} onChange={(e) => setKbForm({ ...kbForm, content: e.target.value })} placeholder="Paste FAQs, prices, refund policy, or product specs..." className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl" />
             <button type="submit" className="w-full py-2.5 bg-emerald-600 text-white rounded-xl text-xs font-bold">Add to Knowledge Base</button>
           </form>

@@ -71,6 +71,34 @@ export interface TelegramBotAccount extends Channel {
   subscribersCount?: number;
 }
 
+export interface UploadedMediaFile {
+  filename: string;
+  originalName: string;
+  size: number;
+  mimeType: string;
+  mediaType: 'video' | 'image' | 'document' | 'audio';
+  url: string;
+  localPath?: string;
+  assetId?: string;
+  storageDriver?: string;
+}
+
+export interface TelegramMediaItem {
+  url: string;
+  type: 'photo' | 'video' | 'document';
+  name?: string;
+  mimeType?: string;
+  size?: number;
+}
+
+export interface PostMediaItem {
+  url: string;
+  media_type: 'image' | 'video' | 'document';
+  name?: string;
+  mime_type?: string;
+  size?: number;
+}
+
 export interface TelegramMessageDraft {
   id?: number;
   botChannelId: string;
@@ -85,6 +113,7 @@ export interface TelegramMessageDraft {
   title: string;
   content: string;
   mediaUrl: string;
+  mediaItems?: TelegramMediaItem[];
   linkUrl: string;
   disableLinkPreview: boolean;
   keyboardType: 'none' | 'inline' | 'reply';
@@ -122,8 +151,10 @@ export interface ScheduledPost {
   title?: string;
   content: string;
   media_url?: string;
+  media_items?: PostMediaItem[];
+  media_items_json?: string | PostMediaItem[];
   privacy_status?: 'public' | 'unlisted' | 'private';
-  media_type?: 'video' | 'image' | 'text';
+  media_type?: 'video' | 'image' | 'text' | 'carousel' | 'media_group';
   hashtags?: string;
   link_url?: string;
   platform_meta_json?: string;
@@ -709,7 +740,8 @@ export interface PlatformPostOverride {
   title?: string;
   content?: string;
   media_url?: string;
-  media_type?: 'video' | 'image' | 'text';
+  media_items?: PostMediaItem[];
+  media_type?: 'video' | 'image' | 'text' | 'carousel' | 'media_group';
   privacy_status?: 'public' | 'unlisted' | 'private';
   hashtags?: string;
   link_url?: string;
@@ -726,6 +758,7 @@ export interface MultiPublishRequest {
   title?: string;
   content?: string;
   media_url?: string;
+  media_items?: PostMediaItem[];
   media_type?: string;
   scheduled_at?: string;
   privacy_status?: string;
@@ -1297,4 +1330,76 @@ export interface CommentEngagementAnalytics {
   byIntent: Array<{ intent: string; count: number }>;
   bySentiment: Array<{ sentiment: string; count: number }>;
   topKnowledgeGaps: Array<{ gap: string; count: number }>;
+}
+
+export interface PlatformCommentCapability {
+  platform: string;
+  provider: string;
+  monitoring: boolean;
+  publicReply: boolean;
+  privateDm: boolean;
+  monitoringReason?: string | null;
+  publicReplyReason?: string | null;
+  privateDmReason?: string | null;
+}
+
+export type CommentAutomationRuleType = 'link_automation' | 'ai_reply';
+export type CommentDeliveryMode = 'public_reply' | 'private_dm' | 'dm_with_public_fallback';
+
+export interface CommentAutomationRule {
+  id: string;
+  workspace_id: string;
+  name: string;
+  enabled: boolean;
+  rule_type: CommentAutomationRuleType;
+  channel_ids: string[];
+  post_scope: 'all' | 'specific';
+  post_ids: string[];
+  trigger_phrases: string[];
+  trigger_intents: string[];
+  destination_url?: string | null;
+  reply_template?: string | null;
+  delivery_mode: CommentDeliveryMode;
+  autonomy_mode: 'approval_required' | 'autonomous';
+  knowledge_source_ids: string[];
+  match_count: number;
+  last_triggered_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommentAutomationTestResult {
+  success: boolean;
+  dryRun: boolean;
+  analysis: {
+    intent: string;
+    sentiment: string;
+    language: string;
+    confidence: number;
+    knowledge_gaps: string[];
+  };
+  matchedRule: {
+    id: string;
+    name: string;
+    rule_type: string;
+    matchReason?: string | null;
+    destination_url?: string | null;
+  } | null;
+  replyText: string;
+  knowledgeSources: Array<{ id: string; title: string; category: string }>;
+  delivery: {
+    deliveryChannel: string;
+    fallbackUsed: boolean;
+    supported: boolean;
+    unsupportedReason?: string | null;
+    capabilities: PlatformCommentCapability;
+  };
+  policy: {
+    decision: string;
+    recommendedAction: string;
+    requiresApproval: boolean;
+    riskLevel: string;
+    reasons: string[];
+  };
+  guards?: Record<string, any>;
 }

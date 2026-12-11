@@ -163,19 +163,21 @@ async function resolveBoundedAutonomousCommentApproval(workspaceId, input) {
 
   try {
     return await queryOne(
-      `SELECT d.id AS draft_id, s.updated_by
+      `SELECT d.id AS draft_id, COALESCE(s.updated_by, d.approved_by) AS updated_by
        FROM social_comments sc
-       JOIN comment_agent_settings s
-         ON s.workspace_id = sc.workspace_id AND s.channel_id = sc.channel_id
        JOIN comment_reply_drafts d
          ON d.social_comment_id = sc.id AND d.workspace_id = sc.workspace_id
+       LEFT JOIN comment_agent_settings s
+         ON s.workspace_id = sc.workspace_id AND s.channel_id = sc.channel_id
+       LEFT JOIN comment_automation_rules r
+         ON r.id = d.matched_rule_id AND r.workspace_id = sc.workspace_id
        LEFT JOIN comment_analysis ca
          ON ca.social_comment_id = sc.id AND ca.workspace_id = sc.workspace_id
        WHERE sc.workspace_id = $1
          AND (sc.platform_comment_id = $2 OR sc.id::text = $2)
          AND sc.is_own_reply = FALSE
-         AND s.autonomy_mode = 'autonomous'
-         AND s.emergency_paused = FALSE
+         AND COALESCE(s.emergency_paused, FALSE) = FALSE
+         AND (s.autonomy_mode = 'autonomous' OR (r.enabled = TRUE AND r.autonomy_mode = 'autonomous'))
          AND d.status IN ('approved', 'publishing')
          AND COALESCE(ca.requires_approval, TRUE) = FALSE
          AND COALESCE(d.final_text, d.draft_text) = $3
@@ -259,7 +261,7 @@ async function evaluateToolAuthorization({
   }
 
   if (mode === 'AUTONOMOUS') {
-    if (tool.id === 'social.comments.reply' && validatedInput) {
+    if ((tool.id === 'social.comments.reply' || tool.id === 'social.comments.private_dm') && validatedInput) {
       const bounded = await resolveBoundedAutonomousCommentApproval(wsId, validatedInput);
       if (bounded) {
         return {

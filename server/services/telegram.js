@@ -485,6 +485,216 @@ function guessMimeType(filePath, fallback) {
   return map[ext] || fallback || 'application/octet-stream';
 }
 
+const TELEGRAM_MEDIA_GROUP_LIMIT = 10;
+
+function inferTelegramMediaKind(item = {}, fallbackType = 'text') {
+  const explicit = String(item.type || item.mediaType || '').toLowerCase();
+  if (explicit === 'photo' || explicit === 'image') return 'photo';
+  if (explicit === 'video') return 'video';
+  if (explicit === 'document') return 'document';
+  const url = String(item.url || item.mediaUrl || '').toLowerCase();
+  const mime = String(item.mimeType || '').toLowerCase();
+  if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)(\?|#|$)/i.test(url)) return 'photo';
+  if (mime.startsWith('video/') || /\.(mp4|mov|avi|mkv|webm|m4v)(\?|#|$)/i.test(url)) return 'video';
+  if (fallbackType === 'photo' || fallbackType === 'image') return 'photo';
+  if (fallbackType === 'video') return 'video';
+  return 'document';
+}
+
+function normalizeTelegramMediaItems(mediaItems = [], fallbackMediaUrl = '', fallbackType = 'text') {
+  const normalized = [];
+  if (Array.isArray(mediaItems)) {
+    for (const raw of mediaItems) {
+      if (!raw) continue;
+      const item = typeof raw === 'string' ? { url: raw } : raw;
+      const url = String(item.url || item.mediaUrl || '').trim();
+      if (!url || url === 'null' || url === 'undefined') continue;
+      normalized.push({
+        url,
+        type: inferTelegramMediaKind(item, fallbackType),
+        name: item.name || item.originalName || path.basename(url.split('?')[0]) || 'file',
+        mimeType: item.mimeType || undefined,
+        size: Number.isFinite(Number(item.size)) ? Number(item.size) : undefined
+      });
+    }
+  }
+  const cleanFallback = String(fallbackMediaUrl || '').trim();
+  if (normalized.length === 0 && cleanFallback && cleanFallback !== 'null' && cleanFallback !== 'undefined') {
+    normalized.push({
+      url: cleanFallback,
+      type: inferTelegramMediaKind({ url: cleanFallback }, fallbackType),
+      name: path.basename(cleanFallback.split('?')[0]) || 'file'
+    });
+  }
+  return normalized;
+}
+
+/**
+ * Splits normalized media items into Telegram Bot API compatible send batches.
+ * Telegram sendMediaGroup rules:
+ * - Photos and videos can share a media group (2..10 items).
+ * - Documents CANNOT be mixed with photos or videos inside a sendMediaGroup; documents can only group with other documents (2..10 items).
+ * - More than 10 compatible items are chunked across multiple sendMediaGroup / single sends.
+ */
+function planTelegramMediaBatches(mediaItems = []) {
+  const items = normalizeTelegramMediaItems(mediaItems);
+  if (items.length === 0) {
+    return { batches: [], warnings: [], hasMixedDocumentAndVisual: false, totalItems: 0 };
+  }
+
+  const hasVisual = items.some((i) => i.type === 'photo' || i.type === 'video');
+  const hasDocument = items.some((i) => i.type === 'document');
+  const warnings = [];
+
+  if (hasVisual && hasDocument) {
+    warnings.push(
+      'Telegram does not allow mixing documents with photos or videos in a single media group. Visual media and documents will be sent in separate compatible batches.'
+    );
+  }
+
+  const groups = [];
+  if (hasVisual && hasDocument) {
+    // Keep visual album and document album separated cleanly
+    groups.push({ groupType: 'visual', items: items.filter((i) => i.type === 'photo' || i.type === 'video') });
+    groups.push({ groupType: 'document', items: items.filter((i) => i.type === 'document') });
+  } else {
+    groups.push({ groupType: hasDocument ? 'document' : 'visual', items });
+  }
+
+  let chunked = false;
+  const batches = [];
+  for (const grp of groups) {
+    for (let i = 0; i < grp.items.length; i += TELEGRAM_MEDIA_GROUP_LIMIT) {
+      const slice = grp.items.slice(i, i + TELEGRAM_MEDIA_GROUP_LIMIT);
+      if (grp.items.length > TELEGRAM_MEDIA_GROUP_LIMIT) chunked = true;
+      batches.push({
+        kind: slice.length === 1 ? 'single' : 'media_group',
+        mediaGroupType: slice.length === 1 ? 'single' : grp.groupType,
+        items: slice
+      });
+    }
+  }
+
+  if (chunked) {
+    warnings.push(
+      `Telegram media groups allow at most ${TELEGRAM_MEDIA_GROUP_LIMIT} items per message. Your selection will be sent across ${batches.length} batches.`
+    );
+  }
+
+  return {
+    batches,
+    warnings,
+    hasMixedDocumentAndVisual: hasVisual && hasDocument,
+    totalItems: items.length
+  };
+}
+
+async function sendTelegramMediaGroup({
+  chatId,
+  botChannelId = null,
+  destinationId = null,
+  items = [],
+  caption = '',
+  customToken = null,
+  recordInMessages = true,
+  senderName = 'Telegram Publisher',
+  workspaceId = null
+}) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const resolved = !customToken || botChannelId || destinationId
+    ? await resolveBotChannelRow({ botChannelId, destinationId, workspaceId: wsId })
+    : { bot: null, dest: null };
+  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  if (!token) throw new Error('Telegram Bot Token is not configured. Please connect your bot first.');
+
+  const rawChat = chatId || resolved.dest?.chat_id || '';
+  const targetChatId = await normalizeTargetChatId(rawChat, wsId);
+  if (!targetChatId) throw new Error('Target Telegram Chat or Channel ID is required.');
+  const effectiveBotId = botChannelId || resolved.bot?.id || '';
+
+  if (!Array.isArray(items) || items.length < 2 || items.length > TELEGRAM_MEDIA_GROUP_LIMIT) {
+    throw new Error(`Telegram sendMediaGroup requires between 2 and ${TELEGRAM_MEDIA_GROUP_LIMIT} compatible items.`);
+  }
+
+  const formData = new FormData();
+  formData.append('chat_id', targetChatId);
+  const mediaDescriptors = [];
+  let hasUploadFiles = false;
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const tgType = item.type === 'video' ? 'video' : item.type === 'document' ? 'document' : 'photo';
+    const localPath = await resolveUploadPath(item.url, wsId);
+    const descriptor = { type: tgType };
+
+    if (localPath && fs.existsSync(localPath)) {
+      const attachKey = `file_${idx}`;
+      const buffer = fs.readFileSync(localPath);
+      const mime = item.mimeType || guessMimeType(localPath);
+      formData.append(attachKey, new Blob([buffer], { type: mime }), path.basename(localPath));
+      descriptor.media = `attach://${attachKey}`;
+      hasUploadFiles = true;
+    } else if (item.url && /^https?:\/\//i.test(String(item.url).trim())) {
+      descriptor.media = String(item.url).trim();
+    } else {
+      throw new Error(`Media file or URL not found for Telegram ${tgType}: "${item.url}"`);
+    }
+
+    if (idx === 0 && caption) {
+      descriptor.caption = caption.length > 1024 ? `${caption.slice(0, 1020)}...` : caption;
+      descriptor.parse_mode = 'HTML';
+    }
+    mediaDescriptors.push(descriptor);
+  }
+
+  let res;
+  if (hasUploadFiles) {
+    formData.append('media', JSON.stringify(mediaDescriptors));
+    res = await fetch(`${TG_API_BASE}/bot${token}/sendMediaGroup`, { method: 'POST', body: formData });
+  } else {
+    res = await fetch(`${TG_API_BASE}/bot${token}/sendMediaGroup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: targetChatId, media: mediaDescriptors })
+    });
+  }
+
+  const resultData = await res.json().catch(() => ({}));
+  if (!res.ok || !resultData.ok) {
+    throw new Error(`Telegram sendMediaGroup failed: ${resultData.description || `HTTP ${res.status}`}`);
+  }
+
+  const sentMessages = Array.isArray(resultData.result) ? resultData.result : [resultData.result];
+  const firstMsgId = String(sentMessages[0]?.message_id || `tg_group_${Date.now()}`);
+  const messageIds = sentMessages.map((m) => String(m?.message_id || '')).filter(Boolean);
+
+  if (recordInMessages) {
+    await execute(
+      `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, media_url)
+       VALUES ($1,$2,$3,$4,'outbound',$5,$6,'delivered',0,$7,$8)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        firstMsgId,
+        wsId,
+        String(targetChatId),
+        effectiveBotId,
+        senderName,
+        caption ? caption.replace(/<[^>]*>/g, '') : `[Media Group: ${items.length} files]`,
+        items[0].type,
+        items[0].url
+      ]
+    );
+  }
+
+  return {
+    success: true,
+    messageId: firstMsgId,
+    messageIds,
+    chatId: targetChatId,
+    result: resultData.result
+  };
+}
+
 async function sendRichTelegramMessage({
   chatId,
   botChannelId = null,
@@ -493,6 +703,7 @@ async function sendRichTelegramMessage({
   title = '',
   content = '',
   mediaUrl = '',
+  mediaItems = [],
   linkUrl = '',
   disableLinkPreview = false,
   replyMarkup = null,
@@ -529,25 +740,102 @@ async function sendRichTelegramMessage({
     bodyText += bodyText ? `\n\n${escapeTelegramHtml(String(linkUrl).trim())}` : escapeTelegramHtml(String(linkUrl).trim());
   }
 
-  const cleanType = messageType === 'image' ? 'photo' : messageType;
-  const hasMedia = Boolean(mediaUrl && String(mediaUrl).trim() && cleanType !== 'text');
+  const normalizedItems = normalizeTelegramMediaItems(mediaItems, mediaUrl, messageType);
+  const markup = buildTelegramReplyMarkup(replyMarkup);
+
+  if (normalizedItems.length > 1) {
+    const plan = planTelegramMediaBatches(normalizedItems);
+    const captionForFirst = bodyText.length > 1024 ? `${bodyText.slice(0, 1020)}...` : bodyText;
+    const messageIds = [];
+    let firstResult = null;
+
+    for (let i = 0; i < plan.batches.length; i++) {
+      const batch = plan.batches[i];
+      const isLastBatch = i === plan.batches.length - 1;
+      if (batch.kind === 'single') {
+        const single = batch.items[0];
+        const singleOut = await sendRichTelegramMessage({
+          chatId: targetChatId,
+          botChannelId: effectiveBotId || null,
+          destinationId,
+          messageType: single.type,
+          content: i === 0 ? (captionForFirst || '') : '',
+          mediaUrl: single.url,
+          replyMarkup: isLastBatch ? replyMarkup : null,
+          customToken: token,
+          recordInMessages: recordInMessages && i === 0,
+          senderName,
+          rawHtml: true,
+          workspaceId: wsId
+        });
+        messageIds.push(singleOut.messageId);
+        if (!firstResult) firstResult = singleOut;
+      } else {
+        const groupOut = await sendTelegramMediaGroup({
+          chatId: targetChatId,
+          botChannelId: effectiveBotId || null,
+          destinationId,
+          items: batch.items,
+          caption: i === 0 ? captionForFirst : '',
+          customToken: token,
+          recordInMessages: recordInMessages && i === 0,
+          senderName,
+          workspaceId: wsId
+        });
+        messageIds.push(...(groupOut.messageIds || [groupOut.messageId]));
+        if (!firstResult) firstResult = groupOut;
+      }
+    }
+
+    // Telegram sendMediaGroup does not support inline/reply keyboards directly; send a companion message when buttons are attached.
+    const lastBatch = plan.batches[plan.batches.length - 1];
+    if (markup && lastBatch?.kind === 'media_group') {
+      const btnRes = await fetch(`${TG_API_BASE}/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: targetChatId,
+          text: linkUrl ? String(linkUrl).trim() : (title ? String(title).trim() : 'Select an action below:'),
+          parse_mode: 'HTML',
+          reply_markup: markup
+        })
+      });
+      const btnData = await btnRes.json().catch(() => ({}));
+      if (btnRes.ok && btnData.ok && btnData.result?.message_id) {
+        messageIds.push(String(btnData.result.message_id));
+      }
+    }
+
+    return {
+      success: true,
+      messageId: messageIds[0] || firstResult?.messageId || `tg_multi_${Date.now()}`,
+      messageIds,
+      batchCount: plan.batches.length,
+      warnings: plan.warnings,
+      chatId: targetChatId,
+      result: firstResult?.result || null
+    };
+  }
+
+  const effectiveMediaUrl = normalizedItems[0]?.url || mediaUrl;
+  const cleanType = normalizedItems[0]?.type || (messageType === 'image' ? 'photo' : messageType);
+  const hasMedia = Boolean(effectiveMediaUrl && String(effectiveMediaUrl).trim() && cleanType !== 'text');
   if (hasMedia && bodyText.length > 1024) {
     bodyText = `${bodyText.slice(0, 1020)}...`;
   } else if (!hasMedia && bodyText.length > 4096) {
     bodyText = `${bodyText.slice(0, 4090)}...`;
   }
 
-  const markup = buildTelegramReplyMarkup(replyMarkup);
   let resultData = null;
 
   if (cleanType === 'photo' || cleanType === 'video' || cleanType === 'document') {
     const endpoint = cleanType === 'photo' ? 'sendPhoto' : cleanType === 'video' ? 'sendVideo' : 'sendDocument';
     const fieldName = cleanType === 'photo' ? 'photo' : cleanType === 'video' ? 'video' : 'document';
-    const localPath = await resolveUploadPath(mediaUrl, wsId);
+    const localPath = await resolveUploadPath(effectiveMediaUrl, wsId);
 
     if (localPath && fs.existsSync(localPath)) {
       const buffer = fs.readFileSync(localPath);
-      const mime = guessMimeType(localPath);
+      const mime = normalizedItems[0]?.mimeType || guessMimeType(localPath);
       const blob = new Blob([buffer], { type: mime });
       const formData = new FormData();
       formData.append('chat_id', targetChatId);
@@ -561,10 +849,10 @@ async function sendRichTelegramMessage({
       if (!res.ok || !resultData.ok) {
         throw new Error(`Telegram ${endpoint} failed: ${resultData.description || `HTTP ${res.status}`}`);
       }
-    } else if (mediaUrl && /^https?:\/\//i.test(String(mediaUrl).trim())) {
+    } else if (effectiveMediaUrl && /^https?:\/\//i.test(String(effectiveMediaUrl).trim())) {
       const payload = {
         chat_id: targetChatId,
-        [fieldName]: String(mediaUrl).trim(),
+        [fieldName]: String(effectiveMediaUrl).trim(),
         parse_mode: 'HTML'
       };
       if (bodyText) payload.caption = bodyText;
@@ -580,7 +868,7 @@ async function sendRichTelegramMessage({
         throw new Error(`Telegram ${endpoint} failed: ${resultData.description || `HTTP ${res.status}`}`);
       }
     } else {
-      throw new Error(`Media file or URL not found for Telegram ${cleanType}: "${mediaUrl}"`);
+      throw new Error(`Media file or URL not found for Telegram ${cleanType}: "${effectiveMediaUrl}"`);
     }
   } else {
     const payload = {
@@ -608,7 +896,7 @@ async function sendRichTelegramMessage({
       `INSERT INTO telegram_messages (id, workspace_id, chat_id, bot_channel_id, direction, sender_name, message_text, status, is_escalated, message_type, media_url, reply_markup_json)
        VALUES ($1,$2,$3,$4,'outbound',$5,$6,'delivered',0,$7,$8,$9::jsonb)
        ON CONFLICT (id) DO NOTHING`,
-      [msgId, wsId, String(targetChatId), effectiveBotId, senderName, content || title || `[${cleanType}]`, cleanType, mediaUrl || null, markup ? JSON.stringify(markup) : null]
+      [msgId, wsId, String(targetChatId), effectiveBotId, senderName, content || title || `[${cleanType}]`, cleanType, effectiveMediaUrl || null, markup ? JSON.stringify(markup) : null]
     );
   }
 
@@ -766,7 +1054,7 @@ async function sendTelegramPoll({
   };
 }
 
-async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, mediaType, disableLinkPreview = false, replyMarkup = null }, customToken = null, workspaceId = null) {
+async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, mediaType, mediaItems = [], disableLinkPreview = false, replyMarkup = null }, customToken = null, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const token = (customToken || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
   if (!token) {
@@ -795,18 +1083,18 @@ async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, me
   const chat = chatData.result;
   const channelTitle = chat.title || chat.username || targetChatId;
 
-  const hasMedia = Boolean(mediaUrl && String(mediaUrl).trim() && String(mediaUrl).trim() !== 'null' && String(mediaUrl).trim() !== 'undefined');
-  const isVideo = hasMedia && (mediaType === 'video' || /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(mediaUrl));
-  const isImage = hasMedia && (mediaType === 'image' || /\.(jpg|jpeg|png|webp|gif)$/i.test(mediaUrl));
-  const isDocument = hasMedia && !isVideo && !isImage;
-  const msgType = isVideo ? 'video' : isImage ? 'photo' : isDocument ? 'document' : 'text';
+  const normalizedItems = normalizeTelegramMediaItems(mediaItems, mediaUrl, mediaType);
+  const hasMedia = normalizedItems.length > 0;
+  const firstType = normalizedItems[0]?.type;
+  const msgType = firstType || (hasMedia ? 'document' : 'text');
 
   const sendRes = await sendRichTelegramMessage({
     chatId: targetChatId,
     messageType: msgType,
     title,
     content: content || 'New update',
-    mediaUrl: hasMedia ? mediaUrl : '',
+    mediaUrl: normalizedItems[0]?.url || '',
+    mediaItems: normalizedItems,
     disableLinkPreview,
     replyMarkup,
     customToken: token,
@@ -2565,6 +2853,7 @@ async function dispatchScheduledTelegramMessageById(id, { force = false, workspa
         workspaceId: wsId
       });
     } else {
+      const scheduledMediaItems = parseJsonField(job.media_items_json, []);
       sendRes = await sendRichTelegramMessage({
         chatId: job.chat_id,
         botChannelId: job.bot_channel_id || null,
@@ -2573,6 +2862,7 @@ async function dispatchScheduledTelegramMessageById(id, { force = false, workspa
         title: job.title || '',
         content: job.content || '',
         mediaUrl: job.media_url || '',
+        mediaItems: scheduledMediaItems,
         linkUrl: job.link_url || '',
         disableLinkPreview: Boolean(job.disable_link_preview),
         replyMarkup,
@@ -2590,11 +2880,12 @@ async function dispatchScheduledTelegramMessageById(id, { force = false, workspa
 
     if (job.repeat_interval === 'daily' || job.repeat_interval === 'weekly') {
       const intervalStr = job.repeat_interval === 'daily' ? '1 day' : '7 days';
+      const scheduledMediaItems = parseJsonField(job.media_items_json, []);
       await execute(
         `INSERT INTO telegram_scheduled_messages (
-           workspace_id, bot_channel_id, destination_id, title, chat_id, message_type, content, media_url, link_url,
+           workspace_id, bot_channel_id, destination_id, title, chat_id, message_type, content, media_url, media_items_json, link_url,
            disable_link_preview, reply_markup_json, poll_config_json, scheduled_at, repeat_interval, status
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::timestamptz + ($14)::interval,$15,'pending')`,
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12::jsonb,$13::jsonb,$14::timestamptz + ($15)::interval,$16,'pending')`,
         [
           wsId,
           job.bot_channel_id || null,
@@ -2604,6 +2895,7 @@ async function dispatchScheduledTelegramMessageById(id, { force = false, workspa
           job.message_type,
           job.content,
           job.media_url,
+          JSON.stringify(scheduledMediaItems),
           job.link_url,
           job.disable_link_preview,
           job.reply_markup_json ? JSON.stringify(replyMarkup) : null,
@@ -2860,6 +3152,9 @@ module.exports = {
   mapTelegramCallbackText,
   mapTelegramMenuText,
   sendTelegramMessage,
+  sendTelegramMediaGroup,
+  normalizeTelegramMediaItems,
+  planTelegramMediaBatches,
   sendRichTelegramMessage,
   sendTelegramPoll,
   publishToTelegram,

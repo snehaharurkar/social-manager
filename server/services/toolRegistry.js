@@ -391,6 +391,90 @@ const RAW_TOOLS = [
       return { commentId: platformCommentId, platform: channel.platform, replied: true, replyId };
     }
   },
+  {
+    id: 'social.comments.private_dm',
+    name: 'Send Private DM to Commenter',
+    category: 'social',
+    description: 'Sends a one-time Private Reply DM to an authorized Instagram or Facebook commenter when DM permissions are granted.',
+    riskLevel: 'OUTBOUND_MESSAGE',
+    requiredPermissions: ['write:crm'],
+    supportedModes: ['DRY_RUN', 'MANUAL', 'APPROVAL_REQUIRED', 'AUTONOMOUS'],
+    idempotencyRequired: true,
+    approvalRequired: true,
+    retryable: false,
+    timeoutMs: 20000,
+    inputSchema: z.object({
+      commentId: z.string().trim().min(1).max(160),
+      replyText: z.string().trim().min(1).max(2000)
+    }).strict(),
+    outputSchema: z.object({
+      dryRun: z.boolean().optional(),
+      commentId: z.string(),
+      platform: z.string(),
+      replied: z.boolean(),
+      replyId: z.string().nullable().optional(),
+      deliveryChannel: z.string().optional()
+    }),
+    execute: async (input, ctx) => {
+      const { getPlatformCommentCapabilities } = require('./commentAgent/platformCapabilities');
+      let comment = await queryOne(
+        'SELECT * FROM social_comments WHERE (platform_comment_id = $1 OR id::text = $1) AND workspace_id = $2 LIMIT 1',
+        [input.commentId, ctx.workspaceId]
+      );
+      if (!comment) {
+        comment = await queryOne('SELECT * FROM comments WHERE id = $1 AND workspace_id = $2', [input.commentId, ctx.workspaceId]);
+      }
+      if (!comment) throw new Error(`Comment "${input.commentId}" not found in workspace.`);
+
+      const platformCommentId = comment.platform_comment_id || comment.id;
+      const rawChannel = await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [comment.channel_id, ctx.workspaceId]);
+      const channel = decryptChannelRow(rawChannel);
+      if (!channel) throw new Error('Connected channel not found.');
+
+      const caps = getPlatformCommentCapabilities(channel);
+      if (!caps.privateDm) {
+        throw Object.assign(
+          new Error(caps.privateDmReason || `Private DM is not supported for ${channel.platform}.`),
+          { statusCode: 400, code: 'PRIVATE_DM_UNSUPPORTED' }
+        );
+      }
+      if (ctx.dryRun) {
+        return { dryRun: true, commentId: platformCommentId, platform: channel.platform, replied: false, replyId: null, deliveryChannel: 'private_dm' };
+      }
+
+      const meta = parseJsonField(channel.metadata, {});
+      let replyId = null;
+      if (channel.platform === 'instagram') {
+        const { sendInstagramPrivateReply } = require('./commentAgent/platforms/instagramAdapter');
+        const igUserId = meta.igUserId || channel.platform_id;
+        const igRes = await sendInstagramPrivateReply({
+          accessToken: channel.access_token,
+          igUserId,
+          platformCommentId,
+          replyText: input.replyText
+        });
+        replyId = igRes?.replyId || null;
+      } else if (channel.platform === 'facebook') {
+        const { sendFacebookPrivateReply } = require('./commentAgent/platforms/facebookAdapter');
+        const pageId = meta.pageId || channel.platform_id;
+        const fbRes = await sendFacebookPrivateReply({
+          accessToken: channel.access_token,
+          pageId,
+          platformCommentId,
+          replyText: input.replyText
+        });
+        replyId = fbRes?.replyId || null;
+      }
+
+      await execute('UPDATE comments SET replied = 1, reply_text = $1 WHERE id = $2 AND workspace_id = $3', [
+        input.replyText,
+        platformCommentId,
+        ctx.workspaceId
+      ]).catch(() => {});
+      await logActivity(channel.platform, 'tool_comment_private_dm', 'success', `Sent private DM for comment ${platformCommentId}`, ctx.workspaceId);
+      return { commentId: platformCommentId, platform: channel.platform, replied: Boolean(replyId), replyId, deliveryChannel: 'private_dm' };
+    }
+  },
 
   // ========================================================================
   // 2. WHATSAPP

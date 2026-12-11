@@ -50,7 +50,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB max
+  limits: { fileSize: 25 * 1024 * 1024, files: 10 }, // 25 MB max per file, max 10 files
   fileFilter: (req, file, cb) => {
     const allowed = /\.(xlsx|xls|csv)$/i;
     if (allowed.test(file.originalname)) {
@@ -456,8 +456,56 @@ router.post('/upload-sheet', upload.single('sheet'), async (req, res) => {
     });
   } catch (err) {
     console.error('Error uploading sheet:', err);
+    if (req.file?.path && fs.existsSync(req.file.path)) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
     res.status(400).json({ success: false, error: err.message });
   }
+});
+
+router.post('/upload-sheets', (req, res, next) => {
+  upload.array('sheets', 10)(req, res, (err) => {
+    if (err) {
+      for (const f of req.files || []) {
+        if (f?.path && fs.existsSync(f.path)) {
+          try { fs.unlinkSync(f.path); } catch {}
+        }
+      }
+      return res.status(400).json({ success: false, error: err.message || 'Invalid spreadsheet batch.' });
+    }
+    next();
+  });
+}, async (req, res) => {
+  const uploaded = req.files || [];
+  if (uploaded.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one spreadsheet file is required.' });
+  }
+
+  const sheets = [];
+  const errors = [];
+  for (const f of uploaded) {
+    try {
+      const inspection = await inspectSpreadsheet(f.path);
+      sheets.push({
+        filePath: f.filename,
+        fileName: f.originalname,
+        size: Number(f.size || 0),
+        ...inspection
+      });
+    } catch (err) {
+      if (f.path && fs.existsSync(f.path)) {
+        try { fs.unlinkSync(f.path); } catch {}
+      }
+      errors.push({ fileName: f.originalname, error: err.message || 'Failed to parse spreadsheet' });
+    }
+  }
+
+  return res.status(sheets.length === 0 ? 400 : 200).json({
+    success: sheets.length > 0,
+    sheets,
+    errors,
+    summary: { total: uploaded.length, succeeded: sheets.length, failed: errors.length }
+  });
 });
 
 // Re-apply custom mapping on an uploaded spreadsheet

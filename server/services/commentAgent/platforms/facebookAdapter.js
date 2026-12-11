@@ -153,9 +153,45 @@ async function postFacebookCommentReply({ accessToken, platformCommentId, replyT
   };
 }
 
+/**
+ * Sends a Private Reply DM to a Facebook Page commenter (`POST /{pageId}/messages`).
+ * Requires `pages_messaging` permission.
+ */
+async function sendFacebookPrivateReply({ accessToken, pageId, platformCommentId, replyText }) {
+  if (!accessToken || !pageId) {
+    throw Object.assign(new Error('Facebook channel is missing Page access token or Page ID for private reply.'), {
+      statusCode: 400
+    });
+  }
+  const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}/messages?access_token=${encodeURIComponent(accessToken)}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      recipient: { comment_id: String(platformCommentId) },
+      message: { text: String(replyText) }
+    })
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw Object.assign(
+      new Error(data?.error?.message || `Facebook private DM failed (${res.status})`),
+      { statusCode: res.status || 400 }
+    );
+  }
+  return {
+    replyId: data?.message_id || data?.recipient_id ? String(data.message_id || data.recipient_id) : null,
+    platform: 'facebook',
+    replied: Boolean(data?.message_id || data?.recipient_id),
+    deliveryChannel: 'private_dm',
+    raw: data
+  };
+}
+
 module.exports = {
   resolveFacebookChannelByPageId,
   extractFacebookWebhookComments,
   syncFacebookChannelComments,
-  postFacebookCommentReply
+  postFacebookCommentReply,
+  sendFacebookPrivateReply
 };

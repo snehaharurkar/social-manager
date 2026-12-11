@@ -164,9 +164,46 @@ async function postInstagramCommentReply({ accessToken, platformCommentId, reply
   };
 }
 
+/**
+ * Sends a Private Reply DM to an Instagram commenter via official Meta Graph API
+ * (`POST /{igUserId}/messages` with `recipient: { comment_id }`).
+ * Requires `instagram_manage_messages` permission and active messaging window.
+ */
+async function sendInstagramPrivateReply({ accessToken, igUserId, platformCommentId, replyText }) {
+  if (!accessToken || !igUserId) {
+    throw Object.assign(new Error('Instagram channel is missing access token or IG User ID for private reply.'), {
+      statusCode: 400
+    });
+  }
+  const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/messages?access_token=${encodeURIComponent(accessToken)}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      recipient: { comment_id: String(platformCommentId) },
+      message: { text: String(replyText) }
+    })
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw Object.assign(
+      new Error(data?.error?.message || `Instagram private DM failed (${res.status})`),
+      { statusCode: res.status || 400 }
+    );
+  }
+  return {
+    replyId: data?.message_id || data?.recipient_id ? String(data.message_id || data.recipient_id) : null,
+    platform: 'instagram',
+    replied: Boolean(data?.message_id || data?.recipient_id),
+    deliveryChannel: 'private_dm',
+    raw: data
+  };
+}
+
 module.exports = {
   resolveInstagramChannelByAccountId,
   extractInstagramWebhookComments,
   syncInstagramChannelComments,
-  postInstagramCommentReply
+  postInstagramCommentReply,
+  sendInstagramPrivateReply
 };

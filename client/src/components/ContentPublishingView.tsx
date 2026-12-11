@@ -39,8 +39,8 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
   showCreateModal = false,
   onCloseCreateModal
 }) => {
-  // Navigation Tabs: all | scheduled | published | failed | drafts | calendar
-  const [activeTab, setActiveTab] = useState<'all' | 'scheduled' | 'published' | 'failed' | 'drafts' | 'calendar'>('all');
+  // Navigation Tabs: all | scheduled | published | failed | drafts
+  const [activeTab, setActiveTab] = useState<'all' | 'scheduled' | 'published' | 'failed' | 'drafts'>('all');
   const [platformFilter, setPlatformFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -58,6 +58,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
   // Multi-Publish Results Modal State
   const [publishResult, setPublishResult] = useState<MultiPublishResult | null>(null);
   const [retryingPostId, setRetryingPostId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const handleCloseModal = () => {
     setCreateModalOpen(false);
@@ -74,21 +75,12 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
 
   const handleRetryPost = async (post: ScheduledPost) => {
     setRetryingPostId(post.id);
+    setActionError(null);
     try {
-      const result = await api.multiPublishPosts({
-        channel_ids: [String(post.channel_id)],
-        title: post.title,
-        content: post.content,
-        media_url: post.media_url,
-        media_type: (post.media_type as any) || (post.media_url ? 'video' : 'text'),
-        scheduled_at: new Date().toISOString(),
-        action: 'publish_now',
-        is_draft: false
-      });
-      setPublishResult(result);
+      await api.publishPostNow(post.id);
       onRefresh();
     } catch (err: any) {
-      alert(`Retry failed: ${err.message}`);
+      setActionError(err.message || 'Publish/retry failed');
     } finally {
       setRetryingPostId(null);
     }
@@ -156,26 +148,13 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
       {/* Header and Primary "Create Post" action */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-200/80 pb-5">
         <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold text-slate-900 tracking-tight">Content & Publishing</h1>
-            <span className="text-[11px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-0.5 rounded-full">
-              Multi-Platform Studio
-            </span>
-          </div>
+          <h1 className="text-xl font-bold text-slate-900 tracking-tight">Content &amp; Publishing</h1>
           <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-            Compose, preview, schedule, and publish posts to YouTube, Instagram, and Telegram simultaneously with real delivery tracking.
+            Upload finished images or videos, customize captions per platform, publish now, or schedule across YouTube, Instagram, and Telegram.
           </p>
         </div>
 
         <div className="flex items-center gap-2 self-start sm:self-auto">
-          <button
-            onClick={onRefresh}
-            className="p-2 text-slate-600 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 transition shadow-2xs"
-            title="Refresh posts"
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
-
           <button
             onClick={() => setCreateModalOpen(true)}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition shadow-xs"
@@ -186,7 +165,19 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
         </div>
       </div>
 
-      {/* Tabs Bar: All | Scheduled | Published | Failed | Drafts | Calendar */}
+      {actionError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2 font-medium">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            {actionError}
+          </span>
+          <button onClick={() => setActionError(null)} className="font-semibold text-rose-600 hover:underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Tabs Bar: All | Scheduled | Published | Failed | Drafts */}
       <div className="flex items-center justify-between border-b border-slate-200 text-xs overflow-x-auto">
         <div className="flex items-center gap-1">
           {[
@@ -194,8 +185,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
             { id: 'scheduled', label: 'Scheduled', count: scheduled.length },
             { id: 'published', label: 'Published', count: published.length },
             { id: 'failed', label: 'Failed', count: failed.length },
-            { id: 'drafts', label: 'Drafts', count: drafts.length },
-            { id: 'calendar', label: 'Calendar View' }
+            { id: 'drafts', label: 'Drafts', count: drafts.length }
           ].map(tab => (
             <button
               key={tab.id}
@@ -221,8 +211,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
         </div>
 
         {/* Search & Platform Filter Toolbar */}
-        {activeTab !== 'calendar' && (
-          <div className="flex items-center gap-2 pb-2 self-end">
+        <div className="flex items-center gap-2 pb-2 self-end">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
@@ -245,44 +234,10 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
               <option value="telegram">Telegram</option>
             </select>
           </div>
-        )}
       </div>
 
-      {/* VIEW: CALENDAR */}
-      {activeTab === 'calendar' ? (
-        <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-2xs">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-indigo-600" />
-              Upcoming Scheduled Timeline
-            </h3>
-            <span className="text-xs text-slate-500 font-mono">{scheduled.length} scheduled posts</span>
-          </div>
-
-          {scheduled.length === 0 ? (
-            <div className="py-12 text-center text-xs text-slate-400">
-              No posts scheduled for this period. Click "Create Post" to schedule your next release.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {scheduled.map(post => (
-                <div key={post.id} className="p-3.5 border border-slate-200 rounded-xl bg-slate-50/60 hover:bg-white transition space-y-2">
-                  <div className="flex items-center justify-between">
-                    {getPlatformIcon(post.platform)}
-                    <span className="text-[11px] font-mono text-indigo-700 font-semibold flex items-center gap-1">
-                      <Clock className="w-3 h-3" />
-                      {new Date(post.scheduled_at).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  </div>
-                  <h4 className="text-xs font-semibold text-slate-800 truncate">{post.title || post.content}</h4>
-                  <p className="text-[11px] text-slate-500 line-clamp-2">{post.content}</p>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : (
-        /* VIEW: LIST (All, Scheduled, Published, Failed, Drafts) */
+      {/* VIEW: LIST (All, Scheduled, Published, Failed, Drafts) */}
+      {(
         displayedPosts.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center shadow-2xs">
             <div className="w-12 h-12 bg-slate-100 rounded-2xl flex items-center justify-center mx-auto mb-3 text-slate-400">

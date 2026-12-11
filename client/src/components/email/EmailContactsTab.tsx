@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { api, getApiBase } from '../../api';
 import type { EmailAccount, EmailContact } from '../../types';
+import { MultiFileUploader } from '../MultiFileUploader';
 import {
   eligibleContactRecipients,
   normalizeRecipientEmail,
@@ -249,6 +250,10 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
     }
   };
 
+  const [batchImportFiles, setBatchImportFiles] = useState<File[]>([]);
+  const [batchImportProgress, setBatchImportProgress] = useState(0);
+  const [batchImportSummary, setBatchImportSummary] = useState<any | null>(null);
+
   const handleInspectSheet = async (file: File) => {
     setImportError(null);
     setInspectData(null);
@@ -290,6 +295,36 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
       setInspectData({ ...res, headers, rows });
     } catch (err: any) {
       const msg = err?.message || 'Could not read the selected spreadsheet.';
+      setImportError(msg);
+      onNotify('err', msg);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleBatchContactsImport = async () => {
+    if (batchImportFiles.length === 0) return;
+    setImportError(null);
+    setBatchImportSummary(null);
+    setImporting(true);
+    setBatchImportProgress(5);
+    try {
+      const res = await api.batchImportEmailContacts(batchImportFiles, {
+        listIds: importListId ? [Number(importListId)] : undefined,
+        tags: importTags.split(',').map(x => x.trim()).filter(Boolean),
+        onProgress: setBatchImportProgress
+      });
+      setBatchImportSummary(res);
+      const totalFiles = res.summary?.total ?? batchImportFiles.length;
+      const succeededFiles = res.summary?.succeeded ?? totalFiles;
+      const failedFiles = res.summary?.failed ?? 0;
+      onNotify(
+        failedFiles > 0 && succeededFiles === 0 ? 'err' : 'ok',
+        `Imported ${res.created || 0} new and ${res.updated || 0} updated contact(s) across ${succeededFiles}/${totalFiles} file(s).`
+      );
+      onRefresh();
+    } catch (err: any) {
+      const msg = err?.message || 'Batch import failed.';
       setImportError(msg);
       onNotify('err', msg);
     } finally {
@@ -1434,6 +1469,8 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
                 onClick={() => {
                   setShowImportModal(false);
                   setImportError(null);
+                  setBatchImportFiles([]);
+                  setBatchImportSummary(null);
                 }}
                 className="text-slate-400 hover:text-slate-700 p-1"
               >
@@ -1441,23 +1478,75 @@ export const EmailContactsTab: React.FC<EmailContactsTabProps> = ({
               </button>
             </div>
 
-            <label className="block border-2 border-dashed border-slate-300 rounded-xl p-5 text-center cursor-pointer hover:border-indigo-400 transition">
-              {importing ? <Loader2 className="w-5 h-5 animate-spin mx-auto text-indigo-600" /> : <Upload className="w-5 h-5 mx-auto text-slate-400" />}
-              <span className="block font-semibold text-slate-700 mt-1">
-                {selectedImportFileName ? `Selected: ${selectedImportFileName} (click to choose another file)` : 'Choose an .xlsx, .xls, or .csv file'}
-              </span>
-              <input
-                type="file"
-                aria-label="Upload spreadsheet file"
-                accept=".xlsx,.xls,.csv"
-                className="hidden"
-                onChange={e => {
-                  const chosen = e.target.files?.[0];
-                  e.target.value = '';
-                  if (chosen) handleInspectSheet(chosen);
-                }}
-              />
-            </label>
+            <MultiFileUploader
+              ariaLabel="Upload spreadsheet file"
+              accept=".xlsx,.xls,.csv"
+              allowedExtensions={['.xlsx', '.xls', '.csv']}
+              unsupportedTypeLabel="Unsupported file format"
+              maxFiles={10}
+              maxFileSizeBytes={20 * 1024 * 1024}
+              maxTotalSizeBytes={100 * 1024 * 1024}
+              externalBusy={importing}
+              externalProgress={batchImportProgress}
+              hint={
+                selectedImportFileName && batchImportFiles.length <= 1
+                  ? `Selected: ${selectedImportFileName} — add another file for multi-sheet batch import`
+                  : 'Select 1 file (.xlsx, .xls, .csv) for column-mapped preview, or up to 10 files for batch import'
+              }
+              onFilesChange={(validFiles) => {
+                setBatchImportFiles(validFiles);
+                setBatchImportSummary(null);
+                if (validFiles.length === 1) {
+                  void handleInspectSheet(validFiles[0]);
+                } else {
+                  setInspectData(null);
+                  setImportError(null);
+                  setSelectedImportFileName(
+                    validFiles.length > 1 ? `${validFiles.length} spreadsheets selected` : ''
+                  );
+                }
+              }}
+            />
+
+            {batchImportFiles.length > 1 && (
+              <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-indigo-950">
+                      Batch Import Ready — {batchImportFiles.length} spreadsheets
+                    </div>
+                    <p className="text-[11px] text-indigo-800">
+                      Each spreadsheet is parsed and validated independently with automatic email/name/phone/company header detection.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleBatchContactsImport}
+                    disabled={importing}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-50"
+                  >
+                    {importing ? 'Importing Batch...' : `Import ${batchImportFiles.length} Spreadsheets`}
+                  </button>
+                </div>
+
+                {batchImportSummary?.fileResults && (
+                  <div className="space-y-1.5 text-[11px]">
+                    {batchImportSummary.fileResults.map((r: any, idx: number) => (
+                      <div key={idx} className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white border border-slate-200">
+                        <span className="font-medium text-slate-800 truncate">{r.fileName}</span>
+                        {!r.success || r.error ? (
+                          <span className="text-rose-600">{r.error || 'Failed'}</span>
+                        ) : (
+                          <span className="text-emerald-700 font-semibold">
+                            +{r.created || 0} new, {r.updated || 0} updated ({r.skipped || 0} skipped)
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {importError && (
               <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-center gap-2">

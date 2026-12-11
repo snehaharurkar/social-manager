@@ -2,14 +2,12 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
-  BookOpen,
   CheckCircle2,
   GitBranch,
   Inbox,
   LayoutDashboard,
   Mail,
   Plus,
-  RefreshCw,
   Send,
   Settings,
   Users
@@ -55,7 +53,6 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
   const [contacts, setContacts] = useState<EmailContact[]>([]);
   const [lists, setLists] = useState<any[]>([]);
   const [segments, setSegments] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
 
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => {
     try {
@@ -84,7 +81,6 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
   };
 
   const loadWorkspace = async () => {
-    setLoading(true);
     try {
       const [acctRows, contactRows, listRows, segRows, settingsRes] = await Promise.all([
         api.getEmailAccounts().catch(() => []),
@@ -107,9 +103,7 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
           localStorage.setItem(TEST_SENT_STORAGE_KEY, testSentFromDb ? '1' : '0');
         } catch {}
       }
-    } finally {
-      setLoading(false);
-    }
+    } catch {}
   };
 
   useEffect(() => {
@@ -156,9 +150,9 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
   ];
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-5">
+    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-4">
       {/* Clean Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
             <Mail className="w-5 h-5 text-indigo-600" />
@@ -169,31 +163,13 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {guideDismissed && (
-            <button
-              type="button"
-              onClick={() => handleToggleGuideDismissed(false)}
-              className="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold flex items-center gap-1.5"
-            >
-              <BookOpen className="w-3.5 h-3.5" /> Setup Guide
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={loadWorkspace}
-            className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold flex items-center gap-1.5"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
-          </button>
-          <button
-            type="button"
-            onClick={() => openCompose(null)}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" /> Compose Email
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => openCompose(null)}
+          className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 self-start sm:self-auto shrink-0 shadow-2xs"
+        >
+          <Plus className="w-4 h-4" /> Compose Email
+        </button>
       </div>
 
       {/* Primary 7-Section Navigation */}
@@ -276,7 +252,6 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
           selectedAccountId={selectedAccountId}
           contacts={contacts}
           onNavigate={navigateToSection}
-          onOpenCompose={openCompose}
           onRefreshWorkspace={loadWorkspace}
           onNotify={showNotify}
           guideDismissed={guideDismissed}
@@ -343,7 +318,6 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
           onRefresh={loadWorkspace}
           onNotify={showNotify}
           onOpenGuide={setGuideId}
-          onOpenConnectAccount={() => setConnectAccountOpen(true)}
           initialAction={pendingAction}
           onClearInitialAction={() => setPendingAction(null)}
         />

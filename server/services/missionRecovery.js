@@ -67,7 +67,7 @@ async function attemptTaskRecovery({ mission, task, error, actor = null }) {
   }
 
   // 3. Do not retry explicit policy/validation/auth failures
-  const nonRetryableCodes = new Set(['FORBIDDEN', 'UNAUTHENTICATED', 'VALIDATION_ERROR', 'WORKSPACE_MISMATCH', 'INVALID_APPROVAL_REF']);
+  const nonRetryableCodes = new Set(['FORBIDDEN', 'UNAUTHENTICATED', 'VALIDATION_ERROR', 'WORKSPACE_MISMATCH', 'INVALID_APPROVAL_REF', 'TOOL_NOT_FOUND']);
   if (error?.code && nonRetryableCodes.has(error.code)) {
     return { action: 'UNRECOVERABLE', reason: `Permanent error code: ${error.code}` };
   }

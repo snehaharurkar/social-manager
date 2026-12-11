@@ -47,7 +47,7 @@ const sheetStorage = multer.diskStorage({
 
 const sheetUpload = multer({
   storage: sheetStorage,
-  limits: { fileSize: 20 * 1024 * 1024 },
+  limits: { fileSize: 20 * 1024 * 1024, files: 10 },
   fileFilter: (req, file, cb) => {
     if (/\.(xlsx|xls|csv)$/i.test(file.originalname)) cb(null, true);
     else cb(new Error('Unsupported file format. Upload a valid .xlsx, .xls, or .csv file.'));
@@ -58,6 +58,20 @@ function handleSheetUpload(req, res, next) {
   sheetUpload.single('file')(req, res, (err) => {
     if (err) {
       return res.status(400).json({ success: false, error: err.message || 'Invalid spreadsheet upload.' });
+    }
+    next();
+  });
+}
+
+function handleBatchSheetUpload(req, res, next) {
+  sheetUpload.array('files', 10)(req, res, (err) => {
+    if (err) {
+      for (const f of req.files || []) {
+        if (f?.path && fs.existsSync(f.path)) {
+          try { fs.unlinkSync(f.path); } catch {}
+        }
+      }
+      return res.status(400).json({ success: false, error: err.message || 'Invalid batch spreadsheet upload.' });
     }
     next();
   });
@@ -358,6 +372,69 @@ router.post('/contacts/import', handleSheetUpload, async (req, res) => {
         if (fs.existsSync(safeCleanup)) fs.unlinkSync(safeCleanup);
       }
     } catch {}
+  }
+});
+
+router.post('/contacts/import/batch', handleBatchSheetUpload, async (req, res) => {
+  const uploaded = req.files || [];
+  try {
+    const wsId = req.user.workspaceId;
+    if (uploaded.length === 0) {
+      return res.status(400).json({ success: false, error: 'At least one .xlsx, .xls, or .csv file is required.' });
+    }
+    const tags = typeof req.body.tags === 'string'
+      ? req.body.tags.split(',').map((t) => t.trim()).filter(Boolean)
+      : (Array.isArray(req.body.tags) ? req.body.tags : []);
+    const listId = req.body.listId ? Number(req.body.listId) : null;
+
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    const fileResults = [];
+
+    for (const f of uploaded) {
+      try {
+        const { rawMatrix } = await readSpreadsheetMatrix(f.path);
+        const { headers, rows } = extractSpreadsheetHeaderAndRows(rawMatrix);
+        if (rows.length === 0) {
+          throw new Error('No contact rows found beneath header row.');
+        }
+        const detectedMapping = autoDetectContactMapping(headers);
+        const summary = await importContactsFromSpreadsheet(f.path, {
+          mapping: detectedMapping,
+          listId,
+          tags,
+          workspaceId: wsId
+        });
+        created += Number(summary.created || 0);
+        updated += Number(summary.updated || 0);
+        skipped += Number(summary.skipped || 0);
+        fileResults.push({ fileName: f.originalname, success: true, ...summary });
+      } catch (err) {
+        fileResults.push({ fileName: f.originalname, success: false, error: err.message || 'Import failed' });
+      }
+    }
+
+    const succeeded = fileResults.filter((r) => r.success).length;
+    if (succeeded > 0) {
+      await logEmailAudit(null, 'user', 'contacts_batch_imported', 'email_contacts', null, `Batch imported ${created} created, ${updated} updated from ${succeeded}/${uploaded.length} file(s)`, 'success', wsId);
+    }
+    return res.status(succeeded === 0 ? 400 : 200).json({
+      success: succeeded > 0,
+      created,
+      updated,
+      skipped,
+      fileResults,
+      summary: { total: uploaded.length, succeeded, failed: uploaded.length - succeeded }
+    });
+  } catch (err) {
+    return res.status(400).json({ success: false, error: err.message });
+  } finally {
+    for (const f of uploaded) {
+      if (f?.path && fs.existsSync(f.path)) {
+        try { fs.unlinkSync(f.path); } catch {}
+      }
+    }
   }
 });
 

@@ -4,7 +4,6 @@ import {
   CalendarPlus, 
   Menu, 
   Bot, 
-  UserPlus, 
   Bell, 
   CheckCircle2, 
   AlertCircle,
@@ -290,7 +289,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <div className="p-8 text-center text-slate-400">
                     <Bell className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                     <p className="text-xs font-medium text-slate-500">No notifications in this view</p>
-                    <p className="text-[10px] text-slate-400 mt-0.5">Events like post publishing and call alerts will appear here</p>
+                    <p className="text-[10px] text-slate-400 mt-0.5">Events like post publishing and comment automation will appear here</p>
                   </div>
                 ) : (
                   filteredNotifications.map(notif => (
@@ -361,17 +360,6 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <Bot className="w-3.5 h-3.5 text-indigo-600" />
             <span className="hidden sm:inline">Ask Copilot</span>
-          </button>
-        )}
-
-        {/* Add Lead Shortcut */}
-        {onOpenAddLead && (
-          <button
-            onClick={onOpenAddLead}
-            className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition shadow-xs"
-          >
-            <UserPlus className="w-3.5 h-3.5 text-emerald-600" />
-            <span>+ Lead</span>
           </button>
         )}
 

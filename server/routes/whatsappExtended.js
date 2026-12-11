@@ -27,7 +27,14 @@ const {
 
 const uploadsDir = path.join(__dirname, '../../uploads');
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
-const sheetUpload = multer({ dest: uploadsDir });
+const sheetUpload = multer({
+  dest: uploadsDir,
+  limits: { fileSize: 20 * 1024 * 1024, files: 10 },
+  fileFilter: (_req, file, cb) => {
+    if (/\.(xlsx|xls|csv)$/i.test(file.originalname)) cb(null, true);
+    else cb(new Error('Unsupported file format. Upload a valid .xlsx, .xls, or .csv file.'));
+  }
+});
 
 // ============================================================================
 // KNOWLEDGE BASE SOURCES
@@ -175,21 +182,68 @@ router.delete('/templates/:id', async (req, res) => {
 // ============================================================================
 // CONTACT IMPORT, LISTS & AUDIENCE SEGMENTS
 // ============================================================================
-router.post('/contacts/import', sheetUpload.single('file'), async (req, res) => {
+router.post('/contacts/import', (req, res, next) => {
+  sheetUpload.fields([{ name: 'file', maxCount: 1 }, { name: 'files', maxCount: 10 }])(req, res, (err) => {
+    if (err) {
+      for (const f of [...(req.files?.file || []), ...(req.files?.files || [])]) {
+        if (f?.path && fs.existsSync(f.path)) {
+          try { fs.unlinkSync(f.path); } catch {}
+        }
+      }
+      return res.status(400).json({ success: false, error: err.message || 'Invalid spreadsheet upload.' });
+    }
+    next();
+  });
+}, async (req, res) => {
+  const uploadedFiles = [
+    ...(req.files?.file || []),
+    ...(req.files?.files || [])
+  ];
   try {
-    if (!req.file) return res.status(400).json({ success: false, error: 'CSV or Excel (.xlsx) file is required.' });
-    const result = await importWhatsAppContactsFromFile(req.file.path, {
-      accountId: req.body.accountId || '',
-      listId: req.body.listId || null,
-      source: 'spreadsheet_import',
-      workspaceId: req.user.workspaceId
+    if (uploadedFiles.length === 0) {
+      return res.status(400).json({ success: false, error: 'At least one CSV or Excel (.xlsx, .xls) file is required.' });
+    }
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    const fileResults = [];
+
+    for (const f of uploadedFiles) {
+      try {
+        const result = await importWhatsAppContactsFromFile(f.path, {
+          accountId: req.body.accountId || '',
+          listId: req.body.listId || null,
+          source: 'spreadsheet_import',
+          workspaceId: req.user.workspaceId
+        });
+        imported += Number(result.imported || 0);
+        updated += Number(result.updated || 0);
+        skipped += Number(result.skipped || 0);
+        fileResults.push({ fileName: f.originalname, success: true, ...result });
+      } catch (fileErr) {
+        fileResults.push({ fileName: f.originalname, success: false, error: fileErr.message || 'Import failed' });
+      }
+    }
+
+    const succeededFiles = fileResults.filter((r) => r.success).length;
+    res.status(succeededFiles === 0 ? 400 : 200).json({
+      success: succeededFiles > 0,
+      imported,
+      updated,
+      skipped,
+      importedCount: imported,
+      updatedCount: updated,
+      skippedCount: skipped,
+      fileResults,
+      summary: { total: uploadedFiles.length, succeeded: succeededFiles, failed: uploadedFiles.length - succeededFiles }
     });
-    res.json({ success: true, ...result });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   } finally {
-    if (req.file?.path && fs.existsSync(req.file.path)) {
-      try { fs.unlinkSync(req.file.path); } catch {}
+    for (const f of uploadedFiles) {
+      if (f?.path && fs.existsSync(f.path)) {
+        try { fs.unlinkSync(f.path); } catch {}
+      }
     }
   }
 });

@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const { query, queryOne, execute } = require('../config/postgres');
 const { runAiTask } = require('./ai');
 const { executeTool, ToolGatewayError } = require('./toolGateway');
+const { getToolById } = require('./toolRegistry');
 const {
   loadWorkspacePlanningContext,
   recordMissionEvent,
@@ -227,6 +228,14 @@ async function executeSingleTask({
 
   try {
     if (task.task_type === 'tool') {
+      const registeredTool = task.tool_id ? getToolById(task.tool_id) : null;
+      if (!registeredTool) {
+        throw Object.assign(
+          new Error(`Execution blocked: task "${task.task_key}" references nonexistent tool "${task.tool_id || ''}" not registered in Tool Gateway.`),
+          { code: 'TOOL_NOT_FOUND', statusCode: 404 }
+        );
+      }
+
       const mode =
         mission.execution_mode === 'DRY_RUN'
           ? 'DRY_RUN'

@@ -18,7 +18,7 @@ const { searchKnowledge } = require('../services/knowledge/retrieval');
 
 const router = express.Router();
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
-const ALLOWED_EXTENSIONS = /\.(pdf|txt|md|markdown|docx)$/i;
+const ALLOWED_EXTENSIONS = /\.(pdf|txt|md|markdown|docx|png|jpg|jpeg|webp)$/i;
 const SEARCH_INTEGRATIONS = ['youtube', 'instagram', 'telegram', 'whatsapp', 'email'];
 
 const storage = multer.diskStorage({
@@ -89,7 +89,7 @@ function parseUpload(req, res, next) {
       : error.code === 'LIMIT_FILE_COUNT'
         ? `Upload no more than ${MAX_UPLOAD_FILES} documents per batch.`
         : error.code === 'UNSUPPORTED_FILE_TYPE'
-          ? 'Only PDF, TXT, Markdown, and DOCX files are supported.'
+          ? 'Only PDF, TXT, Markdown, DOCX, and image (PNG, JPG, JPEG, WEBP) files are supported.'
           : 'The document upload is invalid.';
     return res.status(status).json({ success: false, error: message });
   });

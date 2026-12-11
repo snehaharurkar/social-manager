@@ -12,6 +12,8 @@ const {
   resolveBotChannelRow,
   getBotAiConfig,
   buildTelegramReplyMarkup,
+  normalizeTelegramMediaItems,
+  planTelegramMediaBatches,
   sendTelegramMessage,
   sendRichTelegramMessage,
   sendTelegramPoll,
@@ -637,14 +639,19 @@ router.post('/broadcast', async (req, res) => {
       destinationIds = [],
       messageType = 'text',
       mediaUrl = '',
+      mediaItems = [],
       linkUrl = '',
       disableLinkPreview = false,
       replyMarkup = null,
       pollConfig = null
     } = req.body;
 
+    const normalizedMediaItems = normalizeTelegramMediaItems(mediaItems, mediaUrl, messageType);
+    const primaryMediaUrl = normalizedMediaItems[0]?.url || mediaUrl || '';
+    const mediaPlan = planTelegramMediaBatches(normalizedMediaItems);
+
     const msgText = (content || template || '').trim();
-    if (!msgText && messageType !== 'poll' && messageType !== 'quiz' && !mediaUrl) {
+    if (!msgText && messageType !== 'poll' && messageType !== 'quiz' && !primaryMediaUrl) {
       return res.status(400).json({ success: false, error: 'Message content or poll is required' });
     }
 
@@ -722,15 +729,16 @@ router.post('/broadcast', async (req, res) => {
             replyMarkup,
             workspaceId: wsId
           });
-        } else if (messageType !== 'text' || replyMarkup || linkUrl || disableLinkPreview || title) {
+        } else if (messageType !== 'text' || normalizedMediaItems.length > 0 || replyMarkup || linkUrl || disableLinkPreview || title) {
           await sendRichTelegramMessage({
             chatId: target.chat_id,
             botChannelId: targetBotId,
             destinationId: target.destination_id || null,
-            messageType,
+            messageType: normalizedMediaItems[0]?.type || messageType,
             title,
             content: personalized,
-            mediaUrl,
+            mediaUrl: primaryMediaUrl,
+            mediaItems: normalizedMediaItems,
             linkUrl,
             disableLinkPreview,
             replyMarkup,
@@ -755,9 +763,9 @@ router.post('/broadcast', async (req, res) => {
 
     const inserted = await queryOne(
       `INSERT INTO telegram_broadcasts (
-         workspace_id, bot_channel_id, destination_ids_json, title, audience, message_type, content, media_url, link_url,
+         workspace_id, bot_channel_id, destination_ids_json, title, audience, message_type, content, media_url, media_items_json, link_url,
          reply_markup_json, poll_config_json, total_targets, delivered_count, failed_count, status, results_json
-       ) VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16::jsonb)
+       ) VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17::jsonb)
        RETURNING id`,
       [
         wsId,
@@ -767,7 +775,8 @@ router.post('/broadcast', async (req, res) => {
         audience,
         messageType,
         msgText,
-        mediaUrl || null,
+        primaryMediaUrl || null,
+        JSON.stringify(normalizedMediaItems),
         linkUrl || null,
         replyMarkup ? JSON.stringify(replyMarkup) : null,
         pollConfig ? JSON.stringify(pollConfig) : null,
@@ -786,6 +795,7 @@ router.post('/broadcast', async (req, res) => {
       count: sentCount,
       totalTargets: targets.length,
       failedCount,
+      warnings: mediaPlan.warnings,
       results: perTargetResults
     });
   } catch (err) {
@@ -813,11 +823,16 @@ router.post('/send-interactive', async (req, res) => {
       title = '',
       content = '',
       mediaUrl = '',
+      mediaItems = [],
       linkUrl = '',
       disableLinkPreview = false,
       replyMarkup = null,
       pollConfig = null
     } = req.body;
+
+    const normalizedMediaItems = normalizeTelegramMediaItems(mediaItems, mediaUrl, messageType);
+    const primaryMediaUrl = normalizedMediaItems[0]?.url || mediaUrl || '';
+    const mediaPlan = planTelegramMediaBatches(normalizedMediaItems);
 
     if ((messageType === 'poll' || messageType === 'quiz') && (!pollConfig || !pollConfig.question)) {
       return res.status(400).json({ success: false, error: 'Poll question and options are required.' });
@@ -860,10 +875,11 @@ router.post('/send-interactive', async (req, res) => {
             chatId: t.chatId,
             botChannelId: t.botChannelId,
             destinationId: t.destinationId,
-            messageType,
+            messageType: normalizedMediaItems[0]?.type || messageType,
             title,
             content,
-            mediaUrl,
+            mediaUrl: primaryMediaUrl,
+            mediaItems: normalizedMediaItems,
             linkUrl,
             disableLinkPreview,
             replyMarkup,
@@ -883,7 +899,7 @@ router.post('/send-interactive', async (req, res) => {
     }
 
     await logActivity('telegram', 'interactive_send', sentCount > 0 ? 'success' : 'error', `Interactive ${messageType}: ${sentCount}/${perResults.length} destination(s) succeeded`, wsId);
-    res.json({ success: sentCount > 0, sentCount, total: perResults.length, failedCount: perResults.length - sentCount, results: perResults });
+    res.json({ success: sentCount > 0, sentCount, total: perResults.length, failedCount: perResults.length - sentCount, warnings: mediaPlan.warnings, results: perResults });
   } catch (err) {
     await logActivity('telegram', 'interactive_send', 'error', `Failed interactive Telegram send: ${err.message}`, wsId);
     res.status(400).json({ success: false, error: err.message });
@@ -1057,6 +1073,7 @@ router.post('/scheduled', async (req, res) => {
       messageType = 'text',
       content = '',
       mediaUrl = '',
+      mediaItems = [],
       linkUrl = '',
       disableLinkPreview = false,
       replyMarkup = null,
@@ -1064,6 +1081,10 @@ router.post('/scheduled', async (req, res) => {
       scheduledAt,
       repeatInterval = 'none'
     } = req.body;
+
+    const normalizedMediaItems = normalizeTelegramMediaItems(mediaItems, mediaUrl, messageType);
+    const primaryMediaUrl = normalizedMediaItems[0]?.url || mediaUrl || '';
+    const mediaPlan = planTelegramMediaBatches(normalizedMediaItems);
 
     if (!scheduledAt) return res.status(400).json({ success: false, error: 'Scheduled date and time is required.' });
 
@@ -1087,9 +1108,9 @@ router.post('/scheduled', async (req, res) => {
     for (const t of targets) {
       const row = await queryOne(
         `INSERT INTO telegram_scheduled_messages (
-           workspace_id, bot_channel_id, destination_id, title, chat_id, message_type, content, media_url, link_url,
+           workspace_id, bot_channel_id, destination_id, title, chat_id, message_type, content, media_url, media_items_json, link_url,
            disable_link_preview, reply_markup_json, poll_config_json, scheduled_at, repeat_interval, status
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::timestamptz,$14,'pending')
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12::jsonb,$13::jsonb,$14::timestamptz,$15,'pending')
          RETURNING *`,
         [
           wsId,
@@ -1099,7 +1120,8 @@ router.post('/scheduled', async (req, res) => {
           t.chatId,
           messageType,
           content,
-          mediaUrl || null,
+          primaryMediaUrl || null,
+          JSON.stringify(normalizedMediaItems),
           linkUrl || null,
           disableLinkPreview ? 1 : 0,
           replyMarkup ? JSON.stringify(replyMarkup) : null,
@@ -1117,7 +1139,7 @@ router.post('/scheduled', async (req, res) => {
       ).catch(() => {});
     }
 
-    res.json({ success: true, item: createdItems[0], items: createdItems, count: createdItems.length });
+    res.json({ success: true, item: createdItems[0], items: createdItems, count: createdItems.length, warnings: mediaPlan.warnings });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1243,6 +1265,8 @@ function normalizeDraftPayload(body = {}) {
     content.trim().slice(0, 50) ||
     `${messageType.toUpperCase()} Draft`;
 
+  const normalizedMediaItems = normalizeTelegramMediaItems(body.mediaItems, body.mediaUrl, messageType);
+
   return {
     botChannelId: String(body.botChannelId || '').trim(),
     draftName: fallbackName.slice(0, 120),
@@ -1255,7 +1279,8 @@ function normalizeDraftPayload(body = {}) {
     targetStatus: String(body.targetStatus || 'all'),
     title,
     content,
-    mediaUrl: String(body.mediaUrl || '').trim(),
+    mediaUrl: normalizedMediaItems[0]?.url || String(body.mediaUrl || '').trim(),
+    mediaItems: normalizedMediaItems,
     linkUrl: String(body.linkUrl || '').trim(),
     disableLinkPreview: body.disableLinkPreview ? 1 : 0,
     keyboardType,
@@ -1285,6 +1310,7 @@ function serializeDraftRow(row) {
     title: row.title || '',
     content: row.content || '',
     mediaUrl: row.media_url || '',
+    mediaItems: parseJsonField(row.media_items_json, []),
     linkUrl: row.link_url || '',
     disableLinkPreview: Boolean(row.disable_link_preview),
     keyboardType: row.keyboard_type || 'none',
@@ -1337,16 +1363,16 @@ router.post('/drafts', async (req, res) => {
           `UPDATE telegram_message_drafts
            SET bot_channel_id = $1, draft_name = $2, message_type = $3, send_mode = $4, target_mode = $5,
                destination_ids_json = $6::jsonb, chat_id = $7, audience = $8, target_status = $9,
-               title = $10, content = $11, media_url = $12, link_url = $13, disable_link_preview = $14,
-               keyboard_type = $15, button_rows_json = $16::jsonb, one_time_reply_keyboard = $17,
-               reply_markup_json = $18::jsonb, poll_config_json = $19::jsonb, scheduled_at = $20,
-               repeat_interval = $21, updated_at = NOW()
-           WHERE id = $22 AND workspace_id = $23
+               title = $10, content = $11, media_url = $12, media_items_json = $13::jsonb, link_url = $14, disable_link_preview = $15,
+               keyboard_type = $16, button_rows_json = $17::jsonb, one_time_reply_keyboard = $18,
+               reply_markup_json = $19::jsonb, poll_config_json = $20::jsonb, scheduled_at = $21,
+               repeat_interval = $22, updated_at = NOW()
+           WHERE id = $23 AND workspace_id = $24
            RETURNING *`,
           [
             d.botChannelId, d.draftName, d.messageType, d.sendMode, d.targetMode,
             JSON.stringify(d.destinationIds), d.chatId, d.audience, d.targetStatus,
-            d.title, d.content, d.mediaUrl, d.linkUrl, d.disableLinkPreview,
+            d.title, d.content, d.mediaUrl, JSON.stringify(d.mediaItems || []), d.linkUrl, d.disableLinkPreview,
             d.keyboardType, JSON.stringify(d.buttonRows), d.oneTimeReplyKeyboard,
             d.replyMarkup ? JSON.stringify(d.replyMarkup) : null,
             d.pollConfig ? JSON.stringify(d.pollConfig) : null,
@@ -1362,15 +1388,15 @@ router.post('/drafts', async (req, res) => {
     const inserted = await queryOne(
       `INSERT INTO telegram_message_drafts (
          workspace_id, bot_channel_id, draft_name, message_type, send_mode, target_mode,
-         destination_ids_json, chat_id, audience, target_status, title, content, media_url, link_url,
+         destination_ids_json, chat_id, audience, target_status, title, content, media_url, media_items_json, link_url,
          disable_link_preview, keyboard_type, button_rows_json, one_time_reply_keyboard,
          reply_markup_json, poll_config_json, scheduled_at, repeat_interval
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19::jsonb,$20::jsonb,$21,$22)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18::jsonb,$19,$20::jsonb,$21::jsonb,$22,$23)
        RETURNING *`,
       [
         wsId, d.botChannelId, d.draftName, d.messageType, d.sendMode, d.targetMode,
         JSON.stringify(d.destinationIds), d.chatId, d.audience, d.targetStatus,
-        d.title, d.content, d.mediaUrl, d.linkUrl, d.disableLinkPreview,
+        d.title, d.content, d.mediaUrl, JSON.stringify(d.mediaItems || []), d.linkUrl, d.disableLinkPreview,
         d.keyboardType, JSON.stringify(d.buttonRows), d.oneTimeReplyKeyboard,
         d.replyMarkup ? JSON.stringify(d.replyMarkup) : null,
         d.pollConfig ? JSON.stringify(d.pollConfig) : null,
@@ -1396,16 +1422,16 @@ router.put('/drafts/:id', async (req, res) => {
       `UPDATE telegram_message_drafts
        SET bot_channel_id = $1, draft_name = $2, message_type = $3, send_mode = $4, target_mode = $5,
            destination_ids_json = $6::jsonb, chat_id = $7, audience = $8, target_status = $9,
-           title = $10, content = $11, media_url = $12, link_url = $13, disable_link_preview = $14,
-           keyboard_type = $15, button_rows_json = $16::jsonb, one_time_reply_keyboard = $17,
-           reply_markup_json = $18::jsonb, poll_config_json = $19::jsonb, scheduled_at = $20,
-           repeat_interval = $21, updated_at = NOW()
-       WHERE id = $22 AND workspace_id = $23
+           title = $10, content = $11, media_url = $12, media_items_json = $13::jsonb, link_url = $14, disable_link_preview = $15,
+           keyboard_type = $16, button_rows_json = $17::jsonb, one_time_reply_keyboard = $18,
+           reply_markup_json = $19::jsonb, poll_config_json = $20::jsonb, scheduled_at = $21,
+           repeat_interval = $22, updated_at = NOW()
+       WHERE id = $23 AND workspace_id = $24
        RETURNING *`,
       [
         d.botChannelId, d.draftName, d.messageType, d.sendMode, d.targetMode,
         JSON.stringify(d.destinationIds), d.chatId, d.audience, d.targetStatus,
-        d.title, d.content, d.mediaUrl, d.linkUrl, d.disableLinkPreview,
+        d.title, d.content, d.mediaUrl, JSON.stringify(d.mediaItems || []), d.linkUrl, d.disableLinkPreview,
         d.keyboardType, JSON.stringify(d.buttonRows), d.oneTimeReplyKeyboard,
         d.replyMarkup ? JSON.stringify(d.replyMarkup) : null,
         d.pollConfig ? JSON.stringify(d.pollConfig) : null,

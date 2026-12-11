@@ -122,7 +122,17 @@ async function executeCommentReplyDraft({
     if (!channel) throw Object.assign(new Error('Connected channel not found.'), { statusCode: 404 });
 
     const ctx = await buildCommentConversationContext({ workspaceId: wsId, socialComment, channel });
-    if (ctx.settings.autonomy_mode !== 'autonomous' || ctx.settings.emergency_paused) {
+    const ruleRow = draft.matched_rule_id
+      ? await queryOne(
+          `SELECT * FROM comment_automation_rules WHERE id = $1 AND workspace_id = $2 AND enabled = TRUE`,
+          [draft.matched_rule_id, wsId]
+        ).catch(() => null)
+      : null;
+
+    if (
+      ctx.settings.emergency_paused ||
+      (ctx.settings.autonomy_mode !== 'autonomous' && ruleRow?.autonomy_mode !== 'autonomous')
+    ) {
       return {
         ok: false,
         status: 'pending_approval',
@@ -130,15 +140,22 @@ async function executeCommentReplyDraft({
         draft
       };
     }
+
+    const allowedUrls = ruleRow?.destination_url ? [ruleRow.destination_url] : [];
+    const ruleSourceIds = Array.isArray(parseJsonField(ruleRow?.knowledge_source_ids, []))
+      ? parseJsonField(ruleRow?.knowledge_source_ids, [])
+      : [];
     const kb = await retrieveBusinessKnowledge({
       workspaceId: wsId,
-      queryText: `${socialComment.comment_text} ${ctx.postContext.postCaption || ''}`
+      queryText: `${socialComment.comment_text} ${ctx.postContext.postCaption || ''}`,
+      sourceIds: ruleSourceIds.length > 0 ? ruleSourceIds : null
     });
     const guards = runReplyGroundingAndSafetyGuards({
       replyText: finalReplyText,
       factsBlock: kb.factsBlock,
       postContextText: `${ctx.postContext.postTitle || ''}\n${ctx.postContext.postCaption || ''}`,
-      recentReplies: ctx.recentAiReplies
+      recentReplies: ctx.recentAiReplies,
+      allowedUrls
     });
     if (!guards.ok) {
       await execute(
@@ -193,8 +210,11 @@ async function executeCommentReplyDraft({
   );
 
   try {
+    const targetToolId = draft.delivery_channel === 'private_dm'
+      ? 'social.comments.private_dm'
+      : 'social.comments.reply';
     const toolRes = await executeTool({
-      toolId: 'social.comments.reply',
+      toolId: targetToolId,
       actor,
       input: {
         commentId: socialComment.platform_comment_id,
@@ -278,10 +298,11 @@ async function executeCommentReplyDraft({
       draftId: draft.id,
       eventType: 'reply_published',
       actorId: actor?.id || 'system',
-      message: `Verified public reply published (${providerReplyId}).`,
+      message: `${draft.delivery_channel === 'private_dm' ? 'Verified private DM sent' : 'Verified public reply published'} (${providerReplyId}).`,
       metadata: {
         providerReplyId,
         toolExecutionId: toolRes.executionId,
+        deliveryChannel: draft.delivery_channel || 'public_reply',
         mode
       }
     });

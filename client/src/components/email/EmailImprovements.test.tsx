@@ -294,7 +294,33 @@ describe('Email Module UX Improvements & Missing Features', () => {
     })));
   });
 
-  it('shows Connect Email Account across Header, Overview & Settings and explains missing Gmail OAuth config', async () => {
+  it('renders single Connect Email Account control alongside multi-account selector and explains missing Gmail OAuth config', async () => {
+    vi.mocked(api.getEmailAccounts).mockResolvedValue([
+      {
+        id: 'gmail-1',
+        provider: 'gmail_oauth',
+        email_address: 'primary@gmail.com',
+        display_name: 'Primary Gmail',
+        is_default: 1,
+        daily_limit: 500,
+        sent_today: 5,
+        last_synced_at: '2026-12-09T09:00:00.000Z',
+        status: 'active',
+        created_at: '2026-12-01T00:00:00.000Z'
+      } as any,
+      {
+        id: 'outlook-1',
+        provider: 'microsoft_oauth',
+        email_address: 'sales@outlook.com',
+        display_name: 'Sales Outlook',
+        is_default: 0,
+        daily_limit: 500,
+        sent_today: 2,
+        last_synced_at: '2026-12-09T09:00:00.000Z',
+        status: 'active',
+        created_at: '2026-12-02T00:00:00.000Z'
+      } as any
+    ]);
     vi.mocked(api.getGmailOAuthConfig).mockResolvedValue({
       clientId: '',
       hasClientSecret: false,
@@ -305,11 +331,16 @@ describe('Email Module UX Improvements & Missing Features', () => {
     });
 
     render(<EmailView initialTab="overview" />);
-    await screen.findByText(/Quick Actions/i);
+    await screen.findByText('Connected Email Accounts');
 
-    // Header + Overview Quick Actions both render Connect Email Account button
+    // Quick Actions section is removed and only one Connect Email Account button is rendered
+    expect(screen.queryByText(/Quick Actions/i)).toBeNull();
     const connectBtns = screen.getAllByRole('button', { name: /Connect Email Account/i });
-    expect(connectBtns.length).toBeGreaterThanOrEqual(2);
+    expect(connectBtns).toHaveLength(1);
+
+    // Multi-account dropdown works with multiple providers
+    const selector = screen.getByLabelText(/Account:/i) as HTMLSelectElement;
+    expect(selector.options.length).toBe(3);
 
     fireEvent.click(connectBtns[0]);
     expect(await screen.findByRole('dialog', { name: /Connect Email Account/i })).toBeTruthy();

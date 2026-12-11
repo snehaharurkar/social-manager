@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import type { WhatsAppAccount, WhatsAppContact } from '../../types';
+import { MultiFileUploader } from '../MultiFileUploader';
 
 interface SharedTabProps {
   accounts: WhatsAppAccount[];
@@ -58,7 +59,10 @@ export const WhatsAppContactsTab: React.FC<SharedTabProps> = ({
   const [selectedListId, setSelectedListId] = useState('');
   const [segmentName, setSegmentName] = useState('');
   const [segmentRule, setSegmentRule] = useState({ status: 'all', leadQuality: 'all', tag: '', location: '' });
-  const fileRef = useRef<HTMLInputElement>(null);
+  const [showImportPanel, setShowImportPanel] = useState(false);
+  const [importFiles, setImportFiles] = useState<File[]>([]);
+  const [importingSheets, setImportingSheets] = useState(false);
+  const [importProgress, setImportProgress] = useState(0);
 
   const loadAll = async () => {
     setLoading(true);
@@ -103,18 +107,26 @@ export const WhatsAppContactsTab: React.FC<SharedTabProps> = ({
     }
   };
 
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleImportMultipleSheets = async () => {
+    if (importFiles.length === 0) return;
+    setImportingSheets(true);
+    setImportProgress(5);
     try {
       const acctId = selectedAccountId !== 'all' ? selectedAccountId : (accounts[0]?.id || '');
-      const res = await api.importWhatsAppContactsFile(file, acctId, selectedListId);
-      onNotify('ok', `Imported ${res.imported} contacts, updated ${res.updated}, skipped ${res.skipped}.`);
+      const res = importFiles.length === 1
+        ? await api.importWhatsAppContactsFile(importFiles[0], acctId, selectedListId)
+        : await api.importWhatsAppContactsFiles(importFiles, acctId, selectedListId, setImportProgress);
+      onNotify(
+        'ok',
+        `Imported ${res.importedCount ?? res.imported ?? 0} contacts, updated ${res.updatedCount ?? res.updated ?? 0}, skipped ${(res.duplicatesSkipped ?? res.skipped ?? 0) + (res.invalidCount ?? 0)} across ${importFiles.length} file(s).`
+      );
+      setImportFiles([]);
+      setShowImportPanel(false);
       await loadAll();
     } catch (err: any) {
-      onNotify('err', err.message);
+      onNotify('err', err.message || 'Import failed');
     } finally {
-      if (fileRef.current) fileRef.current.value = '';
+      setImportingSheets(false);
     }
   };
 
@@ -181,17 +193,16 @@ export const WhatsAppContactsTab: React.FC<SharedTabProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input ref={fileRef} type="file" accept=".csv,.xlsx" onChange={handleImportFile} className="hidden" />
           <select value={selectedListId} onChange={(e) => setSelectedListId(e.target.value)} className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-xl">
             <option value="">Import into All Contacts</option>
             {lists.map((l) => <option key={l.id} value={l.id}>List: {l.name}</option>)}
           </select>
           <button
             type="button"
-            onClick={() => fileRef.current?.click()}
+            onClick={() => setShowImportPanel((v) => !v)}
             className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold flex items-center gap-1.5"
           >
-            <Upload className="w-3.5 h-3.5" /> Import CSV / Excel
+            <Upload className="w-3.5 h-3.5" /> Import CSV / Excel (Multi)
           </button>
           <button
             type="button"
@@ -202,6 +213,42 @@ export const WhatsAppContactsTab: React.FC<SharedTabProps> = ({
           </button>
         </div>
       </div>
+
+      {showImportPanel && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-800">Multi-File Contact Import (.csv, .xlsx, .xls)</span>
+            <button type="button" onClick={() => setShowImportPanel(false)} className="text-xs text-slate-400 hover:text-slate-600">
+              Close
+            </button>
+          </div>
+          <MultiFileUploader
+            compact
+            ariaLabel="Import WhatsApp contact spreadsheets"
+            multiple
+            maxFiles={10}
+            maxFileSizeBytes={20 * 1024 * 1024}
+            accept=".csv,.xlsx,.xls"
+            allowedExtensions={['.csv', '.xlsx', '.xls']}
+            hint="Select up to 10 CSV or Excel sheets (20 MB max each)"
+            externalBusy={importingSheets}
+            externalProgress={importProgress}
+            onFilesChange={setImportFiles}
+          />
+          {importFiles.length > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={importingSheets}
+                onClick={handleImportMultipleSheets}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {importingSheets ? 'Importing...' : `Import ${importFiles.length} Sheet${importFiles.length === 1 ? '' : 's'}`}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Add Contact Modal/Panel */}
       {showAdd && (
@@ -516,9 +563,28 @@ export const WhatsAppCampaignsTab: React.FC<SharedTabProps> = ({
         )}
 
         {(form.message_type === 'image' || form.message_type === 'video' || form.message_type === 'document') && (
-          <div>
-            <label className="text-[11px] font-semibold text-slate-600">Media URL or Uploaded /uploads/... Path</label>
-            <input value={form.media_url} onChange={(e) => setForm({ ...form, media_url: e.target.value })} placeholder="https://... or /uploads/file.jpg" className="w-full mt-1 px-3 py-2 text-xs border border-slate-200 rounded-xl" />
+          <div className="space-y-2">
+            <label className="text-[11px] font-semibold text-slate-600">Media Attachment (1 media item per WhatsApp campaign)</label>
+            <MultiFileUploader
+              compact
+              ariaLabel="Upload WhatsApp campaign media"
+              multiple={false}
+              maxFiles={1}
+              maxFileSizeBytes={100 * 1024 * 1024}
+              accept={form.message_type === 'image' ? 'image/*' : form.message_type === 'video' ? 'video/*' : '.pdf,.doc,.docx,.xlsx,.csv,.txt'}
+              hint="WhatsApp template/broadcast campaigns attach 1 media header item"
+              uploadHandler={(file, onProgress) =>
+                typeof api.uploadMediaWithProgress === 'function'
+                  ? api.uploadMediaWithProgress(file, onProgress)
+                  : api.uploadMedia(file)
+              }
+              onUploaded={(uploaded) => {
+                if (uploaded[0]?.url) {
+                  setForm((prev) => ({ ...prev, media_url: uploaded[0].url }));
+                }
+              }}
+            />
+            <input value={form.media_url} onChange={(e) => setForm({ ...form, media_url: e.target.value })} placeholder="Or paste https://... or /uploads/file.jpg" className="w-full mt-1 px-3 py-2 text-xs border border-slate-200 rounded-xl" />
           </div>
         )}
 

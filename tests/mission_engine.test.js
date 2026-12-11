@@ -4,7 +4,10 @@ const { mswServer, http, HttpResponse } = require('./helpers/mswServer');
 const { query, queryOne, execute, closePool } = require('../server/config/postgres');
 const { encryptChannelToken, DEFAULT_WORKSPACE_ID } = require('../server/db');
 const { resetTestDatabase, createAppAndAdminSession } = require('./helpers/testHarness');
-const { validateDagAcyclic, planMission } = require('../server/services/missionPlanner');
+const { validateDagAcyclic, validatePlanTasks, buildPlannerPrompts, planMission } = require('../server/services/missionPlanner');
+const { executeSingleTask } = require('../server/services/missionExecutor');
+const { getToolById } = require('../server/services/toolRegistry');
+const { updateWorkspaceAiBudget } = require('../server/services/ai');
 const {
   createMission,
   runMissionCycle,
@@ -45,6 +48,8 @@ describe('Phase 2.3 Production Mission Execution Engine & E2E Autonomy', () => {
         BRAND_DESCRIPTION: 'Online guitar and vocal lessons',
         BRAND_TONE: 'friendly, clear'
       });
+
+    await updateWorkspaceAiBudget(defaultWsId, { maxRequestsPerMinute: 500 });
 
     // Create operator & viewer users
     await request(app)
@@ -1060,5 +1065,529 @@ describe('Phase 2.3 Production Mission Execution Engine & E2E Autonomy', () => {
     const replanAfter = await queryOne('SELECT status, error_message FROM missions WHERE id = $1', [replanTarget.id]);
     expect(replanAfter.status).toBe('FAILED');
     expect(replanAfter.error_message).not.toMatch(/expected string, received undefined/i);
+  });
+
+  it('rejects nonexistent tools like ai.synthesize.report, repairs on retry, and blocks execution of unregistered tools', async () => {
+    const adminActor = { id: adminUser.id, workspaceId: defaultWsId, role: 'admin', authType: 'jwt' };
+
+    // 1. Prompt builder supplies full catalog (including analytics.overview & inputSchema) without 6000-char truncation
+    const prompts = buildPlannerPrompts({
+      mission: { objective: 'Analyze social performance and create a report' },
+      availableTools: require('../server/services/toolRegistry').getVisibleToolsForActor(adminActor)
+    });
+    expect(prompts.systemInstructions).toContain('AUTHORIZED TOOLS CATALOG');
+    expect(prompts.systemInstructions).toContain('analytics.overview');
+    expect(prompts.systemInstructions).toContain('social.channels.list');
+    expect(prompts.systemInstructions).toContain('social.posts.list');
+    expect(prompts.systemInstructions).toContain('social.comments.list');
+    expect(prompts.systemInstructions).toContain('inputSchema');
+    expect(prompts.systemInstructions).toContain('ALLOWED TOOL IDS');
+
+    // 2. Persistent nonexistent tool "ai.synthesize.report" (both as tool and as report taskType) is rejected cleanly
+    for (const badTaskType of ['tool', 'report']) {
+      mswServer.use(
+        http.post('https://api.openai.com/v1/chat/completions', async () => {
+          return HttpResponse.json({
+            model: 'gpt-4o-mini',
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  summary: 'Attempted fake report tool',
+                  tasks: [
+                    {
+                      taskKey: 'fetch_analytics',
+                      title: 'Fetch analytics overview',
+                      taskType: 'tool',
+                      toolId: 'analytics.overview',
+                      toolInput: { days: 7 },
+                      dependencies: []
+                    },
+                    {
+                      taskKey: 'fake_report',
+                      title: 'Synthesize report',
+                      taskType: badTaskType,
+                      toolId: 'ai.synthesize.report',
+                      toolInput: {},
+                      dependencies: ['fetch_analytics']
+                    }
+                  ]
+                })
+              }
+            }],
+            usage: { prompt_tokens: 100, completion_tokens: 60 }
+          });
+        })
+      );
+
+      const badRes = await request(app)
+        .post('/api/missions')
+        .set('Authorization', `Bearer ${operatorToken}`)
+        .send({
+          objective: `Reject nonexistent tool ai.synthesize.report (${badTaskType})`,
+          executionMode: 'DRY_RUN',
+          executeSynchronously: true
+        });
+      expect(badRes.status).toBe(201);
+      expect(badRes.body.mission.status).toBe('FAILED');
+      expect(badRes.body.mission.error_message).toContain('ai.synthesize.report');
+      expect(badRes.body.tasks).toHaveLength(0);
+      expect(badRes.body.mission.final_report).toBeNull();
+    }
+
+    // 3. Controlled repair retry: attempt 1 returns ai.synthesize.report, attempt 2 sees error and fixes to taskType "report" (toolId: null)
+    let repairAttempts = 0;
+    let secondPromptBody = '';
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async ({ request: req }) => {
+        const body = await req.json();
+        const combined = JSON.stringify(body.messages || []);
+        if (combined.includes('AUTHORIZED TOOLS CATALOG')) {
+          repairAttempts += 1;
+          if (repairAttempts === 1) {
+            return HttpResponse.json({
+              model: 'gpt-4o-mini',
+              choices: [{
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Initial draft with invalid tool',
+                    tasks: [
+                      {
+                        taskKey: 'get_overview',
+                        title: 'Get analytics overview',
+                        taskType: 'tool',
+                        toolId: 'analytics.overview',
+                        toolInput: { days: 7 },
+                        dependencies: []
+                      },
+                      {
+                        taskKey: 'compile_report',
+                        title: 'Synthesize report',
+                        taskType: 'tool',
+                        toolId: 'ai.synthesize.report',
+                        toolInput: {},
+                        dependencies: ['get_overview']
+                      }
+                    ]
+                  })
+                }
+              }],
+              usage: { prompt_tokens: 100, completion_tokens: 50 }
+            });
+          }
+          secondPromptBody = combined;
+          return HttpResponse.json({
+            model: 'gpt-4o-mini',
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  summary: 'Repaired plan using registered analytics tool and native report step',
+                  tasks: [
+                    {
+                      taskKey: 'get_overview',
+                      title: 'Get analytics overview',
+                      taskType: 'tool',
+                      toolId: 'analytics.overview',
+                      toolInput: { days: 7 },
+                      dependencies: []
+                    },
+                    {
+                      taskKey: 'compile_report',
+                      title: 'Compile verified report',
+                      taskType: 'report',
+                      toolId: null,
+                      toolInput: {},
+                      dependencies: ['get_overview']
+                    }
+                  ]
+                })
+              }
+            }],
+            usage: { prompt_tokens: 110, completion_tokens: 55 }
+          });
+        }
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                title: 'Repaired Weekly Report',
+                executiveSummary: 'Compiled strictly from analytics.overview.',
+                enquiriesIdentified: [],
+                draftedResponses: [],
+                recommendations: [],
+                metrics: {}
+              })
+            }
+          }],
+          usage: { prompt_tokens: 80, completion_tokens: 30 }
+        });
+      })
+    );
+
+    const repairedRes = await request(app)
+      .post('/api/missions')
+      .set('Authorization', `Bearer ${operatorToken}`)
+      .send({
+        objective: 'Analyze recent metrics and generate a summary report',
+        executionMode: 'DRY_RUN',
+        executeSynchronously: true
+      });
+    expect(repairedRes.status).toBe(201);
+    expect(repairAttempts).toBe(2);
+    expect(secondPromptBody).toContain('ai.synthesize.report');
+    expect(repairedRes.body.mission.status).toBe('COMPLETED');
+    expect(repairedRes.body.tasks.map((t) => t.tool_id)).toEqual(['analytics.overview', null]);
+
+    // 4. Executor guard: even if a DB task row manually references a nonexistent tool, executeSingleTask blocks it
+    const directMissionId = crypto.randomUUID();
+    const directTaskId = crypto.randomUUID();
+    await execute(
+      `INSERT INTO missions (id, workspace_id, title, objective, status, execution_mode, created_by, created_by_role)
+       VALUES ($1,$2,'Direct Executor Guard','Verify executor rejects unknown tool','EXECUTING','DRY_RUN',$3,'admin')`,
+      [directMissionId, defaultWsId, String(adminUser.id)]
+    );
+    await execute(
+      `INSERT INTO mission_tasks (id, mission_id, workspace_id, task_key, title, task_type, tool_id, tool_input, dependencies, risk_level, status, idempotency_key)
+       VALUES ($1,$2,$3,'bad_exec','Run fake tool','tool','ai.synthesize.report','{}'::jsonb,'[]'::jsonb,'READ','READY',$4)`,
+      [directTaskId, directMissionId, defaultWsId, `mission:${directMissionId}:bad_exec:r0`]
+    );
+    const directMission = await queryOne('SELECT * FROM missions WHERE id = $1', [directMissionId]);
+    const directTask = await queryOne('SELECT * FROM mission_tasks WHERE id = $1', [directTaskId]);
+    const execOut = await executeSingleTask({
+      mission: directMission,
+      task: directTask,
+      allTasks: [directTask],
+      actor: adminActor
+    });
+    expect(execOut.status).toBe('FAILED');
+    expect(execOut.error).toContain('ai.synthesize.report');
+  });
+
+  it('generates valid multi-tool DAG for analytics/report requests and validates tool inputs against registered schemas', async () => {
+    const adminActor = { id: adminUser.id, workspaceId: defaultWsId, role: 'admin', authType: 'jwt' };
+
+    // Reject invalid toolInput parameter names/types against real Tool Gateway Zod schemas
+    expect(() =>
+      validatePlanTasks({
+        tasks: [
+          {
+            taskKey: 'bad_analytics_args',
+            title: 'Fetch analytics with invalid arg',
+            taskType: 'tool',
+            toolId: 'analytics.overview',
+            toolInput: { range: '7d' },
+            dependencies: []
+          }
+        ],
+        actor: adminActor
+      })
+    ).toThrow(/Invalid toolInput for "analytics\.overview"/i);
+
+    // Valid multi-tool DAG: social.channels.list + social.posts.list + social.comments.list + analytics.overview -> ai_synthesis -> report
+    let seenSystemPrompt = '';
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async ({ request: req }) => {
+        const body = await req.json();
+        const combined = JSON.stringify(body.messages || []);
+        if (combined.includes('AUTHORIZED TOOLS CATALOG')) {
+          seenSystemPrompt = String(body.messages?.[0]?.content || '');
+          return HttpResponse.json({
+            model: 'gpt-4o-mini',
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  needsInput: false,
+                  summary: 'Collect channels, posts, comments, and workspace analytics in parallel, analyze engagement, and compile report.',
+                  tasks: [
+                    {
+                      taskKey: 'channels_read',
+                      title: 'List connected social channels',
+                      taskType: 'tool',
+                      toolId: 'social.channels.list',
+                      toolInput: { platform: 'all', limit: 25 },
+                      dependencies: [],
+                      parallelGroup: 'analytics_reads',
+                      priority: 9
+                    },
+                    {
+                      taskKey: 'posts_read',
+                      title: 'Retrieve scheduled and published posts',
+                      taskType: 'tool',
+                      toolId: 'social.posts.list',
+                      toolInput: { platform: 'all', status: 'all', limit: 25 },
+                      dependencies: [],
+                      parallelGroup: 'analytics_reads',
+                      priority: 9
+                    },
+                    {
+                      taskKey: 'comments_read',
+                      title: 'Retrieve recent comments and engagement',
+                      taskType: 'tool',
+                      toolId: 'social.comments.list',
+                      toolInput: { platform: 'all', filter: 'all', limit: 25 },
+                      dependencies: [],
+                      parallelGroup: 'analytics_reads',
+                      priority: 8
+                    },
+                    {
+                      taskKey: 'overview_read',
+                      title: 'Fetch 7-day workspace performance metrics',
+                      taskType: 'tool',
+                      toolId: 'analytics.overview',
+                      toolInput: { days: 7 },
+                      dependencies: [],
+                      parallelGroup: 'analytics_reads',
+                      priority: 8
+                    },
+                    {
+                      taskKey: 'analyze_metrics',
+                      title: 'Analyze performance & engagement trends',
+                      taskType: 'ai_synthesis',
+                      toolId: null,
+                      toolInput: {},
+                      dependencies: ['channels_read', 'posts_read', 'comments_read', 'overview_read'],
+                      priority: 6
+                    },
+                    {
+                      taskKey: 'final_summary_report',
+                      title: 'Generate performance summary report',
+                      taskType: 'report',
+                      toolId: null,
+                      toolInput: {},
+                      dependencies: ['analyze_metrics'],
+                      priority: 5
+                    }
+                  ]
+                })
+              }
+            }],
+            usage: { prompt_tokens: 420, completion_tokens: 240 }
+          });
+        }
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                title: 'Weekly Social & Engagement Report',
+                executiveSummary: 'Verified 7-day social channels, posts, comments, and workspace metrics.',
+                enquiriesIdentified: [],
+                draftedResponses: [],
+                recommendations: ['Continue weekly tutorial publishing cadence'],
+                metrics: { days: 7 }
+              })
+            }
+          }],
+          usage: { prompt_tokens: 180, completion_tokens: 90 }
+        });
+      })
+    );
+
+    const analyticsRes = await request(app)
+      .post('/api/missions')
+      .set('Authorization', `Bearer ${operatorToken}`)
+      .send({
+        objective: 'Fetch recent social channel analytics, posts, and engagement data and generate a performance report.',
+        executionMode: 'AUTONOMOUS',
+        executeSynchronously: true
+      });
+
+    expect(analyticsRes.status).toBe(201);
+    expect(analyticsRes.body.mission.status).toBe('COMPLETED');
+    expect(seenSystemPrompt).toContain('analytics.overview');
+    expect(seenSystemPrompt).toContain('social.posts.list');
+    expect(seenSystemPrompt).toContain('social.comments.list');
+    expect(seenSystemPrompt).toContain('"inputSchema"');
+
+    const toolTasks = analyticsRes.body.tasks.filter((t) => t.task_type === 'tool');
+    expect(toolTasks.map((t) => t.tool_id)).toEqual(
+      expect.arrayContaining(['social.channels.list', 'social.posts.list', 'social.comments.list', 'analytics.overview'])
+    );
+    for (const tt of toolTasks) {
+      expect(getToolById(tt.tool_id)).toBeTruthy();
+      expect(tt.status).toBe('COMPLETED');
+      expect(tt.tool_execution_id).toBeTruthy();
+    }
+    expect(analyticsRes.body.mission.final_report).toBeTruthy();
+    expect(analyticsRes.body.mission.final_report.metrics.toolExecutionsVerified).toBe(4);
+  });
+
+  it('replans cleanly after a failed mission using validated Tool Gateway tools and preserves completed upstream dependencies', async () => {
+    // 1. Initial mission fails because planner referenced nonexistent tool ai.synthesize.report
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async () => {
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                summary: 'Broken plan with fake tool',
+                tasks: [
+                  {
+                    taskKey: 'fake_step',
+                    title: 'Run fake report tool',
+                    taskType: 'tool',
+                    toolId: 'ai.synthesize.report',
+                    toolInput: {},
+                    dependencies: []
+                  }
+                ]
+              })
+            }
+          }],
+          usage: { prompt_tokens: 90, completion_tokens: 40 }
+        });
+      })
+    );
+
+    const failedInitRes = await request(app)
+      .post('/api/missions')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        objective: 'Summarize social channel performance for the last 14 days',
+        executionMode: 'AUTONOMOUS',
+        executeSynchronously: true
+      });
+    expect(failedInitRes.status).toBe(201);
+    expect(failedInitRes.body.mission.status).toBe('FAILED');
+    expect(failedInitRes.body.mission.error_message).toContain('ai.synthesize.report');
+
+    const missionId = failedInitRes.body.mission.id;
+
+    // 2. Replan the failed mission: planner now receives REPLAN CONTEXT + AUTHORIZED TOOLS CATALOG and produces valid registered tools
+    let replanSawCatalogAndContext = false;
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async ({ request: req }) => {
+        const body = await req.json();
+        const combined = JSON.stringify(body.messages || []);
+        if (combined.includes('AUTHORIZED TOOLS CATALOG')) {
+          replanSawCatalogAndContext =
+            combined.includes('REPLAN CONTEXT') &&
+            combined.includes('ai.synthesize.report') &&
+            combined.includes('analytics.overview');
+          return HttpResponse.json({
+            model: 'gpt-4o-mini',
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  needsInput: false,
+                  summary: 'Replanned using registered analytics.overview tool and native report step',
+                  tasks: [
+                    {
+                      taskKey: 'fetch_14d_analytics',
+                      title: 'Fetch 14-day workspace analytics',
+                      taskType: 'tool',
+                      toolId: 'analytics.overview',
+                      toolInput: { days: 14 },
+                      dependencies: []
+                    },
+                    {
+                      taskKey: 'compile_14d_report',
+                      title: 'Compile 14-day performance report',
+                      taskType: 'report',
+                      toolId: null,
+                      toolInput: {},
+                      dependencies: ['fetch_14d_analytics']
+                    }
+                  ]
+                })
+              }
+            }],
+            usage: { prompt_tokens: 140, completion_tokens: 85 }
+          });
+        }
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                title: '14-Day Social Performance Report',
+                executiveSummary: 'Replanned and completed using verified analytics.overview metrics.',
+                enquiriesIdentified: [],
+                draftedResponses: [],
+                recommendations: [],
+                metrics: { days: 14 }
+              })
+            }
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 50 }
+        });
+      })
+    );
+
+    const replanExecRes = await request(app)
+      .post(`/api/missions/${missionId}/replan`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        instructions: 'Use only registered analytics tools and native report synthesis',
+        executeSynchronously: true
+      });
+
+    expect(replanExecRes.status).toBe(200);
+    expect(replanSawCatalogAndContext).toBe(true);
+    expect(replanExecRes.body.mission.status).toBe('COMPLETED');
+    expect(replanExecRes.body.mission.replan_count).toBe(1);
+    expect(replanExecRes.body.mission.error_message).toBeNull();
+    expect(replanExecRes.body.mission.final_report).toBeTruthy();
+    expect(replanExecRes.body.tasks.map((t) => t.tool_id)).toEqual(['analytics.overview', null]);
+
+    // 3. Replan DAG validator also allows referencing already-completed upstream tasks
+    expect(() =>
+      validatePlanTasks({
+        tasks: [
+          {
+            taskKey: 'new_report',
+            title: 'Report over completed read step',
+            taskType: 'report',
+            toolId: null,
+            toolInput: {},
+            dependencies: ['already_done_step']
+          }
+        ],
+        completedTaskKeys: new Set(['already_done_step'])
+      })
+    ).not.toThrow();
+  });
+
+  it('produces a readable missing-capability error without fabricating tools or reports when no suitable tool exists', async () => {
+    let plannerCalls = 0;
+    mswServer.use(
+      http.post('https://api.openai.com/v1/chat/completions', async () => {
+        plannerCalls += 1;
+        return HttpResponse.json({
+          model: 'gpt-4o-mini',
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                needsInput: false,
+                unsupported: true,
+                missingCapabilities: ['TikTok analytics retrieval', 'LinkedIn post publishing'],
+                unsupportedReason: 'The Tool Gateway only registers YouTube, Instagram, Telegram, WhatsApp, Email, Calling, CRM, Knowledge, and Workspace Analytics tools.',
+                summary: 'Cannot complete mission: TikTok and LinkedIn tools are not available.',
+                tasks: []
+              })
+            }
+          }],
+          usage: { prompt_tokens: 130, completion_tokens: 70 }
+        });
+      })
+    );
+
+    const unsupportedRes = await request(app)
+      .post('/api/missions')
+      .set('Authorization', `Bearer ${operatorToken}`)
+      .send({
+        objective: 'Pull my TikTok follower demographics and publish a LinkedIn article',
+        executionMode: 'AUTONOMOUS',
+        executeSynchronously: true
+      });
+
+    expect(unsupportedRes.status).toBe(201);
+    expect(plannerCalls).toBe(1); // Fails cleanly without retrying to force fake tools
+    expect(unsupportedRes.body.mission.status).toBe('FAILED');
+    expect(unsupportedRes.body.mission.error_message).toContain('TikTok analytics retrieval');
+    expect(unsupportedRes.body.mission.error_message).toContain('LinkedIn post publishing');
+    expect(unsupportedRes.body.tasks).toHaveLength(0);
+    expect(unsupportedRes.body.mission.final_report).toBeNull();
   });
 });

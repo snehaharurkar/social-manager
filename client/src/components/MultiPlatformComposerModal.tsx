@@ -26,9 +26,11 @@ import type {
   Channel,
   MultiPublishResult,
   PlatformPostOverride,
+  PostMediaItem,
   ScheduledPost
 } from '../types';
 import { api, resolveMediaUrl } from '../api';
+import { MultiFileUploader } from './MultiFileUploader';
 
 export interface PlatformDraftState {
   title: string;
@@ -36,7 +38,8 @@ export interface PlatformDraftState {
   hashtags: string;
   link_url: string;
   media_url: string;
-  media_type: 'video' | 'image' | 'text';
+  media_items?: PostMediaItem[];
+  media_type: 'video' | 'image' | 'text' | 'carousel' | 'media_group';
   media_name: string;
   media_size: number;
   privacy_status: 'public' | 'unlisted' | 'private';
@@ -83,6 +86,7 @@ const EMPTY_DRAFT: PlatformDraftState = {
   hashtags: '',
   link_url: '',
   media_url: '',
+  media_items: [],
   media_type: 'text',
   media_name: '',
   media_size: 0,
@@ -113,7 +117,13 @@ function patchFieldsForKeys(patch: Partial<PlatformDraftState>): DraftFieldKey[]
   if ('content' in patch) keys.push('content');
   if ('hashtags' in patch) keys.push('hashtags');
   if ('link_url' in patch) keys.push('link_url');
-  if ('media_url' in patch || 'media_type' in patch || 'media_name' in patch || 'media_size' in patch) {
+  if (
+    'media_url' in patch ||
+    'media_items' in patch ||
+    'media_type' in patch ||
+    'media_name' in patch ||
+    'media_size' in patch
+  ) {
     keys.push('media');
   }
   if ('privacy_status' in patch) keys.push('privacy_status');
@@ -136,6 +146,7 @@ function applySharedPatchToChannel(
   if ('link_url' in patch && !flags.link_url) next.link_url = patch.link_url ?? next.link_url;
   if (!flags.media) {
     if ('media_url' in patch) next.media_url = patch.media_url ?? '';
+    if ('media_items' in patch) next.media_items = patch.media_items ?? [];
     if ('media_type' in patch) next.media_type = patch.media_type ?? 'text';
     if ('media_name' in patch) next.media_name = patch.media_name ?? '';
     if ('media_size' in patch) next.media_size = patch.media_size ?? 0;
@@ -215,12 +226,19 @@ function toPayloadOverride(draft: PlatformDraftState, platform: string): Platfor
     }
   }
 
-  const cleanUrl = draft.media_url.trim();
-  const cleanMediaType = cleanUrl
-    ? draft.media_type === 'text'
-      ? inferMediaType(cleanUrl, platform === 'youtube' ? 'video' : 'image')
-      : draft.media_type
-    : 'text';
+  const cleanItems: PostMediaItem[] = Array.isArray(draft.media_items) && draft.media_items.length > 0
+    ? draft.media_items
+    : draft.media_url.trim()
+      ? [{ url: draft.media_url.trim(), media_type: inferMediaType(draft.media_url, draft.media_type) === 'video' ? 'video' : 'image', name: draft.media_name || undefined, size: draft.media_size || undefined }]
+      : [];
+  const cleanUrl = cleanItems[0]?.url || draft.media_url.trim();
+  const cleanMediaType = cleanItems.length > 1
+    ? (platform === 'instagram' ? 'carousel' : platform === 'telegram' ? 'media_group' : cleanItems[0].media_type)
+    : (cleanUrl
+        ? draft.media_type === 'text' || draft.media_type === 'carousel' || draft.media_type === 'media_group'
+          ? inferMediaType(cleanUrl, platform === 'youtube' ? 'video' : 'image')
+          : draft.media_type
+        : 'text');
 
   return {
     title: draft.title.trim() || undefined,
@@ -228,7 +246,8 @@ function toPayloadOverride(draft: PlatformDraftState, platform: string): Platfor
     hashtags: draft.hashtags.trim() || undefined,
     link_url: draft.link_url.trim() || undefined,
     media_url: cleanUrl || undefined,
-    media_type: cleanMediaType,
+    media_items: cleanItems.length > 0 ? cleanItems : undefined,
+    media_type: cleanMediaType as PlatformPostOverride['media_type'],
     privacy_status: draft.privacy_status,
     platform_meta: Object.keys(platformMeta).length > 0 ? platformMeta : undefined
   };
@@ -238,14 +257,22 @@ function validateChannelDraft(ch: Channel, draft: PlatformDraftState): { valid: 
   const errors: string[] = [];
   const warnings: string[] = [];
   const fullText = buildFinalPreviewText(draft);
+  const mediaItems: PostMediaItem[] = Array.isArray(draft.media_items) && draft.media_items.length > 0
+    ? draft.media_items
+    : draft.media_url.trim()
+      ? [{ url: draft.media_url.trim(), media_type: inferMediaType(draft.media_url, draft.media_type) === 'video' ? 'video' : 'image' }]
+      : [];
 
-  if (!draft.content.trim() && !draft.title.trim() && !draft.media_url.trim()) {
+  if (!draft.content.trim() && !draft.title.trim() && !draft.media_url.trim() && mediaItems.length === 0) {
     errors.push('Enter a caption, title, or attach media.');
     return { valid: false, errors, warnings };
   }
 
   if (ch.platform === 'youtube') {
-    if (!draft.media_url.trim() || draft.media_type !== 'video') {
+    if (mediaItems.length > 1) {
+      errors.push(`YouTube supports only 1 video file per post (${mediaItems.length} files attached). Customize this channel tab to keep only 1 video.`);
+    }
+    if (!draft.media_url.trim() || (mediaItems[0]?.media_type !== 'video' && draft.media_type !== 'video')) {
       errors.push('YouTube requires an uploaded video file (.mp4, .mov, .webm).');
     }
     if (!draft.title.trim()) {
@@ -257,8 +284,18 @@ function validateChannelDraft(ch: Channel, draft: PlatformDraftState): { valid: 
       errors.push(`Description exceeds 5,000 characters (${fullText.length}/5000).`);
     }
   } else if (ch.platform === 'instagram') {
-    if (!draft.media_url.trim()) {
+    let chMeta: any = {};
+    try {
+      chMeta = typeof (ch as any).metadata === 'string' ? JSON.parse((ch as any).metadata || '{}') : ((ch as any).metadata || {});
+    } catch {}
+    if (!draft.media_url.trim() && mediaItems.length === 0) {
       errors.push('Instagram requires an image or video attachment.');
+    }
+    if (chMeta?.provider === 'uplika' && mediaItems.length > 1) {
+      errors.push('Instagram via Uplika supports 1 media file per post (Carousels require a direct Instagram Business connection).');
+    }
+    if (mediaItems.length > 10) {
+      errors.push(`Instagram Carousels support at most 10 items (${mediaItems.length}/10).`);
     }
     if (fullText.length > 2200) {
       errors.push(`Caption exceeds Instagram's 2,200 character limit (${fullText.length}/2200).`);
@@ -268,13 +305,15 @@ function validateChannelDraft(ch: Channel, draft: PlatformDraftState): { valid: 
       errors.push(`Instagram allows max 30 hashtags (${tagCount}/30).`);
     }
   } else if (ch.platform === 'telegram') {
-    const hasMedia = Boolean(draft.media_url.trim());
+    const hasMedia = mediaItems.length > 0 || Boolean(draft.media_url.trim());
     const limit = hasMedia ? 1024 : 4096;
     const totalLen = (draft.title.trim() ? draft.title.trim().length + 2 : 0) + fullText.length;
     if (totalLen > limit) {
       errors.push(`Telegram ${hasMedia ? 'media caption' : 'text message'} exceeds ${limit} characters (${totalLen}/${limit}).`);
     }
-    if (draft.ctaButtonText.trim() && !draft.ctaButtonUrl.trim()) {
+    if (mediaItems.length > 1 && draft.ctaButtonText.trim() && draft.ctaButtonUrl.trim()) {
+      warnings.push('Telegram sendMediaGroup cannot include inline buttons directly; button will be sent in a companion follow-up message.');
+    } else if (draft.ctaButtonText.trim() && !draft.ctaButtonUrl.trim()) {
       warnings.push('Add a valid https:// URL for the Telegram inline button.');
     }
   }
@@ -341,15 +380,33 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
       } catch {}
       const firstBtn = metaObj?.replyMarkup?.inline_keyboard?.[0]?.[0];
       const existingUrl = editingPost.media_url || '';
+      let parsedMediaItems: PostMediaItem[] = [];
+      try {
+        const rawItems = typeof editingPost.media_items_json === 'string'
+          ? JSON.parse(editingPost.media_items_json || '[]')
+          : (editingPost.media_items || editingPost.media_items_json || []);
+        if (Array.isArray(rawItems)) parsedMediaItems = rawItems;
+      } catch {}
+      if (parsedMediaItems.length === 0 && existingUrl) {
+        parsedMediaItems = [{
+          url: existingUrl,
+          media_type: inferMediaType(existingUrl, editingPost.media_type) === 'video' ? 'video' : 'image',
+          name: metaObj?.mediaName || existingUrl.split('/').pop() || 'Attached Media',
+          size: Number(metaObj?.mediaSize) || 0
+        }];
+      }
 
       const initial: PlatformDraftState = {
         title: editingPost.title || '',
         content: editingPost.content || '',
         hashtags: editingPost.hashtags || '',
         link_url: editingPost.link_url || '',
-        media_url: existingUrl,
+        media_url: parsedMediaItems[0]?.url || existingUrl,
+        media_items: parsedMediaItems,
         media_type: existingUrl
-          ? inferMediaType(existingUrl, editingPost.media_type)
+          ? (editingPost.media_type === 'carousel' || editingPost.media_type === 'media_group'
+              ? editingPost.media_type
+              : inferMediaType(existingUrl, editingPost.media_type))
           : 'text',
         media_name: metaObj?.mediaName || (existingUrl ? existingUrl.split('/').pop() || 'Attached Media' : ''),
         media_size: Number(metaObj?.mediaSize) || 0,
@@ -491,6 +548,7 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
           [channelId]: {
             ...current,
             media_url: prev.shared.media_url,
+            media_items: prev.shared.media_items || [],
             media_type: prev.shared.media_type,
             media_name: prev.shared.media_name,
             media_size: prev.shared.media_size
@@ -534,9 +592,10 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
     setErrorBanner(null);
     try {
       const uploaded = await api.uploadMedia(file);
+      const cleanType = uploaded.mediaType === 'video' ? 'video' : 'image';
       updateCurrentDraft(targetTabId, {
         media_url: uploaded.url,
-        media_type: uploaded.mediaType,
+        media_type: cleanType,
         media_name: uploaded.originalName || file.name,
         media_size: uploaded.size || file.size
       });
@@ -578,6 +637,7 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
         hashtags: override.hashtags,
         link_url: override.link_url,
         media_url: override.media_url,
+        media_items: override.media_items || [],
         media_type: override.media_type,
         privacy_status: override.privacy_status,
         platform_meta: override.platform_meta,
@@ -618,6 +678,7 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
         title: override.title,
         content: override.content,
         media_url: override.media_url,
+        media_items: override.media_items,
         media_type: override.media_type,
         platform_overrides: { [cid]: override },
         action: 'publish_now'
@@ -692,6 +753,7 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
         hashtags: composer.shared.hashtags.trim() || undefined,
         link_url: composer.shared.link_url.trim() || undefined,
         media_url: composer.shared.media_url.trim() || undefined,
+        media_items: composer.shared.media_items?.length ? composer.shared.media_items : undefined,
         media_type: composer.shared.media_url.trim() ? composer.shared.media_type : 'text',
         privacy_status: composer.shared.privacy_status,
         scheduled_at: action === 'schedule' && scheduledAt ? new Date(scheduledAt).toISOString() : undefined,
@@ -1233,12 +1295,13 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                             <RotateCcw className="w-3 h-3" /> Use Shared Media
                           </button>
                         )}
-                        {currentDraft.media_url && (
+                        {(currentDraft.media_url || (currentDraft.media_items?.length || 0) > 0) && (
                           <button
                             type="button"
                             onClick={() =>
                               updateCurrentDraft(activeTab, {
                                 media_url: '',
+                                media_items: [],
                                 media_type: 'text',
                                 media_name: '',
                                 media_size: 0
@@ -1246,13 +1309,75 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                             }
                             className="text-[11px] text-rose-600 hover:underline flex items-center gap-1 font-semibold"
                           >
-                            <Trash2 className="w-3 h-3" /> Remove Media
+                            <Trash2 className="w-3 h-3" /> Clear All Media
                           </button>
                         )}
                       </div>
                     </div>
 
-                    {/* Hidden File Input controlled via Ref */}
+                    <MultiFileUploader
+                      compact
+                      ariaLabel="Upload post media files"
+                      multiple={activePlatform !== 'youtube'}
+                      maxFiles={activePlatform === 'youtube' ? 1 : 10}
+                      maxFileSizeBytes={500 * 1024 * 1024}
+                      accept={activePlatform === 'youtube' ? '.mp4,.mov,.avi,.mkv,.webm,.m4v,video/*' : '.jpg,.jpeg,.png,.webp,.gif,.mp4,.mov,.avi,.mkv,.webm,.m4v,image/*,video/*'}
+                      allowedExtensions={
+                        activePlatform === 'youtube'
+                          ? ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v']
+                          : ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v']
+                      }
+                      hint={
+                        activePlatform === 'youtube'
+                          ? 'YouTube accepts 1 video file per post (.mp4, .mov, .webm)'
+                          : activePlatform === 'instagram'
+                            ? 'Select 1 file or 2–10 images/videos for an Instagram Carousel'
+                            : 'Select 1 video for YouTube, or multiple images/videos for Instagram Carousels & Telegram albums'
+                      }
+                      platformWarnings={[
+                        ...(activePlatform === 'shared' && selectedChannels.some(c => c.platform === 'youtube') && (currentDraft.media_items?.length || 0) > 1
+                          ? ['YouTube selected: YouTube only accepts 1 video file. Customize your YouTube tab to pick a single video before publishing.']
+                          : []),
+                        ...currentValidation.warnings
+                      ]}
+                      uploadHandler={async (file, onProgress) => {
+                        setUploadingFor(activeTab);
+                        setUploadError(null);
+                        try {
+                          const uploaded = typeof api.uploadMediaWithProgress === 'function'
+                            ? await api.uploadMediaWithProgress(file, onProgress)
+                            : await api.uploadMedia(file);
+                          return uploaded;
+                        } catch (err: any) {
+                          setUploadError(err.message || 'Media upload failed');
+                          throw err;
+                        } finally {
+                          setUploadingFor(null);
+                        }
+                      }}
+                      onUploaded={(results) => {
+                        const mapped: PostMediaItem[] = results.map((u: any) => ({
+                          url: u.url,
+                          media_type: u.mediaType === 'video' ? 'video' : 'image',
+                          name: u.originalName || u.filename || 'media',
+                          mime_type: u.mimeType,
+                          size: u.size
+                        }));
+                        const primary = mapped[0];
+                        const primaryKind: 'image' | 'video' = primary?.media_type === 'video' ? 'video' : 'image';
+                        updateCurrentDraft(activeTab, {
+                          media_items: mapped,
+                          media_url: primary?.url || '',
+                          media_type: mapped.length > 1
+                            ? (activePlatform === 'instagram' ? 'carousel' : activePlatform === 'telegram' ? 'media_group' : primaryKind)
+                            : (primary ? primaryKind : 'text'),
+                          media_name: mapped.length > 1 ? `${mapped.length} files (${primary?.name || 'Carousel'})` : (primary?.name || ''),
+                          media_size: mapped.reduce((s, m) => s + (m.size || 0), 0)
+                        });
+                      }}
+                    />
+
+                    {/* Hidden File Input controlled via Ref (kept for quick single Replace) */}
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -1274,8 +1399,49 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                       </div>
                     )}
 
-                    {/* Attached Media Visual Card */}
-                    {currentDraft.media_url && (
+                    {/* Attached Multi-Media Visual Strip (for Carousels / Albums) */}
+                    {(currentDraft.media_items?.length || 0) > 1 && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {(currentDraft.media_items || []).map((item, idx) => (
+                          <div key={`${item.url}-${idx}`} className="relative p-1.5 bg-white border border-slate-200 rounded-lg space-y-1">
+                            <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-bold z-10">
+                              #{idx + 1}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = (currentDraft.media_items || []).filter((_, i) => i !== idx);
+                                const nextFirstKind: 'image' | 'video' = next[0]?.media_type === 'video' ? 'video' : 'image';
+                                updateCurrentDraft(activeTab, {
+                                  media_items: next,
+                                  media_url: next[0]?.url || '',
+                                  media_type: next.length > 1
+                                    ? (activePlatform === 'instagram' ? 'carousel' : activePlatform === 'telegram' ? 'media_group' : nextFirstKind)
+                                    : (next[0] ? nextFirstKind : 'text'),
+                                  media_name: next[0]?.name || '',
+                                  media_size: next.reduce((s, m) => s + (m.size || 0), 0)
+                                });
+                              }}
+                              aria-label={`Remove media item ${idx + 1}`}
+                              className="absolute top-2 right-2 p-0.5 rounded bg-slate-900/75 text-white hover:bg-rose-600 z-10"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                            <div className="h-20 rounded bg-slate-100 overflow-hidden flex items-center justify-center">
+                              {item.media_type === 'video' ? (
+                                <video src={resolveMediaUrl(item.url)} muted playsInline className="w-full h-full object-cover" />
+                              ) : (
+                                <img src={resolveMediaUrl(item.url)} alt={item.name || `Item ${idx + 1}`} className="w-full h-full object-cover" />
+                              )}
+                            </div>
+                            <p className="text-[10px] text-slate-600 truncate">{item.name || item.url.split('/').pop()}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Attached Single Media Visual Card */}
+                    {currentDraft.media_url && (currentDraft.media_items?.length || 0) <= 1 && (
                       <div className="p-2.5 bg-white border border-slate-200 rounded-xl flex items-center gap-3">
                         <div className="w-16 h-16 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
                           {currentDraft.media_type === 'video' ? (

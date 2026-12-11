@@ -107,13 +107,17 @@ async function retrieveBusinessKnowledge({
   queryText = '',
   postContext = '',
   limit = 6,
-  minScore = 1.1
+  minScore = 1.1,
+  sourceIds = null
 } = {}) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const combinedQuery = `${queryText || ''} ${postContext || ''}`.trim();
   const queryTokens = tokenizeQuery(combinedQuery);
+  const cleanSourceIds = Array.isArray(sourceIds)
+    ? sourceIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
 
-  const [brandRows, waRows, igKbText, waKbText, brandDesc] = await Promise.all([
+  const [brandRows, waRows, hubChunks, igKbText, waKbText, brandDesc] = await Promise.all([
     query(
       `SELECT id, title, category, content, tags, updated_at
        FROM brand_knowledge
@@ -130,12 +134,54 @@ async function retrieveBusinessKnowledge({
        LIMIT 40`,
       [wsId]
     ).catch(() => []),
+    (cleanSourceIds.length > 0
+      ? query(
+          `SELECT kc.id AS chunk_id, ks.id AS source_id, ks.source_name, kc.content,
+                  COALESCE(ks.metadata->>'category', 'knowledge_hub') AS category, ks.updated_at
+           FROM knowledge_chunks kc
+           JOIN knowledge_sources ks ON ks.id = kc.source_id AND ks.workspace_id = kc.workspace_id
+           WHERE kc.workspace_id = $1
+             AND ks.is_active = TRUE
+             AND ks.ingestion_status = 'ready'
+             AND kc.generation = ks.active_generation
+             AND ks.id = ANY($2::uuid[])
+           ORDER BY kc.chunk_index ASC
+           LIMIT 40`,
+          [wsId, cleanSourceIds]
+        )
+      : query(
+          `SELECT kc.id AS chunk_id, ks.id AS source_id, ks.source_name, kc.content,
+                  COALESCE(ks.metadata->>'category', 'knowledge_hub') AS category, ks.updated_at
+           FROM knowledge_chunks kc
+           JOIN knowledge_sources ks ON ks.id = kc.source_id AND ks.workspace_id = kc.workspace_id
+           WHERE kc.workspace_id = $1
+             AND ks.is_active = TRUE
+             AND ks.ingestion_status = 'ready'
+             AND kc.generation = ks.active_generation
+           ORDER BY ks.updated_at DESC, kc.chunk_index ASC
+           LIMIT 60`,
+          [wsId]
+        )
+    ).catch(() => []),
     getSetting('INSTAGRAM_KNOWLEDGE_BASE', wsId).catch(() => ''),
     getSetting('WHATSAPP_KNOWLEDGE_BASE', wsId).catch(() => ''),
     getSetting('BRAND_DESCRIPTION', wsId).catch(() => '')
   ]);
 
   const candidates = [];
+
+  for (const h of hubChunks || []) {
+    candidates.push({
+      id: `hub:${h.source_id}:${h.chunk_id}`,
+      sourceTable: 'knowledge_hub',
+      recordId: h.source_id,
+      title: h.source_name,
+      category: h.category || 'knowledge_hub',
+      content: h.content,
+      tags: 'knowledge_hub document',
+      updatedAt: h.updated_at || null
+    });
+  }
 
   for (const r of brandRows) {
     candidates.push({

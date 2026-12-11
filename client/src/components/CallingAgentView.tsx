@@ -56,6 +56,7 @@ import {
 } from '../utils/spreadsheet';
 import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
 import type { IntegrationGuideId } from '../data/integrationGuides';
+import { MultiFileUploader } from './MultiFileUploader';
 
 const DEFAULT_PROVIDERS: ProviderStatusCard[] = [
   {
@@ -168,6 +169,7 @@ export const CallingAgentView: React.FC = () => {
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadStep, setUploadStep] = useState<'upload' | 'mapping' | 'confirm'>('upload');
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [selectedSheetFiles, setSelectedSheetFiles] = useState<File[]>([]);
   const [rawSheetData, setRawSheetData] = useState<RawSpreadsheetData | null>(null);
   const [parsedPreview, setParsedPreview] = useState<any | null>(null);
   const [customMapping, setCustomMapping] = useState<any>({});
@@ -584,25 +586,45 @@ export const CallingAgentView: React.FC = () => {
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleAnalyzeSelectedSheets = async (filesToAnalyze: File[]) => {
+    if (!filesToAnalyze || filesToAnalyze.length === 0) return;
 
     setUploadingFile(true);
     try {
-      const raw = await parseSpreadsheetFile(file);
-      const previewData = buildSheetPreview(raw);
+      const parsedAll = await Promise.all(filesToAnalyze.map((f) => parseSpreadsheetFile(f)));
+      const primary = parsedAll[0];
+      const mergedHeaders = Array.from(
+        new Set(parsedAll.flatMap((p) => (p.rawMatrix?.[0] || []).map((h) => String(h || '').trim())).filter(Boolean))
+      );
+      const mergedRows: any[][] = [];
+      for (const sheet of parsedAll) {
+        const sheetHeaders = (sheet.rawMatrix?.[0] || []).map((h) => String(h || '').trim());
+        const headerIdxMap = mergedHeaders.map((mh) => sheetHeaders.indexOf(mh));
+        for (let r = 1; r < (sheet.rawMatrix?.length || 0); r++) {
+          const srcRow = sheet.rawMatrix[r] || [];
+          mergedRows.push(headerIdxMap.map((idx) => (idx >= 0 ? srcRow[idx] : '')));
+        }
+      }
+      const combined: RawSpreadsheetData = {
+        ...primary,
+        fileName: parsedAll.length === 1 ? primary.fileName : `${parsedAll.length} spreadsheets (${parsedAll.map((p) => p.fileName).join(', ')})`,
+        rawMatrix: parsedAll.length === 1 ? primary.rawMatrix : [mergedHeaders, ...mergedRows]
+      };
+      const previewData = buildSheetPreview(combined);
 
-      setRawSheetData(raw);
+      setRawSheetData(combined);
       setParsedPreview(previewData);
       setCustomMapping(previewData.suggestedMapping);
-      setNewCampaignTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ') + ' Campaign');
+      setNewCampaignTitle(
+        filesToAnalyze.length === 1
+          ? filesToAnalyze[0].name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ') + ' Campaign'
+          : `Multi-Sheet Campaign (${filesToAnalyze.length} files)`
+      );
       setUploadStep('mapping');
     } catch (err: any) {
-      alert(`Failed to parse spreadsheet: ${err.message}`);
+      alert(`Failed to parse spreadsheet(s): ${err.message}`);
     } finally {
       setUploadingFile(false);
-      e.target.value = '';
     }
   };
 
@@ -2178,26 +2200,36 @@ export const CallingAgentView: React.FC = () => {
               </button>
             </div>
 
-            {/* Step 1: Upload */}
+            {/* Step 1: Upload (Single or Multiple Spreadsheets) */}
             {uploadStep === 'upload' && (
               <div className="space-y-4">
-                <div className="border-2 border-dashed border-slate-200 rounded-2xl p-8 text-center space-y-3 hover:border-indigo-400 transition cursor-pointer relative">
-                  <Upload className="w-8 h-8 text-indigo-600 mx-auto" />
-                  <div>
-                    <p className="text-xs font-semibold text-slate-700">Choose an Excel (.xlsx, .xls) or CSV file</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5">Supports contact names, phone numbers, notes, and custom fields.</p>
-                  </div>
-                  <input
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    onChange={handleFileUpload}
-                    className="absolute inset-0 opacity-0 cursor-pointer"
-                  />
-                </div>
-                {uploadingFile && (
-                  <div className="flex items-center justify-center gap-2 text-xs text-indigo-600 py-2">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Analyzing spreadsheet columns and rows...</span>
+                <MultiFileUploader
+                  ariaLabel="Upload calling lead spreadsheets"
+                  multiple
+                  maxFiles={10}
+                  maxFileSizeBytes={25 * 1024 * 1024}
+                  maxTotalSizeBytes={100 * 1024 * 1024}
+                  accept=".xlsx,.xls,.csv"
+                  allowedExtensions={['.xlsx', '.xls', '.csv']}
+                  hint="Select 1 or up to 10 Excel (.xlsx, .xls) or CSV spreadsheets with phone numbers"
+                  externalBusy={uploadingFile}
+                  onFilesChange={(validFiles) => {
+                    setSelectedSheetFiles(validFiles);
+                  }}
+                />
+                {selectedSheetFiles.length > 0 && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={uploadingFile}
+                      onClick={() => void handleAnalyzeSelectedSheets(selectedSheetFiles)}
+                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-2 disabled:opacity-50"
+                    >
+                      {uploadingFile && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {uploadingFile
+                        ? 'Analyzing spreadsheets...'
+                        : `Analyze ${selectedSheetFiles.length} Spreadsheet${selectedSheetFiles.length === 1 ? '' : 's'}`}
+                    </button>
                   </div>
                 )}
               </div>

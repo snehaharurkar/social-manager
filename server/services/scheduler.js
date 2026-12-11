@@ -487,15 +487,36 @@ async function processScheduledPosts() {
 }
 
 /**
- * Poll active YouTube channels for new comments
+ * Poll active social channels for new comments via legacy rules & AI Comment Agent.
  */
 async function pollAllActiveSocialChannels() {
   const channels = (await query("SELECT * FROM channels WHERE status = 'active'")).map(decryptChannelRow);
+  const { syncCommentsForChannel } = require('../jobs/handlers/commentJobsHandler');
+  const { getPlatformCommentCapabilities } = require('./commentAgent/platformCapabilities');
+
   let polled = 0;
   for (const ch of channels) {
     if (ch.platform === 'youtube') {
       await pollYouTubeChannel(ch);
       polled++;
+    }
+    const caps = getPlatformCommentCapabilities(ch);
+    if (caps.monitoring) {
+      try {
+        const setting = await queryOne(
+          `SELECT autonomy_mode, emergency_paused FROM comment_agent_settings WHERE workspace_id = $1 AND channel_id = $2`,
+          [ch.workspace_id, ch.id]
+        ).catch(() => null);
+        const hasRules = await queryOne(
+          `SELECT id FROM comment_automation_rules WHERE workspace_id = $1 AND enabled = TRUE LIMIT 1`,
+          [ch.workspace_id]
+        ).catch(() => null);
+        if ((setting && setting.autonomy_mode !== 'disabled' && !setting.emergency_paused) || hasRules) {
+          await syncCommentsForChannel({ workspaceId: ch.workspace_id, channel: ch, autoExecute: true });
+        }
+      } catch (err) {
+        console.warn(`[Scheduler] AI Comment Agent sync skipped for ${ch.id}:`, err.message);
+      }
     }
   }
   return polled;

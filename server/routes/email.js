@@ -43,17 +43,20 @@ const { saveUploadedMedia } = require('../services/mediaStorage');
 const { getWorkspaceScopedUploadDir } = require('../services/pathSecurity');
 const { assertSafePublicHostname } = require('../services/ssrfGuard');
 
+const MAX_EMAIL_ATTACHMENT_FILES = 10;
+const MAX_EMAIL_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MB total batch cap
+
 const attachStorage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, getWorkspaceScopedUploadDir(req.user?.workspaceId, 'email_attachments')),
   filename: (req, file, cb) => {
     const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    cb(null, `att_${Date.now()}_${safeName}`);
+    cb(null, `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`);
   }
 });
 
 const attachUpload = multer({
   storage: attachStorage,
-  limits: { fileSize: 20 * 1024 * 1024 }
+  limits: { fileSize: 20 * 1024 * 1024, files: MAX_EMAIL_ATTACHMENT_FILES }
 });
 
 const TRANSPARENT_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
@@ -494,6 +497,71 @@ router.post('/upload-attachment', attachUpload.single('file'), async (req, res) 
     }
     res.status(400).json({ success: false, error: err.message });
   }
+});
+
+router.post('/upload-attachments', (req, res, next) => {
+  attachUpload.array('files', MAX_EMAIL_ATTACHMENT_FILES)(req, res, (err) => {
+    if (err) {
+      for (const f of req.files || []) {
+        if (f?.path && fs.existsSync(f.path)) {
+          try { fs.unlinkSync(f.path); } catch {}
+        }
+      }
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      return res.status(status).json({ success: false, error: err.message || 'Invalid attachment batch' });
+    }
+    next();
+  });
+}, async (req, res) => {
+  const uploaded = req.files || [];
+  if (uploaded.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one attachment file is required' });
+  }
+  const totalBytes = uploaded.reduce((sum, f) => sum + Number(f.size || 0), 0);
+  if (totalBytes > MAX_EMAIL_TOTAL_BYTES) {
+    for (const f of uploaded) {
+      if (f?.path && fs.existsSync(f.path)) {
+        try { fs.unlinkSync(f.path); } catch {}
+      }
+    }
+    return res.status(413).json({ success: false, error: 'Combined email attachment size exceeds 50 MB limit.' });
+  }
+
+  const attachments = [];
+  const errors = [];
+  for (const f of uploaded) {
+    try {
+      const asset = await saveUploadedMedia({
+        workspaceId: req.user.workspaceId,
+        uploadedBy: req.user.id,
+        localFilePath: f.path,
+        originalName: f.originalname,
+        mimeType: f.mimetype,
+        sizeBytes: f.size
+      });
+      attachments.push({
+        assetId: asset.id,
+        attachmentId: path.basename(asset.storage_key),
+        filename: asset.original_name,
+        contentType: asset.mime_type,
+        size: Number(asset.size_bytes),
+        url: asset.public_url
+      });
+    } catch (err) {
+      if (f?.path && fs.existsSync(f.path)) {
+        try { fs.unlinkSync(f.path); } catch {}
+      }
+      errors.push({ filename: f.originalname, error: err.message || 'Attachment upload failed' });
+    }
+  }
+
+  const status = attachments.length === 0 && errors.length > 0 ? 400 : errors.length > 0 ? 207 : 200;
+  return res.status(status).json({
+    success: attachments.length > 0,
+    attachments,
+    errors,
+    summary: { total: uploaded.length, succeeded: attachments.length, failed: errors.length }
+  });
 });
 
 router.get('/messages/:id/attachments/:attachmentId', async (req, res) => {

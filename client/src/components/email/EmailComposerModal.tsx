@@ -14,6 +14,7 @@ import {
 import { api, getApiBase } from '../../api';
 import type { EmailAccount, EmailContact } from '../../types';
 import { getAccountDisplayName } from './emailUiUtils';
+import { MultiFileUploader } from '../MultiFileUploader';
 
 interface EmailComposerModalProps {
   open: boolean;
@@ -409,40 +410,60 @@ export const EmailComposerModal: React.FC<EmailComposerModalProps> = ({
             </div>
           </div>
 
-          {/* Attachments */}
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 cursor-pointer font-semibold text-slate-700">
-              {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Paperclip className="w-3.5 h-3.5" />}
-              <span>{uploading ? 'Uploading...' : 'Attach File'}</span>
-              <input
-                type="file"
-                className="hidden"
-                onChange={e => {
-                  const f = e.target.files?.[0];
-                  if (f) handleAttachFile(f);
-                  e.currentTarget.value = '';
-                }}
-              />
-            </label>
-            {attachments.map((att, idx) => (
-              <span key={idx} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px]">
-                <a
-                  href={`${getApiBase().replace(/\/api$/, '')}${att.url}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-indigo-700 hover:underline font-medium"
-                >
-                  {att.filename}
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setAttachments(prev => prev.filter((_, i) => i !== idx))}
-                  className="text-slate-400 hover:text-rose-600"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </span>
-            ))}
+          {/* Attachments (Multi-file upload + individual progress & retry) */}
+          <div className="space-y-2 text-xs">
+            <MultiFileUploader
+              compact
+              label="Attachments"
+              ariaLabel="Upload email attachments"
+              multiple
+              maxFiles={10}
+              maxFileSizeBytes={20 * 1024 * 1024}
+              maxTotalSizeBytes={50 * 1024 * 1024}
+              hint="Select multiple attachments (up to 10 files · 20 MB/file · 50 MB total)"
+              uploadHandler={async (file, onProgress) => {
+                setUploading(true);
+                setError(null);
+                try {
+                  return typeof api.uploadEmailAttachmentWithProgress === 'function'
+                    ? await api.uploadEmailAttachmentWithProgress(file, onProgress)
+                    : await api.uploadEmailAttachment(file);
+                } catch (err: any) {
+                  setError(err.message || 'Attachment upload failed');
+                  throw err;
+                } finally {
+                  setUploading(false);
+                }
+              }}
+              onUploaded={(uploadedList) => {
+                setAttachments(uploadedList);
+              }}
+            />
+
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {attachments.map((att, idx) => (
+                  <span key={`${att.url || att.filename}-${idx}`} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px]">
+                    <a
+                      href={`${getApiBase().replace(/\/api$/, '')}${att.url}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-indigo-700 hover:underline font-medium"
+                    >
+                      {att.filename}
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setAttachments(prev => prev.filter((_, i) => i !== idx))}
+                      aria-label={`Remove attachment ${att.filename}`}
+                      className="text-slate-400 hover:text-rose-600"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Delivery Mode & Submit Bar */}

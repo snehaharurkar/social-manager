@@ -26,7 +26,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
   const [messages, setMessages] = useState<Array<{ sender: 'user' | 'copilot'; text: string; data?: any }>>([
     {
       sender: 'copilot',
-      text: "👋 Hi Sneha! I'm your SocialManager AI Copilot. I have live access to your database state, scheduled posts, comments, and calling leads. How can I assist your operations today?"
+      text: "👋 Hi! I'm your SocialManager AI Copilot. I have live access to your workspace state, scheduled posts, comments, and calling leads. How can I assist today?"
     }
   ]);
   const [input, setInput] = useState('');
@@ -85,7 +85,7 @@ export const CopilotDrawer: React.FC<CopilotDrawerProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-800">Operations AI Copilot</h3>
-              <p className="text-[10px] text-slate-500 font-medium">Grounded in verified SQLite data</p>
+              <p className="text-[10px] text-slate-500 font-medium">Grounded in verified PostgreSQL workspace data</p>
             </div>
           </div>
           <button

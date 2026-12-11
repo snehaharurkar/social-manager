@@ -15,7 +15,8 @@ const MIME_TYPES = {
     'application/octet-stream'
   ]),
   text: new Set(['text/plain', 'application/octet-stream']),
-  markdown: new Set(['text/markdown', 'text/x-markdown', 'text/plain', 'application/octet-stream'])
+  markdown: new Set(['text/markdown', 'text/x-markdown', 'text/plain', 'application/octet-stream']),
+  image: new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/octet-stream'])
 };
 
 function documentError(code, message) {
@@ -31,9 +32,13 @@ function getDocumentType(fileName, mimeType) {
     '.docx': 'docx',
     '.txt': 'text',
     '.md': 'markdown',
-    '.markdown': 'markdown'
+    '.markdown': 'markdown',
+    '.png': 'image',
+    '.jpg': 'image',
+    '.jpeg': 'image',
+    '.webp': 'image'
   }[extension];
-  if (!type) throw documentError('UNSUPPORTED_FILE_TYPE', 'Only PDF, TXT, Markdown, and DOCX files are supported.');
+  if (!type) throw documentError('UNSUPPORTED_FILE_TYPE', 'Only PDF, TXT, Markdown, DOCX, and image (PNG, JPG, JPEG, WEBP) files are supported.');
 
   const normalizedMimeType = String(mimeType || 'application/octet-stream').split(';', 1)[0].trim().toLowerCase();
   if (!MIME_TYPES[type].has(normalizedMimeType)) {
@@ -107,6 +112,57 @@ function validateDocxArchive(buffer) {
   if (!hasDocumentXml) throw documentError('INVALID_DOCX', 'The DOCX archive does not contain a document.');
 }
 
+function validateAndInspectImageBuffer(buffer, fileName) {
+  const ext = path.extname(String(fileName || '')).toLowerCase();
+  if (ext === '.png') {
+    const isPng = buffer.length >= 24
+      && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
+      && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
+    if (!isPng) throw documentError('INVALID_IMAGE', 'The PNG image signature is invalid.');
+    return {
+      format: 'PNG',
+      width: buffer.readUInt32BE(16),
+      height: buffer.readUInt32BE(20)
+    };
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    const isJpeg = buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    if (!isJpeg) throw documentError('INVALID_IMAGE', 'The JPEG image signature is invalid.');
+    let width = null;
+    let height = null;
+    let offset = 2;
+    while (offset + 8 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buffer[offset + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buffer.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      const isSof = (marker >= 0xc0 && marker <= 0xc3)
+        || (marker >= 0xc5 && marker <= 0xc7)
+        || (marker >= 0xc9 && marker <= 0xcb)
+        || (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 8 < buffer.length) {
+        height = buffer.readUInt16BE(offset + 5);
+        width = buffer.readUInt16BE(offset + 7);
+        break;
+      }
+      offset += 2 + segLen;
+    }
+    return { format: 'JPEG', width, height };
+  }
+  if (ext === '.webp') {
+    const isWebp = buffer.length >= 12
+      && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+      && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (!isWebp) throw documentError('INVALID_IMAGE', 'The WEBP image signature is invalid.');
+    return { format: 'WEBP', width: null, height: null };
+  }
+  throw documentError('INVALID_IMAGE', 'Unsupported image file format.');
+}
+
 function validateDocumentBuffer(buffer, { fileName, mimeType }) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_DOCUMENT_BYTES) {
     throw documentError('INVALID_FILE_SIZE', 'The document is empty or exceeds the 20 MB limit.');
@@ -121,6 +177,8 @@ function validateDocumentBuffer(buffer, { fileName, mimeType }) {
       throw documentError('INVALID_DOCX', 'The DOCX file signature is invalid.');
     }
     validateDocxArchive(buffer);
+  } else if (type === 'image') {
+    validateAndInspectImageBuffer(buffer, fileName);
   } else {
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
@@ -260,6 +318,16 @@ async function extractDocumentBuffer(buffer, options) {
     sections = await extractPdfSections(buffer);
   } else if (type === 'docx') {
     sections = await extractDocxSections(buffer);
+  } else if (type === 'image') {
+    const meta = validateAndInspectImageBuffer(buffer, options.fileName);
+    const dims = meta.width && meta.height ? ` (${meta.width}x${meta.height} px)` : '';
+    const kb = Math.max(1, Math.round(buffer.length / 1024));
+    const baseName = path.basename(String(options.fileName || 'image')).replace(/[_-]+/g, ' ');
+    sections = [{
+      text: `Reference image document: ${baseName}. Format: ${meta.format}${dims}, size: ${kb} KB.`,
+      heading: 'Image Asset',
+      pageNumber: null
+    }];
   } else {
     const text = new TextDecoder('utf-8', { fatal: true })
       .decode(buffer)

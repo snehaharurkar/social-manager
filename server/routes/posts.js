@@ -8,7 +8,7 @@ const {
 } = require('../db');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { resolvePublishingTarget } = require('../services/targetResolver');
-const { publishInstagramPost } = require('../services/instagram');
+const { publishInstagramPost, publishInstagramCarouselPost } = require('../services/instagram');
 const { uploadYouTubeVideo, refreshYouTubeAccessToken } = require('../services/youtube');
 const { publishPostViaUplika } = require('../services/uplika');
 const { publishToTelegram } = require('../services/telegram');
@@ -46,6 +46,45 @@ function composeFinalText(content, hashtags, linkUrl) {
   return text;
 }
 
+function inferMediaKindFromUrl(url, explicitType = '') {
+  const cleanType = String(explicitType || '').toLowerCase();
+  if (cleanType === 'video') return 'video';
+  if (cleanType === 'image' || cleanType === 'photo') return 'image';
+  if (cleanType === 'document') return 'document';
+  const cleanUrl = String(url || '').toLowerCase();
+  if (/\.(mp4|mov|avi|mkv|webm|m4v)(\?|#|$)/i.test(cleanUrl)) return 'video';
+  if (/\.(pdf|csv|xlsx|xls|doc|docx|ppt|pptx|txt|md|json|zip)(\?|#|$)/i.test(cleanUrl)) return 'document';
+  return 'image';
+}
+
+function normalizePostMediaItems(rawItems, fallbackUrl = null, fallbackType = null) {
+  const list = [];
+  if (Array.isArray(rawItems)) {
+    for (const raw of rawItems) {
+      if (!raw) continue;
+      const item = typeof raw === 'string' ? { url: raw } : raw;
+      const url = String(item.url || item.media_url || '').trim();
+      if (!url || url === 'null' || url === 'undefined') continue;
+      list.push({
+        url,
+        media_type: inferMediaKindFromUrl(url, item.media_type || item.type || fallbackType),
+        name: item.name || item.originalName || path.basename(url.split('?')[0]) || 'media',
+        mime_type: item.mime_type || item.mimeType || undefined,
+        size: Number.isFinite(Number(item.size)) ? Number(item.size) : undefined
+      });
+    }
+  }
+  const cleanFallback = fallbackUrl ? String(fallbackUrl).trim() : '';
+  if (list.length === 0 && cleanFallback && cleanFallback !== 'null' && cleanFallback !== 'undefined') {
+    list.push({
+      url: cleanFallback,
+      media_type: inferMediaKindFromUrl(cleanFallback, fallbackType),
+      name: path.basename(cleanFallback.split('?')[0]) || 'media'
+    });
+  }
+  return list;
+}
+
 function resolveChannelPayload(ch, body) {
   const platformOverrides = body.platform_overrides || body.overrides || {};
   const override = platformOverrides[ch.id] || platformOverrides[ch.platform] || {};
@@ -53,22 +92,30 @@ function resolveChannelPayload(ch, body) {
   const content = override.content !== undefined ? override.content : body.content;
   const media_url = override.media_url !== undefined ? override.media_url : body.media_url;
   const media_type = override.media_type !== undefined ? override.media_type : body.media_type;
+  const raw_media_items = override.media_items !== undefined ? override.media_items : body.media_items;
   const privacy_status = override.privacy_status !== undefined ? override.privacy_status : body.privacy_status;
   const hashtags = override.hashtags !== undefined ? override.hashtags : body.hashtags;
   const link_url = override.link_url !== undefined ? override.link_url : body.link_url;
   const scheduled_at = override.scheduled_at !== undefined ? override.scheduled_at : body.scheduled_at;
   const platform_meta = override.platform_meta !== undefined ? override.platform_meta : body.platform_meta;
 
+  const media_items = normalizePostMediaItems(raw_media_items, media_url, media_type);
+  const resolvedPrimaryUrl = media_items[0]?.url || (media_url ? String(media_url).trim() : null);
+
   const inferredMediaType =
-    media_type ||
-    (media_url
-      ? ch.platform === 'youtube' || /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(String(media_url)) ? 'video' : 'image'
-      : 'text');
+    media_items.length > 1
+      ? (ch.platform === 'instagram' ? 'carousel' : ch.platform === 'telegram' ? 'media_group' : media_items[0].media_type)
+      : (media_type ||
+        (resolvedPrimaryUrl
+          ? ch.platform === 'youtube' || /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(String(resolvedPrimaryUrl)) ? 'video' : 'image'
+          : 'text'));
 
   return {
     title: title ? String(title).trim() : (ch.platform === 'youtube' ? 'Untitled Video' : null),
     content: content ? String(content).trim() : '',
-    media_url: media_url ? String(media_url).trim() : null,
+    media_url: resolvedPrimaryUrl,
+    media_items,
+    media_items_json: JSON.stringify(media_items),
     media_type: inferredMediaType,
     privacy_status: privacy_status || 'public',
     hashtags: hashtags ? String(hashtags).trim() : null,
@@ -81,7 +128,8 @@ function resolveChannelPayload(ch, body) {
 async function validateChannelPayload(ch, payload, isDraft = false, workspaceId = null) {
   const errors = [];
   const label = `${ch.platform.toUpperCase()} (${ch.display_name})`;
-  if (!payload.content && !payload.title && !payload.media_url) {
+  const mediaItems = normalizePostMediaItems(payload.media_items, payload.media_url, payload.media_type);
+  if (!payload.content && !payload.title && !payload.media_url && mediaItems.length === 0) {
     errors.push(`${label}: Post content, title, or media is required.`);
     return errors;
   }
@@ -89,19 +137,35 @@ async function validateChannelPayload(ch, payload, isDraft = false, workspaceId 
 
   const fullCaption = composeFinalText(payload.content, payload.hashtags, payload.link_url);
   if (ch.platform === 'youtube') {
-    if (!payload.media_url || payload.media_type !== 'video') errors.push(`${label} requires an uploaded video file.`);
+    if (mediaItems.length > 1) {
+      errors.push(`${label} supports only 1 video file per post (${mediaItems.length} files selected).`);
+    }
+    if (!payload.media_url || (mediaItems[0]?.media_type !== 'video' && payload.media_type !== 'video')) {
+      errors.push(`${label} requires an uploaded video file.`);
+    }
     if (!payload.title) errors.push(`${label} requires a video title.`);
     else if (payload.title.length > PLATFORM_LIMITS.youtube.titleMax) errors.push(`${label} title exceeds ${PLATFORM_LIMITS.youtube.titleMax} chars.`);
     if (fullCaption.length > PLATFORM_LIMITS.youtube.contentMax) errors.push(`${label} description exceeds ${PLATFORM_LIMITS.youtube.contentMax} chars.`);
   } else if (ch.platform === 'instagram') {
-    if (!payload.media_url) errors.push(`${label} requires an image or video file.`);
+    const chMeta = parseJsonField(ch.metadata, {});
+    if (mediaItems.length === 0 && !payload.media_url) errors.push(`${label} requires an image or video file.`);
+    if (mediaItems.some((m) => m.media_type === 'document')) {
+      errors.push(`${label} supports only images or videos (documents cannot be posted to Instagram).`);
+    }
+    if (chMeta.provider === 'uplika' && mediaItems.length > 1) {
+      errors.push(`${label} via Uplika supports 1 media file per post. Connect Instagram Business API for multi-item Carousels.`);
+    }
+    if (mediaItems.length > 10) {
+      errors.push(`${label} Carousels support at most 10 images/videos.`);
+    }
     if (fullCaption.length > PLATFORM_LIMITS.instagram.contentMax) errors.push(`${label} caption exceeds ${PLATFORM_LIMITS.instagram.contentMax} chars.`);
     const tagCount = normalizeHashtags(payload.hashtags || fullCaption.match(/#[\w]+/g)).length;
     if (tagCount > PLATFORM_LIMITS.instagram.maxHashtags) errors.push(`${label} supports at most ${PLATFORM_LIMITS.instagram.maxHashtags} hashtags.`);
   } else if (ch.platform === 'telegram') {
     const targetChatId = ch.platform_id || (await getSetting('TELEGRAM_CHANNEL_ID', workspaceId));
     if (!targetChatId) errors.push(`${label} is missing a target channel ID.`);
-    const maxLen = payload.media_url ? PLATFORM_LIMITS.telegram.mediaCaptionMax : PLATFORM_LIMITS.telegram.contentMax;
+    const hasMedia = mediaItems.length > 0 || Boolean(payload.media_url);
+    const maxLen = hasMedia ? PLATFORM_LIMITS.telegram.mediaCaptionMax : PLATFORM_LIMITS.telegram.contentMax;
     const totalLen = (payload.title ? payload.title.length + 2 : 0) + fullCaption.length;
     if (totalLen > maxLen) errors.push(`${label} exceeds ${maxLen} chars.`);
   }
@@ -154,25 +218,34 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
 
   const composedCaption = composeFinalText(post.content, post.hashtags, post.link_url);
   const parsedTags = normalizeHashtags(post.hashtags).map(t => t.replace(/^#/, ''));
+  const postMediaItems = normalizePostMediaItems(parseJsonField(post.media_items_json, []), post.media_url, post.media_type);
 
   if (channel.platform === 'instagram') {
     const meta = parseJsonField(channel.metadata, {});
     if (meta.provider === 'uplika') {
+      if (postMediaItems.length > 1) {
+        throw new Error('Instagram Uplika provider supports only 1 media item per post.');
+      }
       const result = await publishPostViaUplika(channel.access_token, {
         caption: composedCaption,
-        mediaUrl: post.media_url,
+        mediaUrl: postMediaItems[0]?.url || post.media_url,
         connectionId: meta.connectionId,
         workspaceId: wsId
       });
       instagramResult = result;
       publishedUrl = result.postUrl;
+    } else if (postMediaItems.length > 1) {
+      instagramResult = await publishInstagramCarouselPost(channel.access_token, channel.platform_id, postMediaItems, composedCaption);
     } else {
-      if (!post.media_url) throw new Error('Instagram posts require an image or video URL.');
-      instagramResult = await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
+      const singleMediaUrl = postMediaItems[0]?.url || post.media_url;
+      if (!singleMediaUrl) throw new Error('Instagram posts require an image or video URL.');
+      instagramResult = await publishInstagramPost(channel.access_token, channel.platform_id, singleMediaUrl, composedCaption);
     }
   } else if (channel.platform === 'youtube') {
-    if (!post.media_url) throw new Error('YouTube upload requires a video file.');
-    const resolvedMedia = await resolveWorkspaceMediaFile({ mediaUrl: post.media_url, workspaceId: wsId });
+    if (postMediaItems.length > 1) throw new Error('YouTube supports only one video file per upload.');
+    const ytMediaUrl = postMediaItems[0]?.url || post.media_url;
+    if (!ytMediaUrl) throw new Error('YouTube upload requires a video file.');
+    const resolvedMedia = await resolveWorkspaceMediaFile({ mediaUrl: ytMediaUrl, workspaceId: wsId });
     const filePath = resolvedMedia?.filePath || null;
     if (!filePath || !fs.existsSync(filePath)) throw new Error('Video file not found or access denied for this workspace.');
 
@@ -198,8 +271,9 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
       workspaceId: wsId,
       title: post.title,
       content: composedCaption,
-      mediaUrl: post.media_url,
+      mediaUrl: postMediaItems[0]?.url || post.media_url,
       mediaType: post.media_type,
+      mediaItems: postMediaItems,
       disableLinkPreview: Boolean(metaObj.disableLinkPreview),
       replyMarkup: metaObj.replyMarkup || null
     }, channel.access_token);
@@ -297,7 +371,7 @@ router.post('/', async (req, res) => {
     await ensureExtendedSchema(wsId);
     const { platform, channel_id, scheduled_at, media_type, hashtags, link_url, platform_meta, is_draft } = req.body;
 
-    if (!channel_id || (!req.body.content && !req.body.media_url && !is_draft) || (!scheduled_at && !is_draft)) {
+    if (!channel_id || (!req.body.content && !req.body.media_url && (!Array.isArray(req.body.media_items) || req.body.media_items.length === 0) && !is_draft) || (!scheduled_at && !is_draft)) {
       return res.status(400).json({ success: false, error: 'Channel, content, and scheduled date/time (or draft flag) are required.' });
     }
 
@@ -313,9 +387,9 @@ router.post('/', async (req, res) => {
 
     const inserted = await queryOne(
       `INSERT INTO scheduled_posts (
-        workspace_id, platform, channel_id, title, content, media_url, privacy_status, media_type,
+        workspace_id, platform, channel_id, title, content, media_url, media_items_json, privacy_status, media_type,
         hashtags, link_url, platform_meta_json, scheduled_at, status, is_draft
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12::jsonb,$13,$14,$15)
       RETURNING id, scheduled_at`,
       [
         wsId,
@@ -324,6 +398,7 @@ router.post('/', async (req, res) => {
         payload.title,
         payload.content,
         payload.media_url,
+        payload.media_items_json,
         payload.privacy_status,
         media_type || payload.media_type,
         hashtags ? String(hashtags).trim() : null,
@@ -366,16 +441,25 @@ router.put('/:id', async (req, res) => {
     }
 
     const channel = await resolvePublishingTarget(existing.channel_id, wsId);
-    const { title, content, media_url, media_type, privacy_status, hashtags, link_url, platform_meta, scheduled_at, status, is_draft } = req.body;
+    const { title, content, media_url, media_items, media_type, privacy_status, hashtags, link_url, platform_meta, scheduled_at, status, is_draft } = req.body;
 
     const nextDraft = is_draft !== undefined ? (is_draft ? 1 : 0) : existing.is_draft;
     const nextStatus = status || (nextDraft ? 'draft' : (existing.status === 'draft' ? 'pending' : existing.status));
+    const existingMediaItems = parseJsonField(existing.media_items_json, []);
+    const nextMediaItems = media_items !== undefined
+      ? normalizePostMediaItems(media_items, media_url !== undefined ? media_url : null, media_type !== undefined ? media_type : existing.media_type)
+      : (media_url !== undefined
+          ? normalizePostMediaItems(null, media_url, media_type !== undefined ? media_type : existing.media_type)
+          : existingMediaItems);
+    const resolvedMediaUrl = nextMediaItems[0]?.url || (media_url !== undefined ? (media_url ? String(media_url).trim() : null) : existing.media_url);
 
     const updatedPayload = {
       title: title !== undefined ? (title ? String(title).trim() : null) : existing.title,
       content: content !== undefined ? String(content || '').trim() : existing.content,
-      media_url: media_url !== undefined ? (media_url ? String(media_url).trim() : null) : existing.media_url,
-      media_type: media_type !== undefined ? media_type : existing.media_type,
+      media_url: resolvedMediaUrl,
+      media_items: nextMediaItems,
+      media_items_json: JSON.stringify(nextMediaItems),
+      media_type: media_type !== undefined ? media_type : (nextMediaItems.length > 1 && channel?.platform === 'instagram' ? 'carousel' : nextMediaItems.length > 1 && channel?.platform === 'telegram' ? 'media_group' : existing.media_type),
       privacy_status: privacy_status !== undefined ? privacy_status : existing.privacy_status,
       hashtags: hashtags !== undefined ? (hashtags ? String(hashtags).trim() : null) : existing.hashtags,
       link_url: link_url !== undefined ? (link_url ? String(link_url).trim() : null) : existing.link_url,
@@ -390,12 +474,12 @@ router.put('/:id', async (req, res) => {
 
     const post = await queryOne(
       `UPDATE scheduled_posts
-       SET title=$1, content=$2, media_url=$3, media_type=$4, privacy_status=$5, hashtags=$6, link_url=$7,
-           platform_meta_json=$8::jsonb, scheduled_at=$9, status=$10, is_draft=$11, error_message=NULL
-       WHERE id=$12 AND workspace_id=$13
+       SET title=$1, content=$2, media_url=$3, media_items_json=$4::jsonb, media_type=$5, privacy_status=$6, hashtags=$7, link_url=$8,
+           platform_meta_json=$9::jsonb, scheduled_at=$10, status=$11, is_draft=$12, error_message=NULL
+       WHERE id=$13 AND workspace_id=$14
        RETURNING *`,
       [
-        updatedPayload.title, updatedPayload.content, updatedPayload.media_url, updatedPayload.media_type,
+        updatedPayload.title, updatedPayload.content, updatedPayload.media_url, updatedPayload.media_items_json, updatedPayload.media_type,
         updatedPayload.privacy_status, updatedPayload.hashtags, updatedPayload.link_url,
         updatedPayload.platform_meta_json, updatedPayload.scheduled_at, nextStatus, nextDraft, id, wsId
       ]
@@ -455,12 +539,12 @@ router.post('/multi', async (req, res) => {
 
       const postRow = await queryOne(
         `INSERT INTO scheduled_posts (
-          workspace_id, platform, channel_id, title, content, media_url, privacy_status, media_type,
+          workspace_id, platform, channel_id, title, content, media_url, media_items_json, privacy_status, media_type,
           hashtags, link_url, platform_meta_json, scheduled_at, status, is_draft, batch_id
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16)
         RETURNING *`,
         [
-          wsId, ch.platform, ch.id, payload.title, payload.content, payload.media_url, payload.privacy_status,
+          wsId, ch.platform, ch.id, payload.title, payload.content, payload.media_url, payload.media_items_json, payload.privacy_status,
           payload.media_type, payload.hashtags, payload.link_url, payload.platform_meta_json,
           postScheduledAt, initialStatus, is_draft ? 1 : 0, batchId
         ]

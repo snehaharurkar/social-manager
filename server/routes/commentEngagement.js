@@ -19,8 +19,26 @@ const { ingestAndProcessComment } = require('../services/commentAgent/commentPro
 const { executeCommentReplyDraft } = require('../services/commentAgent/commentReplyWorker');
 const { approveToolExecution } = require('../services/toolGateway');
 const { syncCommentsForChannel } = require('../jobs/handlers/commentJobsHandler');
+const { getPlatformCommentCapabilities } = require('../services/commentAgent/platformCapabilities');
+const { parseRuleRow, matchAutomationRules, getMatchingRulesForComment } = require('../services/commentAgent/ruleMatcher');
+const { retrieveBusinessKnowledge } = require('../services/commentAgent/knowledgeRetriever');
+const { analyzeAndDraftCommentReply } = require('../services/commentAgent/conversationEngine');
+const { runReplyGroundingAndSafetyGuards } = require('../services/commentAgent/responseGenerator');
+const { evaluateCommentEngagementPolicy } = require('../services/commentAgent/responsePolicy');
 
 const VALID_MODES = new Set(['disabled', 'suggestions_only', 'approval_required', 'autonomous']);
+const VALID_RULE_TYPES = new Set(['link_automation', 'ai_reply']);
+const VALID_DELIVERY_MODES = new Set(['public_reply', 'private_dm', 'dm_with_public_fallback']);
+const VALID_RULE_AUTONOMY = new Set(['approval_required', 'autonomous']);
+
+function isValidHttpUrl(raw) {
+  try {
+    const parsed = new URL(String(raw || '').trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 async function handleMetaCommentWebhook(req, res) {
   try {
@@ -559,19 +577,366 @@ router.get('/settings', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const channels = await query(
-      `SELECT id, platform, platform_id, display_name, username, status
+      `SELECT id, platform, platform_id, display_name, username, status, metadata
        FROM channels
        WHERE workspace_id = $1 AND platform IN ('instagram', 'facebook', 'youtube')
        ORDER BY platform ASC, display_name ASC`,
       [wsId]
     );
     const items = await Promise.all(
-      channels.map(async (ch) => ({
-        channel: ch,
-        settings: await getChannelAgentSettings(wsId, ch.id)
-      }))
+      channels.map(async (ch) => {
+        const capabilities = getPlatformCommentCapabilities(ch);
+        const { metadata: _ignored, ...safeChannel } = ch;
+        return {
+          channel: safeChannel,
+          settings: await getChannelAgentSettings(wsId, ch.id),
+          capabilities
+        };
+      })
     );
     return res.json({ success: true, channels: items });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.get('/capabilities', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const [channels, posts] = await Promise.all([
+      query(
+        `SELECT id, platform, platform_id, display_name, username, status, metadata
+         FROM channels
+         WHERE workspace_id = $1 AND platform IN ('instagram', 'facebook', 'youtube')
+         ORDER BY platform ASC, display_name ASC`,
+        [wsId]
+      ),
+      query(
+        `SELECT id::text AS id, channel_id, platform, title, content, published_url, status, published_at, scheduled_at
+         FROM scheduled_posts
+         WHERE workspace_id = $1 AND platform IN ('instagram', 'facebook', 'youtube')
+         ORDER BY COALESCE(published_at, scheduled_at, created_at) DESC
+         LIMIT 60`,
+        [wsId]
+      ).catch(() => [])
+    ]);
+
+    return res.json({
+      success: true,
+      channels: channels.map((ch) => {
+        const { metadata: _ignored, ...safeChannel } = ch;
+        return {
+          ...safeChannel,
+          capabilities: getPlatformCommentCapabilities(ch)
+        };
+      }),
+      posts
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.get('/rules', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const rows = await query(
+      `SELECT * FROM comment_automation_rules WHERE workspace_id = $1 ORDER BY created_at DESC`,
+      [wsId]
+    );
+    return res.json({ success: true, rules: rows.map(parseRuleRow) });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/rules', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Rule name is required.' });
+    }
+
+    const ruleType = String(body.rule_type || 'link_automation').toLowerCase();
+    if (!VALID_RULE_TYPES.has(ruleType)) {
+      return res.status(400).json({ success: false, error: `Invalid rule_type "${ruleType}".` });
+    }
+
+    const deliveryMode = String(body.delivery_mode || 'public_reply').toLowerCase();
+    if (!VALID_DELIVERY_MODES.has(deliveryMode)) {
+      return res.status(400).json({ success: false, error: `Invalid delivery_mode "${deliveryMode}".` });
+    }
+
+    const autonomyMode = String(body.autonomy_mode || 'approval_required').toLowerCase();
+    if (!VALID_RULE_AUTONOMY.has(autonomyMode)) {
+      return res.status(400).json({ success: false, error: `Invalid autonomy_mode "${autonomyMode}".` });
+    }
+    if (autonomyMode === 'autonomous' && !hasPermission(req.user, 'approve:tools') && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Enabling autonomous comment reply rules requires approve:tools / admin authorization.'
+      });
+    }
+
+    const destinationUrl = body.destination_url ? String(body.destination_url).trim() : null;
+    if (ruleType === 'link_automation' && !isValidHttpUrl(destinationUrl)) {
+      return res.status(400).json({ success: false, error: 'A valid http:// or https:// destination URL is required for link automation rules.' });
+    }
+
+    const postScope = String(body.post_scope || 'all') === 'specific' ? 'specific' : 'all';
+    const row = await queryOne(
+      `INSERT INTO comment_automation_rules (
+        workspace_id, name, enabled, rule_type, channel_ids, post_scope, post_ids,
+        trigger_phrases, trigger_intents, destination_url, reply_template,
+        delivery_mode, autonomy_mode, knowledge_source_ids
+      ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14::jsonb)
+      RETURNING *`,
+      [
+        wsId,
+        name,
+        body.enabled !== false,
+        ruleType,
+        JSON.stringify(Array.isArray(body.channel_ids) ? body.channel_ids.map(String) : []),
+        postScope,
+        JSON.stringify(Array.isArray(body.post_ids) ? body.post_ids.map(String) : []),
+        JSON.stringify(Array.isArray(body.trigger_phrases) ? body.trigger_phrases.map(String) : []),
+        JSON.stringify(Array.isArray(body.trigger_intents) ? body.trigger_intents.map(String) : (ruleType === 'link_automation' ? ['link_request'] : [])),
+        destinationUrl,
+        body.reply_template ? String(body.reply_template).trim() : null,
+        deliveryMode,
+        autonomyMode,
+        JSON.stringify(Array.isArray(body.knowledge_source_ids) ? body.knowledge_source_ids.map(String) : [])
+      ]
+    );
+
+    return res.status(201).json({ success: true, rule: parseRuleRow(row) });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.put('/rules/:ruleId', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const existing = await queryOne(
+      `SELECT * FROM comment_automation_rules WHERE id = $1 AND workspace_id = $2`,
+      [req.params.ruleId, wsId]
+    );
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Comment automation rule not found in workspace.' });
+    }
+
+    const parsedExisting = parseRuleRow(existing);
+    const body = req.body || {};
+    const ruleType = String(body.rule_type || parsedExisting.rule_type).toLowerCase();
+    const deliveryMode = String(body.delivery_mode || parsedExisting.delivery_mode).toLowerCase();
+    const autonomyMode = String(body.autonomy_mode || parsedExisting.autonomy_mode).toLowerCase();
+
+    if (!VALID_RULE_TYPES.has(ruleType) || !VALID_DELIVERY_MODES.has(deliveryMode) || !VALID_RULE_AUTONOMY.has(autonomyMode)) {
+      return res.status(400).json({ success: false, error: 'Invalid rule_type, delivery_mode, or autonomy_mode.' });
+    }
+    if (autonomyMode === 'autonomous' && !hasPermission(req.user, 'approve:tools') && req.user.role !== 'admin') {
+      return res.status(403).json({ success: false, error: 'Enabling autonomous mode requires approve:tools / admin authorization.' });
+    }
+
+    const destinationUrl = body.destination_url !== undefined
+      ? (body.destination_url ? String(body.destination_url).trim() : null)
+      : parsedExisting.destination_url;
+    if (ruleType === 'link_automation' && !isValidHttpUrl(destinationUrl)) {
+      return res.status(400).json({ success: false, error: 'A valid http:// or https:// destination URL is required for link automation rules.' });
+    }
+
+    const updated = await queryOne(
+      `UPDATE comment_automation_rules SET
+         name = $3,
+         enabled = $4,
+         rule_type = $5,
+         channel_ids = $6::jsonb,
+         post_scope = $7,
+         post_ids = $8::jsonb,
+         trigger_phrases = $9::jsonb,
+         trigger_intents = $10::jsonb,
+         destination_url = $11,
+         reply_template = $12,
+         delivery_mode = $13,
+         autonomy_mode = $14,
+         knowledge_source_ids = $15::jsonb,
+         updated_at = NOW()
+       WHERE id = $1 AND workspace_id = $2
+       RETURNING *`,
+      [
+        req.params.ruleId,
+        wsId,
+        body.name !== undefined ? String(body.name).trim() || parsedExisting.name : parsedExisting.name,
+        body.enabled !== undefined ? Boolean(body.enabled) : parsedExisting.enabled,
+        ruleType,
+        JSON.stringify(Array.isArray(body.channel_ids) ? body.channel_ids.map(String) : parsedExisting.channel_ids),
+        body.post_scope !== undefined ? (body.post_scope === 'specific' ? 'specific' : 'all') : parsedExisting.post_scope,
+        JSON.stringify(Array.isArray(body.post_ids) ? body.post_ids.map(String) : parsedExisting.post_ids),
+        JSON.stringify(Array.isArray(body.trigger_phrases) ? body.trigger_phrases.map(String) : parsedExisting.trigger_phrases),
+        JSON.stringify(Array.isArray(body.trigger_intents) ? body.trigger_intents.map(String) : parsedExisting.trigger_intents),
+        destinationUrl,
+        body.reply_template !== undefined ? (body.reply_template ? String(body.reply_template).trim() : null) : parsedExisting.reply_template,
+        deliveryMode,
+        autonomyMode,
+        JSON.stringify(Array.isArray(body.knowledge_source_ids) ? body.knowledge_source_ids.map(String) : parsedExisting.knowledge_source_ids)
+      ]
+    );
+
+    return res.json({ success: true, rule: parseRuleRow(updated) });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/rules/:ruleId', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const deleted = await queryOne(
+      `DELETE FROM comment_automation_rules WHERE id = $1 AND workspace_id = $2 RETURNING id`,
+      [req.params.ruleId, wsId]
+    );
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Comment automation rule not found in workspace.' });
+    }
+    return res.json({ success: true, deletedId: deleted.id });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/rules/test', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const body = req.body || {};
+    const commentText = String(body.comment_text || '').trim();
+    if (!commentText) {
+      return res.status(400).json({ success: false, error: 'Sample comment text is required to test a rule.' });
+    }
+
+    const channel = body.channel_id
+      ? await queryOne(`SELECT * FROM channels WHERE id = $1 AND workspace_id = $2`, [String(body.channel_id), wsId])
+      : await queryOne(
+          `SELECT * FROM channels WHERE workspace_id = $1 AND platform IN ('instagram', 'facebook', 'youtube') ORDER BY created_at DESC LIMIT 1`,
+          [wsId]
+        );
+    const safeChannel = channel || { id: 'preview-channel', platform: String(body.platform || 'youtube'), metadata: '{}' };
+    const settings = channel ? await getChannelAgentSettings(wsId, channel.id) : { ...DEFAULT_COMMENT_AGENT_SETTINGS };
+
+    const candidateRule = body.rule && typeof body.rule === 'object'
+      ? parseRuleRow({ id: body.rule.id || 'preview-rule', enabled: true, ...body.rule })
+      : null;
+
+    const workspaceRules = await getMatchingRulesForComment({
+      workspaceId: wsId,
+      channelId: safeChannel.id,
+      postId: String(body.post_id || '')
+    });
+    const rulesToTest = candidateRule ? [candidateRule, ...workspaceRules] : workspaceRules;
+
+    const configuredSourceIds = Array.from(
+      new Set(rulesToTest.flatMap((r) => (Array.isArray(r.knowledge_source_ids) ? r.knowledge_source_ids : [])))
+    );
+    const postTitle = String(body.post_title || '').trim();
+    const postCaption = String(body.post_caption || '').trim();
+    const kb = await retrieveBusinessKnowledge({
+      workspaceId: wsId,
+      queryText: `${commentText} ${postTitle} ${postCaption}`,
+      sourceIds: configuredSourceIds.length > 0 ? configuredSourceIds : null
+    });
+
+    const aiOut = await analyzeAndDraftCommentReply({
+      workspaceId: wsId,
+      comment: {
+        id: 'preview',
+        platform: safeChannel.platform,
+        comment_text: commentText,
+        author_name: String(body.author_name || 'Sample Commenter')
+      },
+      context: {
+        account: { platform: safeChannel.platform, displayName: safeChannel.display_name || safeChannel.platform },
+        brand: { voice: settings.brand_voice || '' },
+        postContext: { postTitle, postCaption },
+        conversationHistory: [],
+        recentAiReplies: [],
+        settings
+      },
+      knowledgeResult: kb
+    });
+
+    if (!aiOut.ok && !aiOut.blockedByGuard) {
+      return res.status(502).json({
+        success: false,
+        error: aiOut.error || 'AI model unavailable for comment analysis.'
+      });
+    }
+
+    const analysis = { ...aiOut.analysis };
+    const ruleMatch = matchAutomationRules({
+      rules: rulesToTest,
+      commentText,
+      analysis,
+      authorName: String(body.author_name || 'Sample Commenter'),
+      channel: safeChannel
+    });
+
+    const allowedUrls = [];
+    if (ruleMatch.matchedRule && ruleMatch.ruleType === 'link_automation' && ruleMatch.renderedReply) {
+      analysis.suggested_response = ruleMatch.renderedReply;
+      analysis.knowledge_gaps = [];
+      analysis.escalation_reason = null;
+      if (ruleMatch.matchedRule.destination_url) allowedUrls.push(ruleMatch.matchedRule.destination_url);
+    }
+
+    const guards = runReplyGroundingAndSafetyGuards({
+      replyText: analysis.suggested_response,
+      factsBlock: kb.factsBlock,
+      postContextText: `${postTitle}\n${postCaption}`,
+      allowedUrls
+    });
+
+    const policy = evaluateCommentEngagementPolicy({
+      commentText,
+      analysis,
+      guards,
+      knowledgeResult: kb,
+      context: {
+        settings,
+        dailyRepliesSent: 0,
+        lastRepliedToUserAt: null,
+        isOwnReply: false,
+        ruleOverride: ruleMatch.matchedRule,
+        deliveryCheck: ruleMatch.delivery
+      }
+    });
+
+    return res.json({
+      success: true,
+      dryRun: true,
+      analysis: {
+        intent: analysis.intent,
+        sentiment: analysis.sentiment,
+        language: analysis.language,
+        confidence: analysis.confidence,
+        knowledge_gaps: analysis.knowledge_gaps
+      },
+      matchedRule: ruleMatch.matchedRule
+        ? {
+            id: ruleMatch.matchedRule.id,
+            name: ruleMatch.matchedRule.name,
+            rule_type: ruleMatch.ruleType,
+            matchReason: ruleMatch.matchReason,
+            destination_url: ruleMatch.matchedRule.destination_url || null
+          }
+        : null,
+      replyText: guards.sanitizedReply || analysis.suggested_response,
+      knowledgeSources: kb.sources.map((s) => ({ id: s.id, title: s.title, category: s.category })),
+      delivery: ruleMatch.delivery,
+      policy,
+      guards
+    });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }

@@ -140,9 +140,18 @@ function evaluateCommentEngagementPolicy({
   }
 
   // Allowed intent filter & daily quota & cooldown for autonomous mode
+  const ruleOverride = context.ruleOverride || null;
+  const effectiveMode = ruleOverride?.autonomy_mode || mode;
   const allowedIntents = Array.isArray(settings.allowed_intents) ? settings.allowed_intents : [];
-  if (allowedIntents.length > 0 && !allowedIntents.includes(analysis.intent)) {
+  if (
+    allowedIntents.length > 0 &&
+    !allowedIntents.includes(analysis.intent) &&
+    !(ruleOverride && ruleOverride.rule_type === 'link_automation')
+  ) {
     reasons.push(`intent_not_allowed_for_auto:${analysis.intent}`);
+  }
+  if (context.deliveryCheck && context.deliveryCheck.supported === false) {
+    reasons.push(`unsupported_delivery:${context.deliveryCheck.unsupportedReason || 'channel_unsupported'}`);
   }
   if (context.dailyRepliesSent >= Number(settings.max_daily_replies || 50)) {
     reasons.push('daily_reply_limit_reached');
@@ -169,7 +178,7 @@ function evaluateCommentEngagementPolicy({
     ? 'HIGH'
     : (reasons.length > 0 || Number(analysis.confidence || 0) < 0.9 ? 'MEDIUM' : 'LOW');
 
-  if (mode === 'suggestions_only') {
+  if (effectiveMode === 'suggestions_only') {
     return {
       decision: reasons.some((r) => r.startsWith('mandatory_escalation') || r.startsWith('prompt_injection') || r.startsWith('missing_knowledge'))
         ? 'escalate'
@@ -190,7 +199,8 @@ function evaluateCommentEngagementPolicy({
         r.startsWith('contradictory_knowledge') ||
         r.startsWith('sensitive_or_financial') ||
         r.startsWith('blocked_topic') ||
-        r.startsWith('model_escalation')
+        r.startsWith('model_escalation') ||
+        r.startsWith('unsupported_delivery')
     )
   ) {
     return {
@@ -202,7 +212,7 @@ function evaluateCommentEngagementPolicy({
     };
   }
 
-  if (mode === 'approval_required' || reasons.length > 0 || !guards?.sanitizedReply) {
+  if (effectiveMode === 'approval_required' || reasons.length > 0 || !guards?.sanitizedReply) {
     return {
       decision: 'require_approval',
       recommendedAction: 'queue_for_approval',

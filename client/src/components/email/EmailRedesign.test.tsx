@@ -200,23 +200,61 @@ describe('Email Automation UX/UI Redesign', () => {
     expect(getAccountDisplayName({ display_name: 'null', custom_label: 'undefined', email_address: 'team@acme.com' })).toBe('team@acme.com');
   });
 
-  it('renders the 7 main navigation sections and guided setup checklist in Overview', async () => {
+  it('renders the 7 main navigation sections, compact header without Refresh/Quick Actions, auto-hides completed onboarding, and shows compact incomplete checklist', async () => {
+    // Case A: All 5 onboarding steps completed -> Getting Started guide automatically hidden
     render(<EmailView />);
 
     for (const label of ['Overview', 'Inbox', 'Contacts', 'Campaigns', 'Automations', 'Reports', 'Settings']) {
       expect(screen.getByRole('button', { name: label })).toBeTruthy();
     }
 
-    expect(await screen.findByText(/Welcome to Email Automation/)).toBeTruthy();
-    expect(screen.getByText('1. Connect an email account')).toBeTruthy();
-    expect(screen.getByText('5. Create your first campaign')).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /Compose Email/i })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /Connect Email Account/i })).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: /^Refresh$/i })).toBeNull();
+    expect(screen.queryByText(/Quick Actions/i)).toBeNull();
+
+    await waitFor(() => {
+      expect(screen.getByText('Performance Metrics (Last 30 Days)')).toBeTruthy();
+    });
+    expect(screen.queryByLabelText('Getting started checklist')).toBeNull();
+
+    // Verify Overview metrics & sections render real DB values
+    expect(screen.getByText('Inbox & Unread')).toBeTruthy();
+    expect(screen.getByText('Total Contacts')).toBeTruthy();
+    expect(screen.getByText('Campaign Performance')).toBeTruthy();
+    expect(screen.getByText('Active Automations')).toBeTruthy();
+    expect(screen.getByText('Recent Email Activity')).toBeTruthy();
+  });
+
+  it('shows compact checklist only for incomplete steps when onboarding is unfinished and preserves setup instructions in Settings', async () => {
+    // 2 steps complete (account connected + inbox synced), 3 incomplete (test email, contact, campaign)
+    vi.mocked(api.getEmailContacts).mockResolvedValue([]);
+    vi.mocked(api.getEmailCampaigns).mockResolvedValue([]);
+    vi.mocked(api.getEmailMessages).mockImplementation(async (params?: Record<string, string>) => {
+      if (params?.folder === 'sent') return [];
+      return [sampleMessage];
+    });
+
+    render(<EmailView />);
+
+    expect(await screen.findByText('2 of 5 steps completed')).toBeTruthy();
+    // Completed steps are NOT repeated in the checklist
+    expect(screen.queryByText('Connect an email account')).toBeNull();
+    expect(screen.queryByText('Sync your inbox')).toBeNull();
+    // Incomplete steps appear in compact checklist
+    expect(screen.getByText('Send a test email')).toBeTruthy();
+    expect(screen.getByText('Add your first contact')).toBeTruthy();
+    expect(screen.getByText('Create your first campaign')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Dismiss guide/i }));
-    await waitFor(() => expect(screen.queryByText(/Welcome to Email Automation/)).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText('Getting started checklist')).toBeNull());
     expect(api.saveEmailSettings).toHaveBeenCalledWith({ EMAIL_ONBOARDING_DISMISSED: '1' });
 
-    fireEvent.click(screen.getByRole('button', { name: /Setup Guide/i }));
-    expect(await screen.findByText(/Welcome to Email Automation/)).toBeTruthy();
+    // Setup instructions remain accessible in Settings
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(await screen.findByRole('button', { name: /Gmail Guide/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Outlook Guide/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /SMTP Guide/i })).toBeTruthy();
   });
 
   it('shows renamed plain-language AI actions in a separated Inbox assistant panel', async () => {

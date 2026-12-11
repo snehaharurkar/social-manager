@@ -502,7 +502,6 @@ export const EmailSettingsTab: React.FC<{
   onRefresh: () => void;
   onNotify: (type: 'ok' | 'err', msg: string) => void;
   onOpenGuide: (id: IntegrationGuideId) => void;
-  onOpenConnectAccount?: () => void;
   initialAction?: string | null;
   onClearInitialAction?: () => void;
 }> = ({
@@ -510,7 +509,6 @@ export const EmailSettingsTab: React.FC<{
   onRefresh,
   onNotify,
   onOpenGuide,
-  onOpenConnectAccount,
   initialAction,
   onClearInitialAction
 }) => {
@@ -718,15 +716,6 @@ export const EmailSettingsTab: React.FC<{
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {onOpenConnectAccount && (
-              <button
-                type="button"
-                onClick={onOpenConnectAccount}
-                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" /> Connect Email Account
-              </button>
-            )}
             <HowToConnectButton onClick={() => onOpenGuide('gmail_email')} label="Gmail Guide" />
             <HowToConnectButton onClick={() => onOpenGuide('outlook_email')} label="Outlook Guide" />
             <HowToConnectButton onClick={() => onOpenGuide('smtp_imap')} label="SMTP Guide" />

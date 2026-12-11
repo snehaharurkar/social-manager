@@ -14,6 +14,7 @@ const DEFAULT_COMMENT_AGENT_SETTINGS = {
   max_daily_replies: 50,
   reply_cooldown_seconds: 30,
   allowed_intents: [
+    'link_request',
     'pricing_enquiry',
     'product_enquiry',
     'course_enquiry',

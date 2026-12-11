@@ -30,7 +30,8 @@ import type {
   InstagramAnalyticsData,
   TelegramAnalyticsData,
   UnifiedAnalyticsData,
-  TelegramChannelVerification
+  TelegramChannelVerification,
+  UploadedMediaFile
 } from './types';
 import type {
   KnowledgeScope,
@@ -53,6 +54,44 @@ export const getApiBase = (): string => {
   }
   return '/api';
 };
+
+async function uploadFormDataWithXhr<T = any>(
+  url: string,
+  formData: FormData,
+  onProgress?: (percent: number) => void,
+  networkErrorMsg = 'Unable to reach upload service.'
+): Promise<{ status: number; data: T }> {
+  return await new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', url);
+    request.withCredentials = true;
+    const storedToken = typeof localStorage !== 'undefined'
+      ? localStorage.getItem('sm_auth_token')
+      : null;
+    if (storedToken) request.setRequestHeader('Authorization', `Bearer ${storedToken}`);
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress?.(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+    request.onerror = () => reject(new Error(networkErrorMsg));
+    request.onabort = () => reject(new Error('Upload cancelled.'));
+    request.onload = () => {
+      if (request.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('sm:auth-required'));
+      }
+      let data: any = null;
+      try {
+        data = JSON.parse(request.responseText);
+      } catch {
+        reject(new Error(`Server returned invalid response (HTTP ${request.status})`));
+        return;
+      }
+      resolve({ status: request.status, data });
+    };
+    request.send(formData);
+  });
+}
 
 export type BackendHealthState = 'connected' | 'degraded' | 'disconnected';
 
@@ -335,16 +374,8 @@ export const api = {
     if (!data.success) throw new Error(data.error);
   },
 
-  // Media Upload
-  async uploadMedia(file: File): Promise<{
-    filename: string;
-    originalName: string;
-    size: number;
-    mimeType: string;
-    mediaType: 'video' | 'image';
-    url: string;
-    localPath: string;
-  }> {
+  // Media Upload (single + multi-file batch + XHR progress)
+  async uploadMedia(file: File): Promise<UploadedMediaFile> {
     const formData = new FormData();
     formData.append('media', file);
 
@@ -358,6 +389,41 @@ export const api = {
       throw new Error(data.error || `Failed to upload media (HTTP ${res.status})`);
     }
     return data.file;
+  },
+
+  async uploadMediaWithProgress(file: File, onProgress?: (percent: number) => void): Promise<UploadedMediaFile> {
+    const formData = new FormData();
+    formData.append('media', file);
+    const { status, data } = await uploadFormDataWithXhr<any>(`${getApiBase()}/upload`, formData, onProgress);
+    if (status >= 400 || !data?.success || !data?.file?.url) {
+      throw new Error(data?.error || `Failed to upload media (HTTP ${status})`);
+    }
+    onProgress?.(100);
+    return data.file;
+  },
+
+  async uploadMediaBatch(
+    files: File[],
+    onProgress?: (percent: number) => void
+  ): Promise<{
+    success: boolean;
+    files: UploadedMediaFile[];
+    errors: Array<{ originalName: string; size?: number; error: string }>;
+    summary: { total: number; succeeded: number; failed: number };
+  }> {
+    const formData = new FormData();
+    for (const file of files) formData.append('files', file);
+    const { status, data } = await uploadFormDataWithXhr<any>(`${getApiBase()}/upload/batch`, formData, onProgress);
+    if (status >= 400 && status !== 207) {
+      throw new Error(data?.error || `Batch media upload failed (HTTP ${status})`);
+    }
+    onProgress?.(100);
+    return {
+      success: Boolean(data?.success),
+      files: data?.files || [],
+      errors: data?.errors || [],
+      summary: data?.summary || { total: files.length, succeeded: data?.files?.length || 0, failed: data?.errors?.length || 0 }
+    };
   },
 
   // Centralized Knowledge Hub
@@ -1048,6 +1114,25 @@ export const api = {
     });
     const data = await safeJson(res, 'Failed to upload sheet');
     if (!data.success) throw new Error(data.error || 'Failed to upload sheet');
+    return data;
+  },
+
+  async uploadCallingSheets(
+    files: File[],
+    onProgress?: (percent: number) => void
+  ): Promise<{
+    success: boolean;
+    sheets: Array<ParsedSheetPreview & { fileName: string; size?: number; headers?: string[]; autoMapping?: Record<string, string> }>;
+    errors: Array<{ fileName: string; error: string }>;
+    summary: { total: number; succeeded: number; failed: number };
+  }> {
+    const formData = new FormData();
+    for (const file of files) formData.append('sheets', file);
+    const { status, data } = await uploadFormDataWithXhr<any>(`${getApiBase()}/calling/upload-sheets`, formData, onProgress);
+    if (status >= 400 && status !== 207) {
+      throw new Error(data?.error || 'Failed to upload calling spreadsheets');
+    }
+    onProgress?.(100);
     return data;
   },
 
@@ -1969,6 +2054,22 @@ export const api = {
     if (!data.success) throw new Error(data.error || 'Upload failed');
     return data.attachment;
   },
+  async uploadEmailAttachmentWithProgress(file: File, onProgress?: (percent: number) => void): Promise<any> {
+    const form = new FormData();
+    form.append('file', file);
+    const { status, data } = await uploadFormDataWithXhr<any>(`${getApiBase()}/email/upload-attachment`, form, onProgress);
+    if (status >= 400 || !data?.success) throw new Error(data?.error || 'Upload failed');
+    onProgress?.(100);
+    return data.attachment;
+  },
+  async uploadEmailAttachments(files: File[], onProgress?: (percent: number) => void): Promise<any> {
+    const form = new FormData();
+    for (const f of files) form.append('files', f);
+    const { status, data } = await uploadFormDataWithXhr<any>(`${getApiBase()}/email/upload-attachments`, form, onProgress);
+    if (status >= 400 && status !== 207) throw new Error(data?.error || 'Batch attachment upload failed');
+    onProgress?.(100);
+    return data;
+  },
   async sendEmailMessage(payload: Record<string, any>): Promise<any> {
     const res = await fetch(`${getApiBase()}/email/send`, {
       method: 'POST',
@@ -2107,6 +2208,24 @@ export const api = {
     });
     const data = await safeJson(res, 'Import failed');
     if (!res.ok || !data.success) throw new Error(data.error || 'Import failed');
+    return data;
+  },
+  async batchImportEmailContacts(
+    files: File[],
+    options: { accountId?: string; listIds?: number[]; tags?: string[]; onProgress?: (percent: number) => void } = {}
+  ): Promise<any> {
+    const form = new FormData();
+    for (const file of files) form.append('files', file);
+    if (options.accountId) form.append('accountId', options.accountId);
+    if (options.listIds?.length) form.append('listIds', JSON.stringify(options.listIds));
+    if (options.tags?.length) form.append('tags', JSON.stringify(options.tags));
+    const { status, data } = await uploadFormDataWithXhr<any>(
+      `${getApiBase()}/email/contacts/import/batch`,
+      form,
+      options.onProgress
+    );
+    if (status >= 400 && status !== 207) throw new Error(data?.error || 'Batch contact import failed');
+    options.onProgress?.(100);
     return data;
   },
   async getEmailLists(): Promise<any[]> {
@@ -2567,6 +2686,16 @@ export const api = {
     const res = await fetch(`${getApiBase()}/whatsapp/contacts/import`, { method: 'POST', body: form });
     return await safeJson(res, 'Failed to import contacts');
   },
+  async importWhatsAppContactsFiles(files: File[], accountId = '', listId = '', onProgress?: (percent: number) => void): Promise<any> {
+    const form = new FormData();
+    for (const file of files) form.append('files', file);
+    if (accountId) form.append('accountId', accountId);
+    if (listId) form.append('listId', listId);
+    const { status, data } = await uploadFormDataWithXhr<any>(`${getApiBase()}/whatsapp/contacts/import`, form, onProgress);
+    if (status >= 400 && status !== 207) throw new Error(data?.error || 'Failed to import contacts');
+    onProgress?.(100);
+    return data;
+  },
   async getWhatsAppLists(accountId = 'all'): Promise<any[]> {
     const res = await fetch(`${getApiBase()}/whatsapp/lists?accountId=${encodeURIComponent(accountId)}`);
     const data = await safeJson(res, 'Failed to load lists');
@@ -2976,5 +3105,52 @@ export const api = {
       body: JSON.stringify({})
     });
     return await safeJson(res, 'Failed to sync channel comments');
+  },
+  async getCommentAutomationCapabilities(): Promise<{ channels: any[]; posts: any[] }> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/capabilities`);
+    const data = await safeJson(res, 'Failed to load comment automation capabilities');
+    return { channels: data.channels || [], posts: data.posts || [] };
+  },
+  async getCommentAutomationRules(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/rules`);
+    const data = await safeJson(res, 'Failed to load comment automation rules');
+    return data.rules || [];
+  },
+  async createCommentAutomationRule(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/rules`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to create comment automation rule');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create rule');
+    return data.rule;
+  },
+  async updateCommentAutomationRule(ruleId: string, payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to update comment automation rule');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update rule');
+    return data.rule;
+  },
+  async deleteCommentAutomationRule(ruleId: string): Promise<void> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE'
+    });
+    const data = await safeJson(res, 'Failed to delete comment automation rule');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete rule');
+  },
+  async testCommentAutomationRule(payload: Record<string, any>): Promise<any> {
+    const res = await fetch(`${getApiBase()}/comment-engagement/rules/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to test comment automation rule');
+    if (!res.ok || !data.success) throw new Error(data.error || 'Rule test failed');
+    return data;
   }
 };

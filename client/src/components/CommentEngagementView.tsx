@@ -27,6 +27,8 @@ import type {
 
 interface CommentEngagementViewProps {
   onNavigate?: (tab: string) => void;
+  initialSubTab?: 'inbox' | 'settings' | 'analytics';
+  embedded?: boolean;
 }
 
 const MODE_LABELS: Record<CommentAutonomyMode, { title: string; desc: string; badge: string }> = {
@@ -53,6 +55,7 @@ const MODE_LABELS: Record<CommentAutonomyMode, { title: string; desc: string; ba
 };
 
 const ALL_INTENTS = [
+  'link_request',
   'pricing_enquiry',
   'product_enquiry',
   'course_enquiry',
@@ -70,8 +73,12 @@ const ALL_INTENTS = [
   'irrelevant_content'
 ];
 
-export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ onNavigate }) => {
-  const [subTab, setSubTab] = useState<'inbox' | 'settings' | 'analytics'>('inbox');
+export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
+  onNavigate,
+  initialSubTab = 'inbox',
+  embedded = false
+}) => {
+  const [subTab, setSubTab] = useState<'inbox' | 'settings' | 'analytics'>(initialSubTab);
   const [comments, setComments] = useState<SocialCommentItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<any>(null);
@@ -355,7 +362,7 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ on
   };
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className={embedded ? 'space-y-6' : 'p-6 max-w-7xl mx-auto space-y-6'}>
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
         <div>
@@ -366,7 +373,7 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({ on
             <div>
               <h1 className="text-lg font-bold text-slate-900">AI Comment Engagement Agent</h1>
               <p className="text-xs text-slate-500">
-                Semantic intent understanding, grounded KB replies, Tool Gateway approvals & CRM lead capture across Instagram, Facebook & YouTube
+                Semantic intent understanding, grounded KB replies, Tool Gateway approvals &amp; CRM lead capture across Instagram, Facebook &amp; YouTube
               </p>
             </div>
           </div>

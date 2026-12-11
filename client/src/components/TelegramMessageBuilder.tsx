@@ -24,7 +24,8 @@ import {
   Users
 } from 'lucide-react';
 import { api } from '../api';
-import type { TelegramBotAccount, TelegramDestination, TelegramMessageDraft } from '../types';
+import type { TelegramBotAccount, TelegramDestination, TelegramMediaItem, TelegramMessageDraft } from '../types';
+import { MultiFileUploader } from './MultiFileUploader';
 
 interface InlineButtonDraft {
   text: string;
@@ -139,6 +140,7 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [mediaUrl, setMediaUrl] = useState('');
+  const [mediaItems, setMediaItems] = useState<TelegramMediaItem[]>([]);
   const [linkUrl, setLinkUrl] = useState('');
   const [disableLinkPreview, setDisableLinkPreview] = useState(false);
 
@@ -194,6 +196,17 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
     setTitle(draft.title || '');
     setContent(draft.content || '');
     setMediaUrl(draft.mediaUrl || '');
+    setMediaItems(
+      Array.isArray(draft.mediaItems) && draft.mediaItems.length > 0
+        ? draft.mediaItems
+        : draft.mediaUrl
+          ? [{
+              url: draft.mediaUrl,
+              type: draft.messageType === 'video' ? 'video' : draft.messageType === 'document' ? 'document' : 'photo',
+              name: draft.mediaUrl.split('/').pop() || 'media'
+            }]
+          : []
+    );
     setLinkUrl(draft.linkUrl || '');
     setDisableLinkPreview(Boolean(draft.disableLinkPreview));
     setKeyboardType(draft.keyboardType || 'none');
@@ -231,6 +244,7 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
     setTitle('');
     setContent('');
     setMediaUrl('');
+    setMediaItems([]);
     setLinkUrl('');
     setDisableLinkPreview(false);
     setKeyboardType('none');
@@ -320,6 +334,7 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
         title: title.trim(),
         content: content.trim(),
         mediaUrl: mediaUrl.trim(),
+        mediaItems,
         linkUrl: linkUrl.trim(),
         disableLinkPreview,
         keyboardType,
@@ -361,12 +376,58 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
     }
   };
 
+  const effectiveTelegramMediaItems = useMemo<TelegramMediaItem[]>(() => {
+    if (mediaItems.length > 0) return mediaItems;
+    const cleanUrl = mediaUrl.trim();
+    if (!cleanUrl) return [];
+    const inferredType: 'photo' | 'video' | 'document' =
+      messageType === 'video' || /\.(mp4|mov|avi|mkv|webm|m4v)(\?|$)/i.test(cleanUrl)
+        ? 'video'
+        : messageType === 'document' || /\.(pdf|docx?|xlsx?|csv|txt|zip)(\?|$)/i.test(cleanUrl)
+          ? 'document'
+          : 'photo';
+    return [{ url: cleanUrl, type: inferredType, name: cleanUrl.split('/').pop() || 'media' }];
+  }, [mediaItems, mediaUrl, messageType]);
+
+  const telegramBatchNotices = useMemo(() => {
+    const notices: string[] = [];
+    if (effectiveTelegramMediaItems.length > 1) {
+      const hasVisual = effectiveTelegramMediaItems.some((m) => m.type === 'photo' || m.type === 'video');
+      const hasDocument = effectiveTelegramMediaItems.some((m) => m.type === 'document');
+      if (hasVisual && hasDocument) {
+        notices.push(
+          'Telegram does not allow mixing documents with photos or videos inside a single media group. Visual media and documents will be sent in separate compatible batches.'
+        );
+      }
+      if (effectiveTelegramMediaItems.length > 10) {
+        notices.push('Telegram media groups support at most 10 items per group; files will be split into multiple batches.');
+      }
+      if (keyboardType !== 'none') {
+        notices.push('Telegram sendMediaGroup does not support inline/reply keyboards directly; buttons will be sent in a follow-up message.');
+      }
+    }
+    return notices;
+  }, [effectiveTelegramMediaItems, keyboardType]);
+
   const handleFileUpload = async (file: File) => {
     setUploading(true);
     setStatusMsg(null);
     try {
       const uploaded = await api.uploadMedia(file);
-      setMediaUrl(uploaded.url);
+      const nextType: 'photo' | 'video' | 'document' =
+        uploaded.mediaType === 'video' ? 'video' : uploaded.mediaType === 'image' ? 'photo' : 'document';
+      const nextItem: TelegramMediaItem = {
+        url: uploaded.url,
+        type: nextType,
+        name: uploaded.originalName || file.name,
+        mimeType: uploaded.mimeType,
+        size: uploaded.size
+      };
+      setMediaItems(prev => {
+        const next = [...prev, nextItem];
+        setMediaUrl(next[0]?.url || uploaded.url);
+        return next;
+      });
     } catch (err: any) {
       setStatusMsg({ type: 'err', text: err.message || 'Upload failed' });
     } finally {
@@ -513,7 +574,8 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
           messageType,
           title: title.trim(),
           content: content.trim(),
-          mediaUrl: mediaUrl.trim(),
+          mediaUrl: effectiveTelegramMediaItems[0]?.url || mediaUrl.trim(),
+          mediaItems: effectiveTelegramMediaItems,
           linkUrl: linkUrl.trim(),
           disableLinkPreview,
           replyMarkup,
@@ -542,7 +604,8 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
           chatId: !useDestinationList ? cleanTarget : undefined,
           messageType,
           content: content.trim(),
-          mediaUrl: mediaUrl.trim(),
+          mediaUrl: effectiveTelegramMediaItems[0]?.url || mediaUrl.trim(),
+          mediaItems: effectiveTelegramMediaItems,
           linkUrl: linkUrl.trim(),
           disableLinkPreview,
           replyMarkup,
@@ -566,7 +629,8 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
           audience,
           targetStatus,
           messageType,
-          mediaUrl: mediaUrl.trim(),
+          mediaUrl: effectiveTelegramMediaItems[0]?.url || mediaUrl.trim(),
+          mediaItems: effectiveTelegramMediaItems,
           linkUrl: linkUrl.trim(),
           disableLinkPreview,
           replyMarkup,
@@ -1178,42 +1242,112 @@ export const TelegramMessageBuilder: React.FC<TelegramMessageBuilderProps> = ({
             </div>
           )}
 
-          {/* Media Attachment (for photo/video/document OR paired intro media for media poll) */}
+          {/* Media Attachment (single OR multi-file Telegram Media Groups) */}
           {(messageType === 'photo' || messageType === 'video' || messageType === 'document' || isPollOrQuiz) && (
-            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-700">
-                  {isPollOrQuiz ? 'Optional Companion Media (sent directly before poll)' : `Attach ${messageType.toUpperCase()} *`}
+                  {isPollOrQuiz
+                    ? 'Optional Companion Media (sent directly before poll)'
+                    : `Attach ${messageType.toUpperCase()} Files (supports multiple) *`}
                 </span>
-                {mediaUrl && (
+                {(mediaUrl || mediaItems.length > 0) && (
                   <button
                     type="button"
-                    onClick={() => setMediaUrl('')}
+                    onClick={() => {
+                      setMediaUrl('');
+                      setMediaItems([]);
+                    }}
                     className="text-[11px] text-rose-600 hover:underline"
                   >
-                    Clear
+                    Clear All
                   </button>
                 )}
               </div>
+
+              <MultiFileUploader
+                compact
+                ariaLabel={`Upload Telegram ${messageType} files`}
+                multiple={!isPollOrQuiz}
+                maxFiles={isPollOrQuiz ? 1 : 20}
+                maxFileSizeBytes={50 * 1024 * 1024}
+                accept={
+                  messageType === 'photo'
+                    ? '.jpg,.jpeg,.png,.webp,.gif,.mp4,.mov,.pdf,.docx,.txt,image/*,video/*,.pdf,.docx,.txt'
+                    : messageType === 'video'
+                      ? '.mp4,.mov,.avi,.mkv,.webm,.m4v,.jpg,.jpeg,.png,.webp,video/*,image/*'
+                      : undefined
+                }
+                hint={
+                  isPollOrQuiz
+                    ? 'Single companion photo, video, or document (max 50 MB)'
+                    : 'Select multiple photos/videos (up to 10/album) or documents (sent separately from visual media)'
+                }
+                platformWarnings={telegramBatchNotices}
+                uploadHandler={async (file, onProgress) => {
+                  const uploaded = typeof api.uploadMediaWithProgress === 'function'
+                    ? await api.uploadMediaWithProgress(file, onProgress)
+                    : await api.uploadMedia(file);
+                  return uploaded;
+                }}
+                onUploaded={(uploadedResults) => {
+                  const nextItems: TelegramMediaItem[] = uploadedResults.map((u: any) => ({
+                    url: u.url,
+                    type: u.mediaType === 'video' ? 'video' : u.mediaType === 'image' ? 'photo' : 'document',
+                    name: u.originalName || u.filename || 'file',
+                    mimeType: u.mimeType,
+                    size: u.size
+                  }));
+                  setMediaItems(nextItems);
+                  setMediaUrl(nextItems[0]?.url || '');
+                }}
+              />
+
+              {mediaItems.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                  <span className="font-semibold text-sky-700">
+                    {mediaItems.length} file{mediaItems.length === 1 ? '' : 's'} ready:
+                  </span>
+                  {mediaItems.map((m, idx) => (
+                    <span
+                      key={`${m.url}-${idx}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200"
+                    >
+                      <span className="uppercase text-[10px] font-bold text-sky-600">{m.type}</span>
+                      <span className="max-w-[130px] truncate">{m.name || m.url}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = mediaItems.filter((_, i) => i !== idx);
+                          setMediaItems(next);
+                          setMediaUrl(next[0]?.url || '');
+                        }}
+                        className="text-slate-400 hover:text-rose-600"
+                        aria-label={`Remove ${m.name || 'media'}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               <div className="flex gap-2">
-                <label className="px-3 py-2 bg-white border border-slate-200 hover:border-sky-400 rounded-lg text-xs font-semibold text-slate-700 cursor-pointer flex items-center gap-1.5 shrink-0">
-                  {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5 text-sky-600" />}
-                  <span>Upload</span>
-                  <input
-                    type="file"
-                    className="hidden"
-                    onChange={e => {
-                      const f = e.target.files?.[0];
-                      if (f) handleFileUpload(f);
-                      e.currentTarget.value = '';
-                    }}
-                  />
-                </label>
                 <input
                   type="text"
                   value={mediaUrl}
-                  onChange={e => setMediaUrl(e.target.value)}
-                  placeholder="/uploads/... or https://..."
+                  onChange={e => {
+                    const nextUrl = e.target.value;
+                    setMediaUrl(nextUrl);
+                    if (mediaItems.length <= 1) {
+                      setMediaItems(
+                        nextUrl.trim()
+                          ? [{ url: nextUrl.trim(), type: messageType === 'video' ? 'video' : messageType === 'document' ? 'document' : 'photo', name: nextUrl.split('/').pop() || 'media' }]
+                          : []
+                      );
+                    }
+                  }}
+                  placeholder="Or paste /uploads/... or https://..."
                   className="flex-1 px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs outline-none"
                 />
               </div>

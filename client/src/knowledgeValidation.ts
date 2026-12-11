@@ -6,7 +6,11 @@ const ACCEPTED_TYPES: Record<string, string[]> = {
   docx: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/octet-stream'],
   txt: ['text/plain', 'application/octet-stream'],
   md: ['text/markdown', 'text/x-markdown', 'text/plain', 'application/octet-stream'],
-  markdown: ['text/markdown', 'text/x-markdown', 'text/plain', 'application/octet-stream']
+  markdown: ['text/markdown', 'text/x-markdown', 'text/plain', 'application/octet-stream'],
+  png: ['image/png', 'application/octet-stream'],
+  jpg: ['image/jpeg', 'image/jpg', 'application/octet-stream'],
+  jpeg: ['image/jpeg', 'image/jpg', 'application/octet-stream'],
+  webp: ['image/webp', 'application/octet-stream']
 };
 
 export function validateKnowledgeFiles(files: File[]): string[] {
@@ -17,7 +21,7 @@ export function validateKnowledgeFiles(files: File[]): string[] {
   for (const file of files) {
     const extension = file.name.split('.').pop()?.toLowerCase() || '';
     if (!Object.prototype.hasOwnProperty.call(ACCEPTED_TYPES, extension)) {
-      errors.push(`Unsupported file type: ${file.name}. Choose PDF, DOCX, TXT, or Markdown.`);
+      errors.push(`Unsupported file type: ${file.name}. Choose PDF, DOCX, TXT, Markdown, PNG, JPG, or WEBP.`);
       continue;
     }
     if (file.size < 1) {

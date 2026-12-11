@@ -24,6 +24,7 @@ import type {
   KnowledgeSourceList
 } from '../knowledgeTypes';
 import { validateKnowledgeFiles } from '../knowledgeValidation';
+import { MultiFileUploader } from './MultiFileUploader';
 
 const PAGE_SIZE = 50;
 const EMPTY_SOURCES: KnowledgeSource[] = [];
@@ -211,7 +212,6 @@ export const KnowledgeHubView: React.FC = () => {
   const [uploadScope, setUploadScope] = useState<ScopeSelection>(EMPTY_SCOPE);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [dragging, setDragging] = useState(false);
 
   const [searchText, setSearchText] = useState('');
   const [searchScope, setSearchScope] = useState<ScopeSelection>(EMPTY_SCOPE);
@@ -306,12 +306,6 @@ export const KnowledgeHubView: React.FC = () => {
     }, 4000);
     return () => window.clearInterval(timer);
   }, [activeProcessing, loadSources, offset]);
-
-  const updateUploadFiles = (selectedFiles: File[]) => {
-    const errors = validateKnowledgeFiles(selectedFiles);
-    setUploadFiles(errors.length ? [] : selectedFiles);
-    setUploadErrors(errors);
-  };
 
   const handleUpload = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -832,44 +826,21 @@ export const KnowledgeHubView: React.FC = () => {
               </button>
             </div>
             <form onSubmit={handleUpload} className="space-y-5 p-5 sm:p-6">
-              <label
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  setDragging(true);
+              <MultiFileUploader
+                ariaLabel="Choose documents"
+                accept=".pdf,.docx,.txt,.md,.markdown,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,image/png,image/jpeg,image/webp"
+                allowedExtensions={['.pdf', '.docx', '.txt', '.md', '.markdown', '.png', '.jpg', '.jpeg', '.webp']}
+                maxFiles={10}
+                maxFileSizeBytes={20 * 1024 * 1024}
+                maxTotalSizeBytes={150 * 1024 * 1024}
+                hint="PDF, DOCX, TXT, Markdown, PNG, JPG, WEBP · up to 10 files · 20 MB each"
+                externalBusy={uploading}
+                externalProgress={uploadProgress ?? 0}
+                onFilesChange={(validFiles) => {
+                  setUploadFiles(validFiles);
+                  setUploadErrors([]);
                 }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  setDragging(false);
-                  updateUploadFiles(Array.from(event.dataTransfer.files));
-                }}
-                className={`flex min-h-36 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-6 text-center transition ${
-                  dragging ? 'border-indigo-500 bg-indigo-50' : 'border-slate-200 bg-slate-50 hover:border-indigo-300 hover:bg-indigo-50/50'
-                }`}
-              >
-                <CloudUpload className="h-8 w-8 text-indigo-600" aria-hidden="true" />
-                <span className="mt-2 text-sm font-semibold text-slate-800">Drop files here or choose documents</span>
-                <span className="mt-1 text-xs text-slate-500">PDF, DOCX, TXT, Markdown · up to 10 files · 20 MB each</span>
-                <input
-                  aria-label="Choose documents"
-                  type="file"
-                  multiple
-                  accept=".pdf,.docx,.txt,.md,.markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
-                  onChange={(event) => updateUploadFiles(Array.from(event.target.files || []))}
-                  className="sr-only"
-                />
-              </label>
-
-              {uploadFiles.length > 0 && (
-                <ul aria-label="Selected documents" className="max-h-28 space-y-1 overflow-y-auto rounded-xl border border-slate-100 p-3">
-                  {uploadFiles.map((file) => (
-                    <li key={`${file.name}:${file.size}`} className="flex justify-between gap-3 text-xs text-slate-700">
-                      <span className="truncate">{file.name}</span>
-                      <span className="shrink-0 text-slate-400">{(file.size / (1024 * 1024)).toFixed(2)} MB</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              />
 
               {renderScopeControls(uploadScope, setUploadScope, 'Upload')}
               <p className="text-[11px] leading-5 text-slate-500">

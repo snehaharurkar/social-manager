@@ -1,24 +1,27 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  BarChart3,
   CheckCircle2,
   Circle,
   GitBranch,
   Inbox,
   Loader2,
   Mail,
-  PenSquare,
-  Plus,
-  RefreshCw,
   Send,
-  Settings,
   Sparkles,
-  UserPlus,
   Users,
   X
 } from 'lucide-react';
 import { api } from '../../api';
-import type { EmailAccount, EmailAutomation, EmailCampaign, EmailContact, EmailMessage } from '../../types';
+import type {
+  EmailAccount,
+  EmailAnalyticsData,
+  EmailAutomation,
+  EmailCampaign,
+  EmailContact,
+  EmailMessage
+} from '../../types';
 import {
   type EmailSectionId,
   getAccountDisplayName,
@@ -31,7 +34,6 @@ interface EmailOverviewTabProps {
   selectedAccountId: string;
   contacts: EmailContact[];
   onNavigate: (section: EmailSectionId, action?: string) => void;
-  onOpenCompose: (draft?: any) => void;
   onRefreshWorkspace: () => void;
   onNotify: (type: 'ok' | 'err', msg: string) => void;
   guideDismissed: boolean;
@@ -46,7 +48,6 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
   selectedAccountId,
   contacts,
   onNavigate,
-  onOpenCompose,
   onRefreshWorkspace,
   onNotify,
   guideDismissed,
@@ -63,6 +64,7 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
   const [automations, setAutomations] = useState<EmailAutomation[]>([]);
   const [sequencesCount, setSequencesCount] = useState(0);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [analytics, setAnalytics] = useState<EmailAnalyticsData | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
 
   // Quick Test Email modal state for checklist step 3
@@ -74,14 +76,15 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
   const loadOverviewData = async () => {
     setLoading(true);
     try {
-      const [inboxRows, unreadRows, sentRows, campRows, autoRes, seqRows, logs] = await Promise.all([
+      const [inboxRows, unreadRows, sentRows, campRows, autoRes, seqRows, logs, analyticsRes] = await Promise.all([
         api.getEmailMessages({ folder: 'inbox', accountId: selectedAccountId, limit: '20' }).catch(() => []),
         api.getEmailMessages({ folder: 'inbox', unread: '1', accountId: selectedAccountId, limit: '80' }).catch(() => []),
         api.getEmailMessages({ folder: 'sent', accountId: selectedAccountId, limit: '80' }).catch(() => []),
         api.getEmailCampaigns().catch(() => []),
         api.getEmailAutomations().catch(() => ({ automations: [], runs: [] })),
         api.getEmailSequences().catch(() => []),
-        api.getEmailAuditLogs().catch(() => [])
+        api.getEmailAuditLogs().catch(() => []),
+        api.getEmailAnalytics(selectedAccountId, '30').catch(() => null)
       ]);
       setInboxMessages(inboxRows);
       setUnreadMessages(unreadRows);
@@ -90,6 +93,7 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
       setAutomations(autoRes.automations || []);
       setSequencesCount(seqRows.length);
       setAuditLogs(logs.slice(0, 8));
+      setAnalytics(analyticsRes);
     } finally {
       setLoading(false);
     }
@@ -117,21 +121,22 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
   const checklistSteps = [
     {
       id: 'connect',
-      title: '1. Connect an email account',
-      description: 'Link your Gmail, Outlook, or business email so you can receive and send messages.',
+      title: 'Connect an email account',
+      hint: 'Link Gmail, Outlook, or an SMTP/IMAP mailbox.',
       done: hasAccount,
-      actionLabel: hasAccount ? 'Manage Accounts' : 'Connect Account',
-      onAction: () => onNavigate('settings')
+      actionLabel: 'Connect Account',
+      onAction: () => (onOpenConnectAccount ? onOpenConnectAccount() : onNavigate('settings'))
     },
     {
       id: 'sync',
-      title: '2. Sync your inbox',
-      description: 'Pull your recent emails into the Inbox so you can read, reply, and organize.',
+      title: 'Sync your inbox',
+      hint: 'Pull recent emails into your unified inbox.',
       done: hasSyncedInbox,
       actionLabel: syncingAll ? 'Syncing...' : 'Sync Inbox',
       onAction: async () => {
         if (!hasAccount) {
-          onNavigate('settings');
+          if (onOpenConnectAccount) onOpenConnectAccount();
+          else onNavigate('settings');
           return;
         }
         setSyncingAll(true);
@@ -152,8 +157,8 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
     },
     {
       id: 'test',
-      title: '3. Send a test email',
-      description: 'Send a quick message to yourself to verify delivery works smoothly.',
+      title: 'Send a test email',
+      hint: 'Verify outbound delivery with a quick message.',
       done: hasSentTest,
       actionLabel: 'Send Test Email',
       onAction: () => {
@@ -167,16 +172,16 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
     },
     {
       id: 'contact',
-      title: '4. Add your first contact',
-      description: 'Add a customer or import a spreadsheet to build your mailing list.',
+      title: 'Add your first contact',
+      hint: 'Add a recipient or import a CSV/Excel list.',
       done: hasContact,
       actionLabel: 'Add Contact',
       onAction: () => onNavigate('contacts', 'add-contact')
     },
     {
       id: 'campaign',
-      title: '5. Create your first campaign',
-      description: 'Draft a newsletter or announcement with our step-by-step campaign builder.',
+      title: 'Create your first campaign',
+      hint: 'Draft a newsletter or announcement.',
       done: hasCampaign,
       actionLabel: 'Create Campaign',
       onAction: () => onNavigate('campaigns', 'new-campaign')
@@ -184,9 +189,25 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
   ];
 
   const completedStepsCount = checklistSteps.filter(s => s.done).length;
+  const allOnboardingCompleted = completedStepsCount === checklistSteps.length;
+  const pendingSteps = checklistSteps.filter(s => !s.done);
+
   const subscribedContactsCount = contacts.filter(c => c.consent_status === 'subscribed').length;
   const activeCampaignsCount = campaigns.filter(c => ['running', 'queued', 'scheduled'].includes(c.status)).length;
+  const completedCampaignsCount = campaigns.filter(c => c.status === 'completed' || c.status === 'sent').length;
   const activeAutomationsCount = automations.filter(a => a.is_active === 1).length;
+
+  const ov = analytics?.overview;
+  const totalSent = Number(ov?.totalSent ?? 0);
+  const delivered = Number(ov?.delivered ?? 0);
+  const opens = Number(ov?.opens ?? 0);
+  const clicks = Number(ov?.clicks ?? 0);
+  const replies = Number(ov?.replies ?? 0);
+  const failedOrBounced = Number(ov?.failed ?? 0) + Number(ov?.bounced ?? 0);
+
+  const deliveryRate = totalSent > 0 ? Math.round((delivered / totalSent) * 100) : 0;
+  const openRate = totalSent > 0 ? Math.round((opens / totalSent) * 100) : 0;
+  const clickRate = totalSent > 0 ? Math.round((clicks / totalSent) * 100) : 0;
 
   const handleSendQuickTestEmail = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -212,75 +233,56 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Guided First-Time Setup Checklist */}
-      {!guideDismissed && (
+    <div className="space-y-4">
+      {/* Compact Getting Started Checklist — automatically hidden once all 5 steps are complete */}
+      {!guideDismissed && !allOnboardingCompleted && (
         <section
           aria-label="Getting started checklist"
-          className="bg-white border border-indigo-200 rounded-2xl p-5 space-y-4 shadow-2xs"
+          className="bg-white border border-indigo-200 rounded-2xl p-4 space-y-3 shadow-2xs"
         >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold">
-                  <Sparkles className="w-3 h-3" /> Getting Started
-                </span>
-                <span className="text-xs font-semibold text-slate-500">
-                  {completedStepsCount} of {checklistSteps.length} steps completed
-                </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold">
+                <Sparkles className="w-3 h-3" /> Getting Started
+              </span>
+              <span className="text-xs font-semibold text-slate-700">
+                {completedStepsCount} of {checklistSteps.length} steps completed
+              </span>
+              <div className="w-24 h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                <div
+                  className="h-full bg-indigo-600 transition-all duration-300"
+                  style={{ width: `${(completedStepsCount / checklistSteps.length) * 100}%` }}
+                />
               </div>
-              <h2 className="text-base font-bold text-slate-900">
-                Welcome to Email Automation — follow these 5 simple steps
-              </h2>
-              <p className="text-xs text-slate-500">
-                Start by connecting an email account, then test sending and launch your first campaign at your own pace.
-              </p>
             </div>
             <button
               type="button"
               onClick={() => onToggleGuideDismissed(true)}
-              className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 flex items-center gap-1"
+              className="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1"
             >
-              <X className="w-3.5 h-3.5" /> Dismiss guide
+              <X className="w-3 h-3" /> Dismiss guide
             </button>
           </div>
 
-          <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
-            <div
-              className="h-full bg-indigo-600 transition-all duration-300"
-              style={{ width: `${(completedStepsCount / checklistSteps.length) * 100}%` }}
-            />
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-            {checklistSteps.map(step => (
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/50">
+            {pendingSteps.map(step => (
               <div
                 key={step.id}
-                className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition ${
-                  step.done ? 'bg-emerald-50/50 border-emerald-200' : 'bg-slate-50/60 border-slate-200'
-                }`}
+                className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
               >
-                <div className="space-y-1.5">
-                  <div className="flex items-start gap-2">
-                    {step.done ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                    ) : (
-                      <Circle className="w-4 h-4 text-slate-300 shrink-0 mt-0.5" />
-                    )}
-                    <div className="text-xs font-bold text-slate-900 leading-snug">{step.title}</div>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Circle className="w-4 h-4 text-slate-300 shrink-0" />
+                  <div className="min-w-0">
+                    <span className="text-xs font-semibold text-slate-900">{step.title}</span>
+                    <span className="text-[11px] text-slate-500 ml-2 hidden sm:inline">{step.hint}</span>
                   </div>
-                  <p className="text-[11px] text-slate-500 leading-relaxed pl-6">{step.description}</p>
                 </div>
                 <button
                   type="button"
                   onClick={step.onAction}
-                  className={`w-full py-1.5 px-2.5 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
-                    step.done
-                      ? 'bg-white border border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                      : 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                  }`}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition"
                 >
-                  <span>{step.done ? 'Done · View' : step.actionLabel}</span>
+                  <span>{step.actionLabel}</span>
                   <ArrowRight className="w-3 h-3" />
                 </button>
               </div>
@@ -289,107 +291,38 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
         </section>
       )}
 
-      {/* Quick Actions Bar */}
-      <section aria-label="Quick actions" className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold text-slate-900">Quick Actions</h2>
-          <span className="text-xs text-slate-500">Common tasks you can start right away</span>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          <button
-            type="button"
-            onClick={() => onOpenCompose(null)}
-            className="p-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-left transition flex flex-col justify-between gap-2 shadow-2xs"
-          >
-            <PenSquare className="w-5 h-5 text-indigo-100" />
-            <div>
-              <div className="text-xs font-bold">Compose Email</div>
-              <div className="text-[11px] text-indigo-100">Write &amp; send a message</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigate('contacts', 'add-contact')}
-            className="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-indigo-300 hover:bg-slate-50 text-left transition flex flex-col justify-between gap-2"
-          >
-            <UserPlus className="w-5 h-5 text-indigo-600" />
-            <div>
-              <div className="text-xs font-bold text-slate-900">Add Contact</div>
-              <div className="text-[11px] text-slate-500">Save or import people</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigate('campaigns', 'new-campaign')}
-            className="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-indigo-300 hover:bg-slate-50 text-left transition flex flex-col justify-between gap-2"
-          >
-            <Send className="w-5 h-5 text-sky-600" />
-            <div>
-              <div className="text-xs font-bold text-slate-900">Create Campaign</div>
-              <div className="text-[11px] text-slate-500">Send to a contact list</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigate('automations', 'new-automation')}
-            className="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-indigo-300 hover:bg-slate-50 text-left transition flex flex-col justify-between gap-2"
-          >
-            <GitBranch className="w-5 h-5 text-emerald-600" />
-            <div>
-              <div className="text-xs font-bold text-slate-900">Create Automation</div>
-              <div className="text-[11px] text-slate-500">Auto-reply &amp; follow up</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => (onOpenConnectAccount ? onOpenConnectAccount() : onNavigate('settings'))}
-            className="p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-indigo-300 hover:bg-slate-50 text-left transition flex flex-col justify-between gap-2 col-span-2 sm:col-span-1"
-          >
-            <Settings className="w-5 h-5 text-slate-700" />
-            <div>
-              <div className="text-xs font-bold text-slate-900">Connect Email Account</div>
-              <div className="text-[11px] text-slate-500">Gmail, Outlook or SMTP</div>
-            </div>
-          </button>
-        </div>
-      </section>
-
       {/* Key Summary Metrics */}
-      <section aria-label="Email summary metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <section aria-label="Email summary metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         <button
           type="button"
           onClick={() => onNavigate('inbox')}
-          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-2"
+          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-1.5"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-500">Inbox &amp; Unread</span>
             <Inbox className="w-4 h-4 text-indigo-600" />
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-900">{unreadMessages.length}</span>
+            <span className="text-2xl font-bold text-slate-900">{loading ? '—' : unreadMessages.length}</span>
             <span className="text-xs text-slate-500">unread</span>
           </div>
           <div className="text-[11px] text-slate-500">
-            {inboxMessages.length} recent inbox email{inboxMessages.length === 1 ? '' : 's'}
+            {inboxMessages.length} recent inbox message{inboxMessages.length === 1 ? '' : 's'}
           </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('contacts')}
-          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-2"
+          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-1.5"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500">Contacts</span>
+            <span className="text-xs font-semibold text-slate-500">Total Contacts</span>
             <Users className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-bold text-slate-900">{contacts.length}</span>
-            <span className="text-xs text-slate-500">total</span>
+            <span className="text-xs text-slate-500">contacts</span>
           </div>
           <div className="text-[11px] text-slate-500">
             {subscribedContactsCount} subscribed to emails
@@ -399,33 +332,33 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
         <button
           type="button"
           onClick={() => onNavigate('campaigns')}
-          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-2"
+          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-1.5"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500">Campaigns</span>
+            <span className="text-xs font-semibold text-slate-500">Campaign Performance</span>
             <Send className="w-4 h-4 text-sky-600" />
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-900">{campaigns.length}</span>
-            <span className="text-xs text-slate-500">total</span>
+            <span className="text-2xl font-bold text-slate-900">{loading ? '—' : campaigns.length}</span>
+            <span className="text-xs text-slate-500">campaigns</span>
           </div>
           <div className="text-[11px] text-slate-500">
-            {activeCampaignsCount} active or scheduled
+            {activeCampaignsCount} active · {completedCampaignsCount} completed · {openRate}% open rate
           </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('automations')}
-          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-2"
+          className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 text-left transition space-y-1.5"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500">Automations</span>
+            <span className="text-xs font-semibold text-slate-500">Active Automations</span>
             <GitBranch className="w-4 h-4 text-amber-600" />
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-900">{activeAutomationsCount}</span>
-            <span className="text-xs text-slate-500">active workflows</span>
+            <span className="text-2xl font-bold text-slate-900">{loading ? '—' : activeAutomationsCount}</span>
+            <span className="text-xs text-slate-500">active</span>
           </div>
           <div className="text-[11px] text-slate-500">
             {automations.length} workflow{automations.length === 1 ? '' : 's'} · {sequencesCount} sequence{sequencesCount === 1 ? '' : 's'}
@@ -433,47 +366,83 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
         </button>
       </section>
 
-      {/* Connected Accounts + Inbox Summary & Recent Activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      {/* Important Performance Metrics (Real 30-Day Database Counts) */}
+      <section aria-label="Performance metrics" className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-indigo-600" />
+            <h2 className="text-sm font-bold text-slate-900">Performance Metrics (Last 30 Days)</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
+          >
+            View Reports →
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="rounded-xl bg-slate-50/80 border border-slate-200/80 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500">Emails Sent</div>
+            <div className="text-lg font-bold text-slate-900 mt-0.5">{loading ? '—' : totalSent}</div>
+            <div className="text-[11px] text-slate-500">{delivered} delivered</div>
+          </div>
+
+          <div className="rounded-xl bg-slate-50/80 border border-slate-200/80 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500">Delivery Rate</div>
+            <div className="text-lg font-bold text-slate-900 mt-0.5">{loading ? '—' : `${deliveryRate}%`}</div>
+            <div className="text-[11px] text-slate-500">{failedOrBounced} failed or bounced</div>
+          </div>
+
+          <div className="rounded-xl bg-slate-50/80 border border-slate-200/80 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500">Open Rate</div>
+            <div className="text-lg font-bold text-slate-900 mt-0.5">{loading ? '—' : `${openRate}%`}</div>
+            <div className="text-[11px] text-slate-500">{opens} unique open{opens === 1 ? '' : 's'}</div>
+          </div>
+
+          <div className="rounded-xl bg-slate-50/80 border border-slate-200/80 px-3.5 py-2.5">
+            <div className="text-[11px] font-semibold text-slate-500">Click &amp; Reply Rate</div>
+            <div className="text-lg font-bold text-slate-900 mt-0.5">{loading ? '—' : `${clickRate}%`}</div>
+            <div className="text-[11px] text-slate-500">{clicks} click{clicks === 1 ? '' : 's'} · {replies} repl{replies === 1 ? 'y' : 'ies'}</div>
+          </div>
+        </div>
+      </section>
+
+      {/* Connected Accounts + Recent Email Activity */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Connected Accounts */}
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-bold text-slate-900">Connected Email Accounts</h3>
-              <p className="text-xs text-slate-500">Mailboxes ready to send and receive</p>
+              <p className="text-[11px] text-slate-500">Mailboxes configured for sending and syncing</p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('settings')}
-              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 flex items-center gap-1"
+              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
             >
-              <Plus className="w-3.5 h-3.5" /> Add Account
+              Manage →
             </button>
           </div>
 
           {accounts.length === 0 ? (
-            <div className="p-6 border border-dashed border-slate-200 rounded-xl text-center space-y-2.5">
-              <Mail className="w-7 h-7 text-slate-300 mx-auto" />
+            <div className="p-5 border border-dashed border-slate-200 rounded-xl text-center space-y-1.5">
+              <Mail className="w-6 h-6 text-slate-300 mx-auto" />
               <div className="text-xs font-semibold text-slate-700">No email accounts connected yet</div>
               <p className="text-[11px] text-slate-500">
-                Connect Gmail, Outlook, or a custom business email to unlock your inbox and campaigns.
+                Use <strong>Connect Email Account</strong> in the navigation bar above to add Gmail, Outlook, or SMTP/IMAP.
               </p>
-              <button
-                type="button"
-                onClick={() => onNavigate('settings')}
-                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                Connect Email Account <ArrowRight className="w-3.5 h-3.5" />
-              </button>
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="space-y-2">
               {accounts.map(acct => {
                 const statusInfo = getAccountStatusInfo(acct.status);
                 return (
                   <div
                     key={acct.id}
-                    className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3"
+                    className="p-2.5 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -491,7 +460,7 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
                         {acct.email_address} · {getProviderDisplayName(acct.provider)}
                       </div>
                     </div>
-                    <div className="text-right shrink-0 space-y-1">
+                    <div className="text-right shrink-0 space-y-0.5">
                       <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusInfo.badgeClass}`}>
                         {statusInfo.label}
                       </span>
@@ -506,38 +475,29 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
           )}
         </div>
 
-        {/* Recent Inbox & Activity */}
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+        {/* Recent Email Activity */}
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Recent Inbox &amp; Activity</h3>
-              <p className="text-xs text-slate-500">Latest emails and system events</p>
+              <h3 className="text-sm font-bold text-slate-900">Recent Email Activity</h3>
+              <p className="text-[11px] text-slate-500">Latest inbox emails and account activity</p>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={loadOverviewData}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 flex items-center gap-1"
-              >
-                <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} /> Refresh
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('inbox')}
-                className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
-              >
-                Open Inbox →
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('inbox')}
+              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
+            >
+              Open Inbox →
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             {/* Latest Inbox Messages */}
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Latest Emails</div>
               {inboxMessages.length === 0 ? (
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-500 text-center">
-                  No inbox messages yet. Sync your mailbox to see incoming emails here.
+                  No inbox messages yet.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
@@ -564,11 +524,11 @@ export const EmailOverviewTab: React.FC<EmailOverviewTabProps> = ({
             </div>
 
             {/* Recent Activity */}
-            <div className="space-y-2">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Recent Activity</div>
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Activity Log</div>
               {auditLogs.length === 0 ? (
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-500 text-center">
-                  Activity will appear here as you connect accounts, import contacts, or send campaigns.
+                  No recent email activity recorded yet.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
