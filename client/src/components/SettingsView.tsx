@@ -14,7 +14,7 @@ import {
   RefreshCw,
   AlertCircle
 } from 'lucide-react';
-import { api, getApiBase } from '../api';
+import { api, checkBackendHealth, getApiBase } from '../api';
 import type { BrandKnowledgeItem, BrandVoiceSettings } from '../types';
 import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
 import type { IntegrationGuideId } from '../data/integrationGuides';
@@ -143,13 +143,17 @@ export const SettingsView: React.FC = () => {
     try {
       const urlToTest = customBackendUrl.trim() || 'http://localhost:5000';
       const cleanUrl = urlToTest.replace(/\/+$/, '');
-      const res = await fetch(`${cleanUrl}/api/settings/stats`);
-      if (res.ok) {
+      const apiBase = customBackendUrl.trim() ? `${cleanUrl}/api` : getApiBase();
+      const health = await checkBackendHealth(apiBase);
+      if (health === 'connected') {
         setBackendStatus('connected');
-        setBackendStatusMsg(`Connected successfully! Server is healthy at ${cleanUrl}`);
+        setBackendStatusMsg(`Backend Connected at ${cleanUrl}`);
+      } else if (health === 'degraded') {
+        setBackendStatus('error');
+        setBackendStatusMsg(`Backend is reachable, but its health check is degraded at ${cleanUrl}`);
       } else {
         setBackendStatus('error');
-        setBackendStatusMsg(`Server responded with HTTP ${res.status}`);
+        setBackendStatusMsg(`Backend health check failed at ${cleanUrl}`);
       }
     } catch (err: any) {
       setBackendStatus('error');
@@ -237,7 +241,7 @@ export const SettingsView: React.FC = () => {
         </div>
 
         {/* Tab Switcher */}
-        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl self-start sm:self-auto">
           <button
             type="button"
             onClick={() => setActiveTab('keys')}

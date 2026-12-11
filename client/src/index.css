@@ -8,3 +8,21 @@
     -webkit-font-smoothing: antialiased;
   }
 }
+
+.sm-subtle-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.sm-subtle-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sm-subtle-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+.sm-subtle-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.5);
+}

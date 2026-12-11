@@ -1,8 +1,29 @@
 const express = require('express');
 const router = express.Router();
-const { db, logActivity } = require('../db');
+const { query, queryOne, execute, logActivity } = require('../db');
 
-// Helper to normalize lead from any platform into Unified Lead format
+function mapToPipelineStage(status) {
+  if (!status) return 'new';
+  const s = status.toLowerCase();
+  if (['interested', 'qualified'].includes(s)) return 'interested';
+  if (['needs_follow_up', 'contacted', 'engaged'].includes(s)) return 'contacted';
+  if (['customer', 'converted', 'closed'].includes(s)) return 'converted';
+  if (['not_interested', 'busy', 'no_answer', 'cancelled'].includes(s)) return 'lost';
+  return 'new';
+}
+
+function calculateLeadScore(data) {
+  let score = 20;
+  const s = (data.status || '').toLowerCase();
+  if (['interested', 'qualified'].includes(s)) score += 45;
+  if (['contacted', 'engaged', 'needs_follow_up'].includes(s)) score += 25;
+  if (['customer', 'converted'].includes(s)) score += 60;
+  if (['not_interested'].includes(s)) score -= 15;
+  if (data.interest && data.interest.toLowerCase().includes('guitar')) score += 15;
+  if (data.tags && data.tags.toLowerCase().includes('pricing')) score += 20;
+  return Math.min(Math.max(score, 5), 100);
+}
+
 function normalizeCallingLead(row) {
   const isManual = (row.campaign_title || '').includes('Manual') || (row.notes || '').toLowerCase().includes('manual');
   return {
@@ -16,7 +37,7 @@ function normalizeCallingLead(row) {
     source: isManual ? 'Manual entry' : (row.campaign_title || 'AI Calling'),
     stage: mapToPipelineStage(row.call_status),
     status: row.call_status,
-    interest: row.interest || 'Music Lessons',
+    interest: row.interest || 'Inquiry',
     tags: row.interest ? [row.interest, isManual ? 'manual' : 'calling'] : [isManual ? 'manual' : 'calling'],
     notes: row.notes || row.call_transcript || '',
     score: calculateLeadScore({ status: row.call_status, interest: row.interest, transcript: row.call_transcript }),
@@ -28,9 +49,7 @@ function normalizeCallingLead(row) {
 
 function normalizeWhatsAppLead(row) {
   const baseTags = row.tags ? row.tags.split(',').map(t => t.trim()).filter(Boolean) : ['whatsapp'];
-  if (row.lead_quality && !baseTags.includes(row.lead_quality)) {
-    baseTags.push(row.lead_quality);
-  }
+  if (row.lead_quality && !baseTags.includes(row.lead_quality)) baseTags.push(row.lead_quality);
   return {
     id: `wa_${row.id}`,
     original_id: row.id,
@@ -77,7 +96,7 @@ function normalizeInstagramLead(row) {
     score: calculateLeadScore({ status: row.status, tags: row.tags }),
     follow_up_date: null,
     created_at: row.created_at,
-    updated_at: row.created_at
+    updated_at: row.updated_at || row.created_at
   };
 }
 
@@ -87,7 +106,7 @@ function normalizeTelegramLead(row) {
     id: `tg_${row.id}`,
     original_id: row.id,
     platform: 'telegram',
-    name: name,
+    name,
     identifier: row.username ? `@${row.username}` : row.chat_id,
     contact_details: row.username ? `@${row.username}` : row.chat_id,
     email: null,
@@ -104,91 +123,116 @@ function normalizeTelegramLead(row) {
   };
 }
 
-function mapToPipelineStage(status) {
-  if (!status) return 'new';
-  const s = status.toLowerCase();
-  if (['interested', 'qualified'].includes(s)) return 'interested';
-  if (['needs_follow_up', 'contacted', 'engaged'].includes(s)) return 'contacted';
-  if (['customer', 'converted', 'closed'].includes(s)) return 'converted';
-  if (['not_interested', 'busy', 'no_answer', 'cancelled'].includes(s)) return 'lost';
-  return 'new';
-}
-
-function calculateLeadScore(data) {
-  let score = 20; // Base score
-  const s = (data.status || '').toLowerCase();
-  if (['interested', 'qualified'].includes(s)) score += 45;
-  if (['contacted', 'engaged', 'needs_follow_up'].includes(s)) score += 25;
-  if (['customer', 'converted'].includes(s)) score += 60;
-  if (['not_interested'].includes(s)) score -= 15;
-
-  if (data.interest && data.interest.toLowerCase().includes('guitar')) score += 15;
-  if (data.tags && data.tags.toLowerCase().includes('pricing')) score += 20;
-  return Math.min(Math.max(score, 5), 100);
-}
-
-// 1. GET /api/crm/leads - Unified CRM list across all platforms with clear source identification
-router.get('/leads', (req, res) => {
+router.get('/leads', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { platform = 'all', stage = 'all', search = '', limit = 500 } = req.query;
+    const lim = Math.min(2000, Math.max(1, Number(limit) || 500));
     let unifiedLeads = [];
 
-    // Fetch Calling & Manual Leads
     if (platform === 'all' || platform === 'calling' || platform === 'manual') {
-      const callingQuery = `
-        SELECT l.*, c.title as campaign_title 
-        FROM calling_leads l
-        LEFT JOIN calling_campaigns c ON l.campaign_id = c.id
-        ORDER BY l.id DESC LIMIT ?
-      `;
-      const callingRows = db.prepare(callingQuery).all(Number(limit));
+      const callingRows = await query(
+        `SELECT l.*, c.title AS campaign_title
+         FROM calling_leads l
+         LEFT JOIN calling_campaigns c ON l.campaign_id = c.id AND c.workspace_id = l.workspace_id
+         WHERE l.workspace_id = $1
+         ORDER BY l.id DESC LIMIT $2`,
+        [wsId, lim]
+      );
       const normalizedCalling = callingRows.map(normalizeCallingLead);
-      if (platform === 'manual') {
-        unifiedLeads.push(...normalizedCalling.filter(l => l.platform === 'manual'));
-      } else if (platform === 'calling') {
-        unifiedLeads.push(...normalizedCalling.filter(l => l.platform === 'calling'));
-      } else {
-        unifiedLeads.push(...normalizedCalling);
-      }
+      if (platform === 'manual') unifiedLeads.push(...normalizedCalling.filter(l => l.platform === 'manual'));
+      else if (platform === 'calling') unifiedLeads.push(...normalizedCalling.filter(l => l.platform === 'calling'));
+      else unifiedLeads.push(...normalizedCalling);
     }
 
-    // Fetch WhatsApp Leads
     if (platform === 'all' || platform === 'whatsapp') {
-      const waRows = db.prepare('SELECT * FROM whatsapp_contacts ORDER BY id DESC LIMIT ?').all(Number(limit));
+      const waRows = await query('SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 ORDER BY id DESC LIMIT $2', [wsId, lim]);
       unifiedLeads.push(...waRows.map(normalizeWhatsAppLead));
     }
 
-    // Fetch Instagram Leads
     if (platform === 'all' || platform === 'instagram') {
-      const igRows = db.prepare('SELECT * FROM instagram_leads ORDER BY id DESC LIMIT ?').all(Number(limit));
+      const igRows = await query('SELECT * FROM instagram_leads WHERE workspace_id = $1 ORDER BY id DESC LIMIT $2', [wsId, lim]);
       unifiedLeads.push(...igRows.map(normalizeInstagramLead));
     }
 
-    // Fetch Telegram Leads
     if (platform === 'all' || platform === 'telegram') {
-      const tgRows = db.prepare('SELECT * FROM telegram_leads ORDER BY id DESC LIMIT ?').all(Number(limit));
+      const tgRows = await query('SELECT * FROM telegram_leads WHERE workspace_id = $1 ORDER BY id DESC LIMIT $2', [wsId, lim]);
       unifiedLeads.push(...tgRows.map(normalizeTelegramLead));
     }
 
-    // Fetch YouTube Leads (Inquiries from YouTube comments)
-    if (platform === 'all' || platform === 'youtube') {
-      const ytComments = db.prepare(`
-        SELECT * FROM comments 
-        WHERE platform = 'youtube' AND (
-          text LIKE '%phone%' OR 
-          text LIKE '%call%' OR 
-          text LIKE '%class%' OR 
-          text LIKE '%lesson%' OR 
-          text LIKE '%fees%' OR 
-          text LIKE '%price%' OR 
-          text LIKE '%whatsapp%' OR 
-          text LIKE '%contact%' OR 
-          text LIKE '%learn%'
-        )
-        ORDER BY id DESC LIMIT ?
-      `).all(Number(limit));
+    if (platform === 'all' || platform === 'facebook') {
+      const fbLinks = await query(
+        `SELECT cll.*, cc.participant_name, cc.participant_username, sc.comment_text, sc.author_name, sc.platform_comment_id
+         FROM comment_lead_links cll
+         LEFT JOIN comment_conversations cc ON cc.id = cll.conversation_id AND cc.workspace_id = cll.workspace_id
+         LEFT JOIN social_comments sc ON sc.id = cll.last_comment_id AND sc.workspace_id = cll.workspace_id
+         WHERE cll.workspace_id = $1 AND cll.platform = 'facebook'
+         ORDER BY cll.updated_at DESC LIMIT $2`,
+        [wsId, lim]
+      ).catch(() => []);
+      unifiedLeads.push(...fbLinks.map(l => ({
+        id: `fb_cl_${l.id}`,
+        original_id: l.id,
+        platform: 'facebook',
+        name: l.participant_name || l.author_name || 'Facebook Commenter',
+        identifier: l.participant_username ? `@${l.participant_username}` : (l.participant_name || l.participant_key),
+        contact_details: l.participant_username ? `@${l.participant_username}` : 'Facebook Page Comment',
+        email: null,
+        source: 'Facebook Comment',
+        stage: mapToPipelineStage(l.qualification_status),
+        status: l.qualification_status,
+        interest: l.intent || 'Facebook Comment Inquiry',
+        tags: ['facebook', 'comment', 'ai-qualified'],
+        notes: l.follow_up_notes || l.comment_text || '',
+        score: l.lead_score || 65,
+        follow_up_date: null,
+        created_at: l.created_at,
+        updated_at: l.updated_at
+      })));
+    }
 
-      unifiedLeads.push(...ytComments.map(c => ({
+    if (platform === 'all' || platform === 'youtube') {
+      const ytLinks = await query(
+        `SELECT cll.*, cc.participant_name, cc.participant_username, sc.comment_text, sc.author_name, sc.platform_comment_id
+         FROM comment_lead_links cll
+         LEFT JOIN comment_conversations cc ON cc.id = cll.conversation_id AND cc.workspace_id = cll.workspace_id
+         LEFT JOIN social_comments sc ON sc.id = cll.last_comment_id AND sc.workspace_id = cll.workspace_id
+         WHERE cll.workspace_id = $1 AND cll.platform = 'youtube'
+         ORDER BY cll.updated_at DESC LIMIT $2`,
+        [wsId, lim]
+      ).catch(() => []);
+      const linkedPlatformIds = new Set(ytLinks.map(l => l.platform_comment_id).filter(Boolean));
+
+      unifiedLeads.push(...ytLinks.map(l => ({
+        id: `yt_cl_${l.id}`,
+        original_id: l.id,
+        platform: 'youtube',
+        name: l.participant_name || l.author_name || 'YouTube Inquirer',
+        identifier: l.participant_username ? `@${l.participant_username}` : (l.participant_name || l.participant_key),
+        contact_details: l.participant_username ? `@${l.participant_username}` : 'YouTube Commenter',
+        email: null,
+        source: 'YouTube Comment',
+        stage: mapToPipelineStage(l.qualification_status),
+        status: l.qualification_status,
+        interest: l.intent || 'YouTube Comment Inquiry',
+        tags: ['youtube', 'comment', 'ai-qualified'],
+        notes: l.follow_up_notes || l.comment_text || '',
+        score: l.lead_score || 65,
+        follow_up_date: null,
+        created_at: l.created_at,
+        updated_at: l.updated_at
+      })));
+
+      const ytComments = await query(
+        `SELECT * FROM comments
+         WHERE workspace_id = $1 AND platform = 'youtube' AND (
+           text ILIKE '%phone%' OR text ILIKE '%call%' OR text ILIKE '%class%' OR text ILIKE '%lesson%' OR
+           text ILIKE '%fees%' OR text ILIKE '%price%' OR text ILIKE '%whatsapp%' OR text ILIKE '%contact%' OR text ILIKE '%learn%'
+         )
+         ORDER BY created_at DESC LIMIT $2`,
+        [wsId, lim]
+      );
+      unifiedLeads.push(...ytComments.filter(c => !linkedPlatformIds.has(c.id)).map(c => ({
         id: `yt_${c.id}`,
         original_id: c.id,
         platform: 'youtube',
@@ -209,18 +253,11 @@ router.get('/leads', (req, res) => {
       })));
     }
 
-    // Sort by latest created_at
     unifiedLeads.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
-    // Filter by Pipeline Stage
-    if (stage !== 'all') {
-      unifiedLeads = unifiedLeads.filter(l => l.stage === stage);
-    }
-
-    // Filter by Search Query (name, phone/identifier, notes, or source)
+    if (stage !== 'all') unifiedLeads = unifiedLeads.filter(l => l.stage === stage);
     if (search && search.trim()) {
       const q = search.trim().toLowerCase();
-      unifiedLeads = unifiedLeads.filter(l => 
+      unifiedLeads = unifiedLeads.filter(l =>
         (l.name && l.name.toLowerCase().includes(q)) ||
         (l.identifier && l.identifier.toLowerCase().includes(q)) ||
         (l.source && l.source.toLowerCase().includes(q)) ||
@@ -229,70 +266,55 @@ router.get('/leads', (req, res) => {
       );
     }
 
-    res.json({
-      success: true,
-      total: unifiedLeads.length,
-      leads: unifiedLeads
-    });
+    res.json({ success: true, total: unifiedLeads.length, leads: unifiedLeads });
   } catch (err) {
-    console.error('Error fetching unified CRM leads:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 2. GET /api/crm/stats - Aggregate CRM statistics & Pipeline Breakdown
-router.get('/stats', (req, res) => {
+router.get('/stats', async (req, res) => {
   try {
-    const callingCount = db.prepare("SELECT COUNT(*) as c FROM calling_leads WHERE campaign_id != (SELECT id FROM calling_campaigns WHERE title LIKE '%Manual%' LIMIT 1) OR campaign_id IS NULL").get()?.c || 0;
-    const manualCount = db.prepare("SELECT COUNT(*) as c FROM calling_leads WHERE campaign_id = (SELECT id FROM calling_campaigns WHERE title LIKE '%Manual%' LIMIT 1) OR notes LIKE '%manual%'").get()?.c || 0;
-    const waCount = db.prepare('SELECT COUNT(*) as c FROM whatsapp_contacts').get()?.c || 0;
-    const igCount = db.prepare('SELECT COUNT(*) as c FROM instagram_leads').get()?.c || 0;
-    const tgCount = db.prepare('SELECT COUNT(*) as c FROM telegram_leads').get()?.c || 0;
-    const ytCount = db.prepare(`
-      SELECT COUNT(*) as c FROM comments 
-      WHERE platform = 'youtube' AND (
-        text LIKE '%phone%' OR 
-        text LIKE '%call%' OR 
-        text LIKE '%class%' OR 
-        text LIKE '%lesson%' OR 
-        text LIKE '%fees%' OR 
-        text LIKE '%whatsapp%' OR 
-        text LIKE '%contact%'
-      )
-    `).get()?.c || 0;
+    const wsId = req.user.workspaceId;
+    const manualCamp = await queryOne("SELECT id FROM calling_campaigns WHERE workspace_id = $1 AND title ILIKE '%Manual%' LIMIT 1", [wsId]);
+    let manualCount = 0;
+    let callingCount = 0;
+
+    if (manualCamp) {
+      manualCount = (await queryOne("SELECT COUNT(*)::int AS c FROM calling_leads WHERE workspace_id = $1 AND (campaign_id = $2 OR notes ILIKE '%manual%')", [wsId, manualCamp.id]))?.c || 0;
+      callingCount = (await queryOne("SELECT COUNT(*)::int AS c FROM calling_leads WHERE workspace_id = $1 AND (campaign_id IS DISTINCT FROM $2 AND (notes IS NULL OR notes NOT ILIKE '%manual%'))", [wsId, manualCamp.id]))?.c || 0;
+    } else {
+      manualCount = (await queryOne("SELECT COUNT(*)::int AS c FROM calling_leads WHERE workspace_id = $1 AND notes ILIKE '%manual%'", [wsId]))?.c || 0;
+      callingCount = (await queryOne("SELECT COUNT(*)::int AS c FROM calling_leads WHERE workspace_id = $1 AND (notes IS NULL OR notes NOT ILIKE '%manual%')", [wsId]))?.c || 0;
+    }
+
+    const waCount = (await queryOne('SELECT COUNT(*)::int AS c FROM whatsapp_contacts WHERE workspace_id = $1', [wsId]))?.c || 0;
+    const igCount = (await queryOne('SELECT COUNT(*)::int AS c FROM instagram_leads WHERE workspace_id = $1', [wsId]))?.c || 0;
+    const tgCount = (await queryOne('SELECT COUNT(*)::int AS c FROM telegram_leads WHERE workspace_id = $1', [wsId]))?.c || 0;
+    const ytCount = (await queryOne(
+      `SELECT COUNT(*)::int AS c FROM comments
+       WHERE workspace_id = $1 AND platform = 'youtube' AND (
+         text ILIKE '%phone%' OR text ILIKE '%call%' OR text ILIKE '%class%' OR text ILIKE '%lesson%' OR
+         text ILIKE '%fees%' OR text ILIKE '%whatsapp%' OR text ILIKE '%contact%'
+       )`,
+      [wsId]
+    ))?.c || 0;
 
     const totalLeads = callingCount + manualCount + waCount + igCount + tgCount + ytCount;
+    const stages = { new: 0, contacted: 0, interested: 0, qualified: 0, converted: 0, lost: 0 };
 
-    // Stage counts across all leads
-    const stages = {
-      new: 0,
-      contacted: 0,
-      interested: 0,
-      qualified: 0,
-      converted: 0,
-      lost: 0
-    };
-
-    const callStatusRows = db.prepare('SELECT call_status, COUNT(*) as cnt FROM calling_leads GROUP BY call_status').all();
-    for (const row of callStatusRows) {
+    for (const row of await query('SELECT call_status, COUNT(*)::int AS cnt FROM calling_leads WHERE workspace_id = $1 GROUP BY call_status', [wsId])) {
       const stage = mapToPipelineStage(row.call_status);
       stages[stage] = (stages[stage] || 0) + row.cnt;
     }
-
-    const waStatusRows = db.prepare('SELECT status, COUNT(*) as cnt FROM whatsapp_contacts GROUP BY status').all();
-    for (const row of waStatusRows) {
+    for (const row of await query('SELECT status, COUNT(*)::int AS cnt FROM whatsapp_contacts WHERE workspace_id = $1 GROUP BY status', [wsId])) {
       const stage = mapToPipelineStage(row.status);
       stages[stage] = (stages[stage] || 0) + row.cnt;
     }
-
-    const igStatusRows = db.prepare('SELECT status, COUNT(*) as cnt FROM instagram_leads GROUP BY status').all();
-    for (const row of igStatusRows) {
+    for (const row of await query('SELECT status, COUNT(*)::int AS cnt FROM instagram_leads WHERE workspace_id = $1 GROUP BY status', [wsId])) {
       const stage = mapToPipelineStage(row.status);
       stages[stage] = (stages[stage] || 0) + row.cnt;
     }
-
-    const tgStatusRows = db.prepare('SELECT status, COUNT(*) as cnt FROM telegram_leads GROUP BY status').all();
-    for (const row of tgStatusRows) {
+    for (const row of await query('SELECT status, COUNT(*)::int AS cnt FROM telegram_leads WHERE workspace_id = $1 GROUP BY status', [wsId])) {
       const stage = mapToPipelineStage(row.status);
       stages[stage] = (stages[stage] || 0) + row.cnt;
     }
@@ -300,110 +322,79 @@ router.get('/stats', (req, res) => {
     res.json({
       success: true,
       totalLeads,
-      byPlatform: {
-        all: totalLeads,
-        calling: callingCount,
-        instagram: igCount,
-        whatsapp: waCount,
-        telegram: tgCount,
-        youtube: ytCount,
-        manual: manualCount,
-        website: 0
-      },
+      byPlatform: { all: totalLeads, calling: callingCount, instagram: igCount, whatsapp: waCount, telegram: tgCount, youtube: ytCount, manual: manualCount, website: 0 },
       byStage: stages
     });
   } catch (err) {
-    console.error('Error fetching CRM stats:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3. PUT /api/crm/leads/:platform/:id - Update lead stage, notes, tags
-router.put('/leads/:platform/:id', (req, res) => {
+router.put('/leads/:platform/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { platform, id } = req.params;
     const { stage, status, notes, tags, follow_up_date } = req.body;
-    const rawId = id.replace(/^(wa_|ig_|tg_)/, '');
+    const rawId = Number(id.replace(/^(wa_|ig_|tg_)/, ''));
 
     if (platform === 'calling') {
       const newStatus = status || (stage === 'interested' ? 'interested' : stage === 'contacted' ? 'needs_follow_up' : stage === 'converted' ? 'completed' : 'pending');
-      db.prepare(`
-        UPDATE calling_leads 
-        SET call_status = COALESCE(?, call_status),
-            notes = COALESCE(?, notes),
-            follow_up_date = COALESCE(?, follow_up_date),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(newStatus, notes, follow_up_date, Number(rawId));
+      await execute(
+        `UPDATE calling_leads SET call_status = COALESCE($1, call_status), notes = COALESCE($2, notes), follow_up_date = COALESCE($3, follow_up_date), updated_at = NOW() WHERE id = $4 AND workspace_id = $5`,
+        [newStatus, notes ?? null, follow_up_date ?? null, rawId, wsId]
+      );
     } else if (platform === 'whatsapp') {
       const newStatus = status || (stage === 'interested' ? 'engaged' : stage === 'contacted' ? 'contacted' : stage === 'converted' ? 'closed' : 'new');
-      db.prepare(`
-        UPDATE whatsapp_contacts
-        SET status = COALESCE(?, status),
-            notes = COALESCE(?, notes),
-            tags = COALESCE(?, tags),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(newStatus, notes, tags, Number(rawId));
+      await execute(
+        `UPDATE whatsapp_contacts SET status = COALESCE($1, status), notes = COALESCE($2, notes), tags = COALESCE($3, tags), updated_at = NOW() WHERE id = $4 AND workspace_id = $5`,
+        [newStatus, notes ?? null, tags ?? null, rawId, wsId]
+      );
     } else if (platform === 'instagram') {
       const newStatus = status || (stage === 'interested' ? 'qualified' : stage === 'contacted' ? 'contacted' : stage === 'converted' ? 'customer' : 'new');
-      db.prepare(`
-        UPDATE instagram_leads
-        SET status = COALESCE(?, status),
-            notes = COALESCE(?, notes),
-            tags = COALESCE(?, tags)
-        WHERE id = ?
-      `).run(newStatus, notes, tags, Number(rawId));
+      await execute(
+        `UPDATE instagram_leads SET status = COALESCE($1, status), notes = COALESCE($2, notes), tags = COALESCE($3, tags), updated_at = NOW() WHERE id = $4 AND workspace_id = $5`,
+        [newStatus, notes ?? null, tags ?? null, rawId, wsId]
+      );
     } else if (platform === 'telegram') {
       const newStatus = status || (stage === 'interested' ? 'qualified' : stage === 'contacted' ? 'contacted' : stage === 'converted' ? 'customer' : 'new');
-      db.prepare(`
-        UPDATE telegram_leads
-        SET status = COALESCE(?, status),
-            notes = COALESCE(?, notes),
-            tags = COALESCE(?, tags),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(newStatus, notes, tags, Number(rawId));
+      await execute(
+        `UPDATE telegram_leads SET status = COALESCE($1, status), notes = COALESCE($2, notes), tags = COALESCE($3, tags), updated_at = NOW() WHERE id = $4 AND workspace_id = $5`,
+        [newStatus, notes ?? null, tags ?? null, rawId, wsId]
+      );
     }
 
-    logActivity('crm', 'lead_updated', 'success', `Updated lead ${id} on platform ${platform}`);
+    await logActivity('crm', 'lead_updated', 'success', `Updated lead ${id} on platform ${platform}`, wsId);
     res.json({ success: true, message: 'Lead updated successfully' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 4. DELETE /api/crm/leads/:platform/:id - Delete lead
-router.delete('/leads/:platform/:id', (req, res) => {
+router.delete('/leads/:platform/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { platform, id } = req.params;
-    const rawId = id.replace(/^(wa_|ig_|tg_)/, '');
+    const rawId = Number(id.replace(/^(wa_|ig_|tg_)/, ''));
 
-    if (platform === 'calling') {
-      db.prepare('DELETE FROM calling_leads WHERE id = ?').run(Number(rawId));
-    } else if (platform === 'whatsapp') {
-      db.prepare('DELETE FROM whatsapp_contacts WHERE id = ?').run(Number(rawId));
-    } else if (platform === 'instagram') {
-      db.prepare('DELETE FROM instagram_leads WHERE id = ?').run(Number(rawId));
-    } else if (platform === 'telegram') {
-      db.prepare('DELETE FROM telegram_leads WHERE id = ?').run(Number(rawId));
-    }
+    if (platform === 'calling') await execute('DELETE FROM calling_leads WHERE id = $1 AND workspace_id = $2', [rawId, wsId]);
+    else if (platform === 'whatsapp') await execute('DELETE FROM whatsapp_contacts WHERE id = $1 AND workspace_id = $2', [rawId, wsId]);
+    else if (platform === 'instagram') await execute('DELETE FROM instagram_leads WHERE id = $1 AND workspace_id = $2', [rawId, wsId]);
+    else if (platform === 'telegram') await execute('DELETE FROM telegram_leads WHERE id = $1 AND workspace_id = $2', [rawId, wsId]);
 
-    logActivity('crm', 'lead_deleted', 'success', `Deleted lead ${id} from platform ${platform}`);
+    await logActivity('crm', 'lead_deleted', 'success', `Deleted lead ${id} from platform ${platform}`, wsId);
     res.json({ success: true, message: 'Lead deleted successfully' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 5. GET /api/crm/export - Export unified CSV
-router.get('/export', (req, res) => {
+router.get('/export', async (req, res) => {
   try {
-    const calling = db.prepare('SELECT * FROM calling_leads').all().map(normalizeCallingLead);
-    const wa = db.prepare('SELECT * FROM whatsapp_contacts').all().map(normalizeWhatsAppLead);
-    const ig = db.prepare('SELECT * FROM instagram_leads').all().map(normalizeInstagramLead);
-    const tg = db.prepare('SELECT * FROM telegram_leads').all().map(normalizeTelegramLead);
-
+    const wsId = req.user.workspaceId;
+    const calling = (await query('SELECT * FROM calling_leads WHERE workspace_id = $1', [wsId])).map(normalizeCallingLead);
+    const wa = (await query('SELECT * FROM whatsapp_contacts WHERE workspace_id = $1', [wsId])).map(normalizeWhatsAppLead);
+    const ig = (await query('SELECT * FROM instagram_leads WHERE workspace_id = $1', [wsId])).map(normalizeInstagramLead);
+    const tg = (await query('SELECT * FROM telegram_leads WHERE workspace_id = $1', [wsId])).map(normalizeTelegramLead);
     const all = [...calling, ...wa, ...ig, ...tg];
 
     let csv = 'ID,Platform,Name,Contact,Stage,Status,Interest,Score,Notes,Created At\n';

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { api, resolveMediaUrl } from '../../api';
 import type { WhatsAppAccount, WhatsAppContact, WhatsAppMessage } from '../../types';
+import { MultiFileUploader } from '../MultiFileUploader';
 
 interface WhatsAppInboxTabProps {
   accounts: WhatsAppAccount[];
@@ -48,8 +49,7 @@ export const WhatsAppInboxTab: React.FC<WhatsAppInboxTabProps> = ({
   const [replyText, setReplyText] = useState('');
   const [pauseAiOnSend, setPauseAiOnSend] = useState(false);
   const [sending, setSending] = useState(false);
-  const [attachment, setAttachment] = useState<{ url: string; type: 'image' | 'video' | 'document'; filename: string } | null>(null);
-  const [uploading, setUploading] = useState(false);
+  const [attachments, setAttachments] = useState<Array<{ url: string; type: 'image' | 'video' | 'document'; filename: string }>>([]);
 
   const [suggestions, setSuggestions] = useState<Array<{ label: string; text: string }>>([]);
   const [suggesting, setSuggesting] = useState(false);
@@ -60,7 +60,6 @@ export const WhatsAppInboxTab: React.FC<WhatsAppInboxTabProps> = ({
   const [ownerInput, setOwnerInput] = useState('');
 
   const endRef = useRef<HTMLDivElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
 
   const loadConversations = async (silent = false) => {
     if (!silent) setLoadingList(true);
@@ -116,39 +115,37 @@ export const WhatsAppInboxTab: React.FC<WhatsAppInboxTabProps> = ({
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploading(true);
-    try {
-      const up = await api.uploadMedia(file);
-      const mime = up.mimeType || file.type || '';
-      const msgType = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : 'document';
-      setAttachment({ url: up.url, type: msgType, filename: file.name });
-    } catch (err: any) {
-      onNotify('err', `Attachment upload failed: ${err.message}`);
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = '';
-    }
-  };
-
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeContact || (!replyText.trim() && !attachment)) return;
+    if (!activeContact || (!replyText.trim() && attachments.length === 0)) return;
     setSending(true);
     try {
-      await api.sendRichWhatsAppMessage({
-        accountId: activeContact.account_id,
-        phone_number: activeContact.phone_number,
-        message: replyText.trim(),
-        message_type: attachment ? attachment.type : 'text',
-        media_url: attachment?.url || null,
-        media_filename: attachment?.filename || null,
-        pause_ai: pauseAiOnSend
-      });
+      if (attachments.length === 0) {
+        await api.sendRichWhatsAppMessage({
+          accountId: activeContact.account_id,
+          phone_number: activeContact.phone_number,
+          message: replyText.trim(),
+          message_type: 'text',
+          media_url: null,
+          media_filename: null,
+          pause_ai: pauseAiOnSend
+        });
+      } else {
+        for (let idx = 0; idx < attachments.length; idx++) {
+          const item = attachments[idx];
+          await api.sendRichWhatsAppMessage({
+            accountId: activeContact.account_id,
+            phone_number: activeContact.phone_number,
+            message: idx === 0 ? replyText.trim() : '',
+            message_type: item.type,
+            media_url: item.url,
+            media_filename: item.filename,
+            pause_ai: pauseAiOnSend
+          });
+        }
+      }
       setReplyText('');
-      setAttachment(null);
+      setAttachments([]);
       await loadDetail(activeContact.id);
       await loadConversations(true);
     } catch (err: any) {
@@ -446,33 +443,34 @@ export const WhatsAppInboxTab: React.FC<WhatsAppInboxTabProps> = ({
 
             {/* Composer */}
             <form onSubmit={handleSend} className="p-3 bg-white border-t border-slate-200 space-y-2">
-              {attachment && (
-                <div className="flex items-center justify-between px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800">
-                  <span className="flex items-center gap-1.5 truncate">
-                    {attachment.type === 'image' ? <ImageIcon className="w-3.5 h-3.5" /> : attachment.type === 'video' ? <Video className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />}
-                    {attachment.filename}
-                  </span>
-                  <button type="button" onClick={() => setAttachment(null)} className="text-rose-600 font-bold text-xs">Remove</button>
-                </div>
-              )}
+              <MultiFileUploader
+                compact
+                ariaLabel="Upload WhatsApp attachments"
+                multiple
+                maxFiles={10}
+                maxFileSizeBytes={100 * 1024 * 1024}
+                accept=".jpg,.jpeg,.png,.webp,.gif,.mp4,.mov,.avi,.mkv,.webm,.pdf,.doc,.docx,.xlsx,.csv,.txt,image/*,video/*,.pdf,.doc,.docx,.xlsx,.csv,.txt"
+                allowedExtensions={['.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.pdf', '.doc', '.docx', '.xlsx', '.xls', '.csv', '.txt']}
+                hint="Attach multiple images, videos, or documents (sent as individual WhatsApp media messages)"
+                uploadHandler={async (file, onProgress) => {
+                  const up = typeof api.uploadMediaWithProgress === 'function'
+                    ? await api.uploadMediaWithProgress(file, onProgress)
+                    : await api.uploadMedia(file);
+                  const mime = up.mimeType || file.type || '';
+                  const msgType: 'image' | 'video' | 'document' =
+                    up.mediaType === 'image' || mime.startsWith('image/')
+                      ? 'image'
+                      : up.mediaType === 'video' || mime.startsWith('video/')
+                        ? 'video'
+                        : 'document';
+                  return { url: up.url, type: msgType, filename: up.originalName || file.name };
+                }}
+                onUploaded={(uploadedItems) => {
+                  setAttachments(uploadedItems);
+                }}
+              />
 
               <div className="flex items-center gap-2">
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="image/*,video/*,.pdf,.doc,.docx,.xlsx,.csv"
-                  onChange={handleFileUpload}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => fileRef.current?.click()}
-                  disabled={uploading}
-                  title="Attach image, video or document"
-                  className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50"
-                >
-                  {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Paperclip className="w-4 h-4" />}
-                </button>
                 <button
                   type="button"
                   onClick={handleSuggestReply}
@@ -491,7 +489,7 @@ export const WhatsAppInboxTab: React.FC<WhatsAppInboxTabProps> = ({
                 />
                 <button
                   type="submit"
-                  disabled={sending || (!replyText.trim() && !attachment)}
+                  disabled={sending || (!replyText.trim() && attachments.length === 0)}
                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}

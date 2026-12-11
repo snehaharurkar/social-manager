@@ -1,6 +1,7 @@
 const BaseCallingProvider = require('./baseProvider');
 const { NormalizedCallStatus, buildUnifiedBusinessContext } = require('./types');
-const { db, getSetting, logActivity } = require('../../db');
+const { queryOne, execute, getSetting, logActivity } = require('../../db');
+const { getCurrentWorkspaceId } = require('../requestContext');
 const { formatPhoneNumber, isNumberSuppressed, addToDoNotContact } = require('../vapi');
 
 const RETELL_BASE_URL = 'https://api.retellai.com';
@@ -10,16 +11,16 @@ class RetellProvider extends BaseCallingProvider {
     super('retell', 'Retell AI');
   }
 
-  getApiKey() {
-    return getSetting('RETELL_API_KEY') || process.env.RETELL_API_KEY || '';
+  async getApiKey(wsId = null) {
+    return (await getSetting('RETELL_API_KEY', getCurrentWorkspaceId(wsId))) || process.env.RETELL_API_KEY || '';
   }
 
-  getAgentId() {
-    return getSetting('RETELL_AGENT_ID') || '';
+  async getAgentId(wsId = null) {
+    return (await getSetting('RETELL_AGENT_ID', getCurrentWorkspaceId(wsId))) || '';
   }
 
-  getPhoneNumber() {
-    return getSetting('RETELL_PHONE_NUMBER') || '';
+  async getPhoneNumber(wsId = null) {
+    return (await getSetting('RETELL_PHONE_NUMBER', getCurrentWorkspaceId(wsId))) || '';
   }
 
   normalizeStatus(retellStatus) {
@@ -34,9 +35,9 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async validateConfig() {
-    const apiKey = this.getApiKey();
-    const agentId = this.getAgentId();
-    const fromNumber = this.getPhoneNumber();
+    const apiKey = await this.getApiKey();
+    const agentId = await this.getAgentId();
+    const fromNumber = await this.getPhoneNumber();
 
     const missing = [];
     if (!apiKey) missing.push('RETELL_API_KEY');
@@ -58,7 +59,7 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async testConnection() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) {
       return { success: false, message: 'Retell API Key is missing. Please configure it in Provider Settings.' };
     }
@@ -98,7 +99,7 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async listAssistants() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) return [];
 
     try {
@@ -133,7 +134,7 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async listPhoneNumbers() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) return [];
 
     try {
@@ -157,9 +158,10 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async dispatchCall({ lead, campaign, customOpeningMessage, assistantId: overrideAgentId, fromNumber: overrideFromNumber }) {
-    const apiKey = this.getApiKey();
-    const agentId = overrideAgentId || this.getAgentId();
-    const fromNumber = overrideFromNumber || this.getPhoneNumber();
+    const wsId = getCurrentWorkspaceId(lead?.workspace_id || campaign?.workspace_id);
+    const apiKey = await this.getApiKey(wsId);
+    const agentId = overrideAgentId || (await this.getAgentId(wsId));
+    const fromNumber = overrideFromNumber || (await this.getPhoneNumber(wsId));
 
     if (!apiKey) {
       throw new Error('Retell API Key is missing. Please configure it in Provider Settings.');
@@ -169,9 +171,9 @@ class RetellProvider extends BaseCallingProvider {
     }
 
     // 1. Consent and DND verification
-    const dndEntry = isNumberSuppressed(lead.phone_number);
+    const dndEntry = await isNumberSuppressed(lead.phone_number, wsId);
     if (dndEntry || lead.do_not_contact === 1) {
-      db.prepare("UPDATE calling_leads SET call_status = 'dnc' WHERE id = ?").run(lead.id);
+      await execute("UPDATE calling_leads SET call_status = 'dnc' WHERE id = $1 AND workspace_id = $2", [lead.id, wsId]);
       throw new Error(`Call blocked: Number ${lead.phone_number} is on the Do Not Contact list (${dndEntry?.reason || 'Opted out'}).`);
     }
 
@@ -179,7 +181,7 @@ class RetellProvider extends BaseCallingProvider {
     const cleanFrom = formatPhoneNumber(fromNumber);
 
     // 2. Build unified dynamic context
-    const context = buildUnifiedBusinessContext(lead, customOpeningMessage || campaign?.call_script);
+    const context = await buildUnifiedBusinessContext(lead, customOpeningMessage || campaign?.call_script, wsId);
 
     const payload = {
       from_number: cleanFrom,
@@ -216,7 +218,7 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async syncCallDetails(callId) {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey || !callId) return null;
 
     try {
@@ -252,8 +254,8 @@ class RetellProvider extends BaseCallingProvider {
         if (lower.includes('do not call') || lower.includes('stop calling') || lower.includes('not interested at all')) {
           leadStatus = 'dnc';
           outcomeText = 'Customer requested Do Not Contact.';
-          const lead = db.prepare('SELECT phone_number FROM calling_leads WHERE external_call_id = ?').get(callId);
-          if (lead) addToDoNotContact(lead.phone_number, 'Customer opt-out via Retell', 'retell');
+          const lead = await queryOne('SELECT workspace_id, phone_number FROM calling_leads WHERE external_call_id = $1', [callId]);
+          if (lead) await addToDoNotContact(lead.phone_number, 'Customer opt-out via Retell', 'retell', lead.workspace_id);
         } else if (lower.includes('interested') || lower.includes('send brochure') || sentiment.toLowerCase() === 'positive') {
           leadStatus = 'interested';
           outcomeText = summary || 'Customer interested in program.';
@@ -287,7 +289,7 @@ class RetellProvider extends BaseCallingProvider {
   }
 
   async endCall(callId) {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey || !callId) return false;
 
     try {

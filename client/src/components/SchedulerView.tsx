@@ -1,1 +1,1 @@
-export { ContentPublishingView, ContentPublishingView as SchedulerView } from './ContentPublishingView';
+export { CalendarQueueView, CalendarQueueView as SchedulerView } from './CalendarQueueView';

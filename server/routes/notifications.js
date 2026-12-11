@@ -1,111 +1,100 @@
 const express = require('express');
 const router = express.Router();
-const { db, createNotification } = require('../db');
+const { query, queryOne, execute, createNotification } = require('../db');
 
-// 1. GET /api/notifications - List notifications with filters & unread counter
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { category, is_read, limit = 50, offset = 0 } = req.query;
 
-    let query = 'SELECT * FROM notifications';
-    const conditions = [];
-    const params = [];
+    let sql = 'SELECT * FROM notifications WHERE workspace_id = $1';
+    const params = [wsId];
 
     if (category && category !== 'all') {
-      conditions.push('category = ?');
       params.push(category);
+      sql += ` AND category = $${params.length}`;
     }
 
     if (is_read !== undefined && is_read !== '') {
-      conditions.push('is_read = ?');
       params.push(is_read === 'true' || is_read === '1' ? 1 : 0);
+      sql += ` AND is_read = $${params.length}`;
     }
 
-    if (conditions.length > 0) {
-      query += ' WHERE ' + conditions.join(' AND ');
-    }
-
-    query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
     params.push(Number(limit), Number(offset));
+    sql += ` ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`;
 
-    const notifications = db.prepare(query).all(...params);
+    const notifications = await query(sql, params);
+    const unreadCount = (await queryOne('SELECT COUNT(*)::int AS count FROM notifications WHERE workspace_id = $1 AND is_read = 0', [wsId]))?.count || 0;
+    const totalCount = (await queryOne('SELECT COUNT(*)::int AS count FROM notifications WHERE workspace_id = $1', [wsId]))?.count || 0;
 
-    // Unread count
-    const unreadCount = db.prepare('SELECT COUNT(*) as count FROM notifications WHERE is_read = 0').get()?.count || 0;
-    const totalCount = db.prepare('SELECT COUNT(*) as count FROM notifications').get()?.count || 0;
-
-    res.json({
-      success: true,
-      notifications,
-      unreadCount,
-      totalCount
-    });
+    res.json({ success: true, notifications, unreadCount, totalCount });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 2. PATCH /api/notifications/:id/read - Toggle or set read status
-router.patch('/:id/read', (req, res) => {
+router.patch('/:id/read', async (req, res) => {
   try {
-    const { id } = req.params;
+    const wsId = req.user.workspaceId;
+    const id = Number(req.params.id);
     const { is_read = 1 } = req.body;
 
-    db.prepare('UPDATE notifications SET is_read = ? WHERE id = ?')
-      .run(Number(is_read) ? 1 : 0, Number(id));
+    const updated = await queryOne(
+      'UPDATE notifications SET is_read = $1 WHERE id = $2 AND workspace_id = $3 RETURNING *',
+      [Number(is_read) ? 1 : 0, id, wsId]
+    );
+    if (!updated) return res.status(404).json({ success: false, error: 'Notification not found' });
 
-    const updated = db.prepare('SELECT * FROM notifications WHERE id = ?').get(Number(id));
-    const unreadCount = db.prepare('SELECT COUNT(*) as count FROM notifications WHERE is_read = 0').get()?.count || 0;
-
+    const unreadCount = (await queryOne('SELECT COUNT(*)::int AS count FROM notifications WHERE workspace_id = $1 AND is_read = 0', [wsId]))?.count || 0;
     res.json({ success: true, notification: updated, unreadCount });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3. POST /api/notifications/mark-all-read - Mark all notifications as read
-router.post('/mark-all-read', (req, res) => {
+router.post('/mark-all-read', async (req, res) => {
   try {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE is_read = 0').run();
+    const wsId = req.user.workspaceId;
+    await execute('UPDATE notifications SET is_read = 1 WHERE workspace_id = $1 AND is_read = 0', [wsId]);
     res.json({ success: true, message: 'All notifications marked as read', unreadCount: 0 });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 4. DELETE /api/notifications/:id - Delete single notification
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   try {
-    const { id } = req.params;
-    db.prepare('DELETE FROM notifications WHERE id = ?').run(Number(id));
-    const unreadCount = db.prepare('SELECT COUNT(*) as count FROM notifications WHERE is_read = 0').get()?.count || 0;
+    const wsId = req.user.workspaceId;
+    const info = await execute('DELETE FROM notifications WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
+    if (info.rowCount === 0) return res.status(404).json({ success: false, error: 'Notification not found' });
+    const unreadCount = (await queryOne('SELECT COUNT(*)::int AS count FROM notifications WHERE workspace_id = $1 AND is_read = 0', [wsId]))?.count || 0;
     res.json({ success: true, message: 'Notification deleted', unreadCount });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 5. DELETE /api/notifications - Clear all or only read notifications
-router.delete('/', (req, res) => {
+router.delete('/', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { only_read } = req.query;
     if (only_read === 'true' || only_read === '1') {
-      db.prepare('DELETE FROM notifications WHERE is_read = 1').run();
+      await execute('DELETE FROM notifications WHERE workspace_id = $1 AND is_read = 1', [wsId]);
     } else {
-      db.prepare('DELETE FROM notifications').run();
+      await execute('DELETE FROM notifications WHERE workspace_id = $1', [wsId]);
     }
-    const unreadCount = db.prepare('SELECT COUNT(*) as count FROM notifications WHERE is_read = 0').get()?.count || 0;
+    const unreadCount = (await queryOne('SELECT COUNT(*)::int AS count FROM notifications WHERE workspace_id = $1 AND is_read = 0', [wsId]))?.count || 0;
     res.json({ success: true, message: 'Notifications cleared', unreadCount });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 6. POST /api/notifications/test - Trigger a simulated test notification
-router.post('/test', (req, res) => {
+router.post('/test', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { title = 'Test In-App Notification', message = 'This is a live test notification generated inside SocialManager.', category = 'system', level = 'info', linkTab = 'overview' } = req.body;
-    const notifId = createNotification(title, message, category, level, linkTab);
+    const notifId = await createNotification(title, message, category, level, linkTab, null, null, wsId);
     res.json({ success: true, id: notifId });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

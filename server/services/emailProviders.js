@@ -4,19 +4,27 @@ const nodemailer = require('nodemailer');
 const MailComposer = require('nodemailer/lib/mail-composer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
-const { db, getSetting } = require('../db');
+const { queryOne, execute, getSetting } = require('../db');
 const { encryptSecret, decryptSecret } = require('./cryptoVault');
+const { getCurrentWorkspaceId } = require('./requestContext');
+const {
+  resolveSafeContainedPath,
+  getWorkspaceScopedUploadDir,
+  resolveWorkspaceMediaFile
+} = require('./pathSecurity');
+const { assertSafePublicHostname } = require('./ssrfGuard');
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const MS_GRAPH_BASE = 'https://graph.microsoft.com/v1.0/me';
 
-function getGmailOAuthCredentials() {
-  const clientId = (process.env.GMAIL_CLIENT_ID || getSetting('GMAIL_CLIENT_ID') || '').trim();
+async function getGmailOAuthCredentials(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const clientId = (process.env.GMAIL_CLIENT_ID || (await getSetting('GMAIL_CLIENT_ID', wsId)) || '').trim();
   const encryptedOrRawSecret =
     process.env.GMAIL_CLIENT_SECRET ||
-    getSetting('GMAIL_CLIENT_SECRET_ENC') ||
-    getSetting('GMAIL_CLIENT_SECRET') ||
+    (await getSetting('GMAIL_CLIENT_SECRET_ENC', wsId)) ||
+    (await getSetting('GMAIL_CLIENT_SECRET', wsId)) ||
     '';
   const clientSecret = decryptSecret(encryptedOrRawSecret).trim();
   if (!clientId || !clientSecret) {
@@ -25,13 +33,17 @@ function getGmailOAuthCredentials() {
   return { clientId, clientSecret };
 }
 
-function getGmailOAuthConfigSummary() {
-  const clientId = (process.env.GMAIL_CLIENT_ID || getSetting('GMAIL_CLIENT_ID') || '').trim();
-  const hasSecret = Boolean(
-    (process.env.GMAIL_CLIENT_SECRET || getSetting('GMAIL_CLIENT_SECRET_ENC') || getSetting('GMAIL_CLIENT_SECRET') || '').trim()
-  );
-  const customRedirectUri = (process.env.GMAIL_REDIRECT_URI || getSetting('GMAIL_REDIRECT_URI') || '').trim();
-  const updatedAt = getSetting('GMAIL_CONFIG_UPDATED_AT') || null;
+async function getGmailOAuthConfigSummary(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const clientId = (process.env.GMAIL_CLIENT_ID || (await getSetting('GMAIL_CLIENT_ID', wsId)) || '').trim();
+  const encOrRaw =
+    process.env.GMAIL_CLIENT_SECRET ||
+    (await getSetting('GMAIL_CLIENT_SECRET_ENC', wsId)) ||
+    (await getSetting('GMAIL_CLIENT_SECRET', wsId)) ||
+    '';
+  const hasSecret = Boolean(encOrRaw.trim());
+  const customRedirectUri = (process.env.GMAIL_REDIRECT_URI || (await getSetting('GMAIL_REDIRECT_URI', wsId)) || '').trim();
+  const updatedAt = (await getSetting('GMAIL_CONFIG_UPDATED_AT', wsId)) || null;
   let status = 'not_configured';
   if (clientId && hasSecret) status = 'configured';
   else if (clientId || hasSecret) status = 'partial';
@@ -46,12 +58,13 @@ function getGmailOAuthConfigSummary() {
   };
 }
 
-function resolveBackendOrigin(req) {
+async function resolveBackendOrigin(req, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId || req?.user?.workspaceId);
   const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
   const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
   const isLocalReq = !reqHost || reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1');
 
-  const envBackend = (process.env.BACKEND_PUBLIC_URL || getSetting('BACKEND_PUBLIC_URL') || '').trim().replace(/\/+$/, '');
+  const envBackend = (process.env.BACKEND_PUBLIC_URL || (await getSetting('BACKEND_PUBLIC_URL', wsId)) || '').trim().replace(/\/+$/, '');
   if (!isLocalReq && envBackend && /^https?:\/\//i.test(envBackend)) {
     return envBackend;
   }
@@ -60,18 +73,59 @@ function resolveBackendOrigin(req) {
   return `${reqProto}://${host}`;
 }
 
-function resolveGmailRedirectUri(req) {
-  const explicit = (process.env.GMAIL_REDIRECT_URI || getSetting('GMAIL_REDIRECT_URI') || '').trim();
+async function resolveProviderRedirectUri(req, { envKey, settingKey, callbackPath, workspaceId = null }) {
+  const wsId = getCurrentWorkspaceId(workspaceId || req?.user?.workspaceId);
+  const explicit = ((envKey && process.env[envKey]) || (settingKey && (await getSetting(settingKey, wsId))) || '').trim();
   if (explicit && /^https?:\/\//i.test(explicit)) {
     return explicit;
   }
-  return `${resolveBackendOrigin(req)}/api/auth/gmail/callback`;
+  const origin = await resolveBackendOrigin(req, wsId);
+  return `${origin}${callbackPath}`;
 }
 
-function getMicrosoftCredentials() {
-  const clientId = (process.env.MICROSOFT_CLIENT_ID || getSetting('MICROSOFT_CLIENT_ID') || '').trim();
-  const clientSecret = (process.env.MICROSOFT_CLIENT_SECRET || getSetting('MICROSOFT_CLIENT_SECRET') || '').trim();
-  const tenant = (process.env.MICROSOFT_TENANT_ID || getSetting('MICROSOFT_TENANT_ID') || 'common').trim();
+async function resolveGmailRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'GMAIL_REDIRECT_URI',
+    settingKey: 'GMAIL_REDIRECT_URI',
+    callbackPath: '/api/auth/gmail/callback',
+    workspaceId
+  });
+}
+
+async function resolveYouTubeRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'YOUTUBE_REDIRECT_URI',
+    settingKey: 'YOUTUBE_REDIRECT_URI',
+    callbackPath: '/api/auth/youtube/callback',
+    workspaceId
+  });
+}
+
+async function resolveInstagramRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'INSTAGRAM_REDIRECT_URI',
+    settingKey: 'INSTAGRAM_REDIRECT_URI',
+    callbackPath: '/api/auth/instagram/callback',
+    workspaceId
+  });
+}
+
+async function resolveOutlookRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'OUTLOOK_REDIRECT_URI',
+    settingKey: 'OUTLOOK_REDIRECT_URI',
+    callbackPath: '/api/auth/outlook/callback',
+    workspaceId
+  });
+}
+
+async function getMicrosoftCredentials(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const clientId = (process.env.MICROSOFT_CLIENT_ID || (await getSetting('MICROSOFT_CLIENT_ID', wsId)) || '').trim();
+  const clientSecret = decryptSecret(
+    process.env.MICROSOFT_CLIENT_SECRET || (await getSetting('MICROSOFT_CLIENT_SECRET', wsId)) || ''
+  ).trim();
+  const tenant = (process.env.MICROSOFT_TENANT_ID || (await getSetting('MICROSOFT_TENANT_ID', wsId)) || 'common').trim();
   if (!clientId || !clientSecret) {
     throw new Error('Microsoft Entra Client ID and Client Secret are missing. Configure them in Settings.');
   }
@@ -98,22 +152,28 @@ function parseAddressHeader(raw = '') {
 function parseAddressList(raw = '') {
   if (!raw) return [];
   if (Array.isArray(raw)) {
-    return raw.map(item => (typeof item === 'string' ? parseAddressHeader(item) : {
-      name: item.name || '',
-      email: String(item.email || item.address || '').trim().toLowerCase()
-    })).filter(x => x.email);
+    return raw
+      .map((item) =>
+        typeof item === 'string'
+          ? parseAddressHeader(item)
+          : {
+              name: item.name || '',
+              email: String(item.email || item.address || '').trim().toLowerCase()
+            }
+      )
+      .filter((x) => x.email);
   }
   return String(raw)
     .split(',')
-    .map(part => parseAddressHeader(part))
-    .filter(x => x.email);
+    .map((part) => parseAddressHeader(part))
+    .filter((x) => x.email);
 }
 
 // ============================================================================
 // GMAIL OAUTH2 + REST API
 // ============================================================================
-function getGmailAuthUrl(redirectUri, state, { loginHint = '' } = {}) {
-  const { clientId } = getGmailOAuthCredentials();
+async function getGmailAuthUrl(redirectUri, state, { loginHint = '', workspaceId = null } = {}) {
+  const { clientId } = await getGmailOAuthCredentials(workspaceId);
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
@@ -135,8 +195,8 @@ function getGmailAuthUrl(redirectUri, state, { loginHint = '' } = {}) {
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
-async function testGmailOAuthConfiguration(redirectUri) {
-  const { clientId, clientSecret } = getGmailOAuthCredentials();
+async function testGmailOAuthConfiguration(redirectUri, workspaceId = null) {
+  const { clientId, clientSecret } = await getGmailOAuthCredentials(workspaceId);
   if (!clientId.includes('.apps.googleusercontent.com') && clientId.length < 15) {
     throw new Error('Google OAuth Client ID format looks invalid (expected *.apps.googleusercontent.com).');
   }
@@ -144,9 +204,6 @@ async function testGmailOAuthConfiguration(redirectUri) {
     throw new Error('Resolved Gmail Redirect URI must be a valid http:// or https:// URL.');
   }
 
-  // Probe Google OAuth2 token endpoint with real client_id & client_secret + synthetic code:
-  // Google authenticates the OAuth client FIRST (returns 'invalid_client' if ID/Secret fail,
-  // vs 'invalid_grant' once Client ID and Client Secret are verified).
   const res = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -176,8 +233,8 @@ async function testGmailOAuthConfiguration(redirectUri) {
   throw new Error(data.error_description || data.error || `Unexpected Google OAuth response (${res.status})`);
 }
 
-async function exchangeGmailCode(code, redirectUri) {
-  const { clientId, clientSecret } = getGmailOAuthCredentials();
+async function exchangeGmailCode(code, redirectUri, workspaceId = null) {
+  const { clientId, clientSecret } = await getGmailOAuthCredentials(workspaceId);
   const res = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -200,7 +257,6 @@ async function exchangeGmailCode(code, redirectUri) {
   const userInfo = await profileRes.json();
   let gmailEmail = String(userInfo.email || '').trim().toLowerCase();
 
-  // Cross-verify mailbox email via Gmail API users/me/profile
   let historyId = null;
   try {
     const gmProfileRes = await fetch(`${GMAIL_API_BASE}/profile`, {
@@ -233,18 +289,20 @@ async function exchangeGmailCode(code, redirectUri) {
 async function ensureFreshGmailToken(account) {
   const nowSec = Math.floor(Date.now() / 1000);
   const currentAccess = decryptSecret(account.oauth_access_token_enc);
-  if (currentAccess && account.token_expires_at && account.token_expires_at > nowSec + 90) {
+  if (currentAccess && account.token_expires_at && Number(account.token_expires_at) > nowSec + 90) {
     return currentAccess;
   }
 
   const refreshToken = decryptSecret(account.oauth_refresh_token_enc);
   if (!refreshToken) {
-    db.prepare("UPDATE email_accounts SET status = 'needs_reauth', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run('Gmail refresh token missing. Click Reconnect to authorize.', account.id);
+    await execute(
+      "UPDATE email_accounts SET status = 'needs_reauth', last_error = $1, updated_at = NOW() WHERE id = $2",
+      ['Gmail refresh token missing. Click Reconnect to authorize.', account.id]
+    );
     throw new Error('Gmail refresh token missing. Click Reconnect to authorize.');
   }
 
-  const { clientId, clientSecret } = getGmailOAuthCredentials();
+  const { clientId, clientSecret } = await getGmailOAuthCredentials(account.workspace_id);
   const res = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -257,20 +315,24 @@ async function ensureFreshGmailToken(account) {
   });
   const data = await res.json();
   if (!res.ok || !data.access_token) {
-    const errText = data.error === 'invalid_grant'
-      ? 'Gmail authorization expired or was revoked. Click Reconnect to re-authorize.'
-      : (data.error_description || data.error || 'Gmail token refresh failed; please reconnect.');
-    db.prepare("UPDATE email_accounts SET status = 'needs_reauth', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run(errText, account.id);
+    const errText =
+      data.error === 'invalid_grant'
+        ? 'Gmail authorization expired or was revoked. Click Reconnect to re-authorize.'
+        : data.error_description || data.error || 'Gmail token refresh failed; please reconnect.';
+    await execute(
+      "UPDATE email_accounts SET status = 'needs_reauth', last_error = $1, updated_at = NOW() WHERE id = $2",
+      [errText, account.id]
+    );
     throw new Error(errText);
   }
 
   const nextExpiry = Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600);
-  db.prepare(`
-    UPDATE email_accounts
-    SET oauth_access_token_enc = ?, token_expires_at = ?, status = 'active', last_error = NULL, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(encryptSecret(data.access_token), nextExpiry, account.id);
+  await execute(
+    `UPDATE email_accounts
+     SET oauth_access_token_enc = $1, token_expires_at = $2, status = 'active', last_error = NULL, updated_at = NOW()
+     WHERE id = $3`,
+    [encryptSecret(data.access_token), nextExpiry, account.id]
+  );
 
   return data.access_token;
 }
@@ -292,20 +354,66 @@ async function verifyGmailConnection(account) {
   };
 }
 
-function buildComposerAttachments(attachments = []) {
+async function buildComposerAttachments(attachments = [], workspaceId = null) {
   const out = [];
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const wsAttachDir = getWorkspaceScopedUploadDir(wsId, 'email_attachments');
+
   for (const att of attachments || []) {
     if (!att) continue;
-    if (att.localPath && fs.existsSync(att.localPath)) {
-      out.push({
-        filename: att.filename || path.basename(att.localPath),
-        path: att.localPath,
-        contentType: att.contentType || undefined
-      });
-    } else if (att.contentBase64) {
+    if (att.contentBase64) {
       out.push({
         filename: att.filename || 'attachment.bin',
         content: Buffer.from(att.contentBase64, 'base64'),
+        contentType: att.contentType || undefined
+      });
+      continue;
+    }
+
+    if (att.assetId || att.url) {
+      const resolved = await resolveWorkspaceMediaFile({
+        assetId: att.assetId || null,
+        mediaUrl: att.url || null,
+        workspaceId: wsId
+      });
+      if (resolved?.filePath && fs.existsSync(resolved.filePath)) {
+        out.push({
+          filename: att.filename || resolved.asset?.original_name || path.basename(resolved.filePath),
+          path: resolved.filePath,
+          contentType: att.contentType || resolved.asset?.mime_type || undefined
+        });
+        continue;
+      }
+    }
+
+    if (att.localPath) {
+      const safePath = resolveSafeContainedPath(att.localPath, wsAttachDir, { mustExist: true });
+      out.push({
+        filename: att.filename || path.basename(safePath),
+        path: safePath,
+        contentType: att.contentType || undefined
+      });
+      continue;
+    }
+
+    if (att.attachmentId) {
+      const safeById = await resolveWorkspaceMediaFile({
+        assetId: null,
+        mediaUrl: `/uploads/${String(att.attachmentId).replace(/^\/+/, '')}`,
+        workspaceId: wsId
+      }).catch(() => null);
+      if (safeById?.filePath && fs.existsSync(safeById.filePath)) {
+        out.push({
+          filename: att.filename || safeById.asset?.original_name || path.basename(safeById.filePath),
+          path: safeById.filePath,
+          contentType: att.contentType || safeById.asset?.mime_type || undefined
+        });
+        continue;
+      }
+      const safeAttachPath = resolveSafeContainedPath(String(att.attachmentId), wsAttachDir, { mustExist: true });
+      out.push({
+        filename: att.filename || path.basename(safeAttachPath),
+        path: safeAttachPath,
         contentType: att.contentType || undefined
       });
     }
@@ -337,7 +445,7 @@ async function sendViaGmail(account, mailOptions) {
     inReplyTo: mailOptions.inReplyTo || undefined,
     references: mailOptions.references || undefined,
     headers: mailOptions.headers || undefined,
-    attachments: buildComposerAttachments(mailOptions.attachments)
+    attachments: await buildComposerAttachments(mailOptions.attachments, mailOptions.workspaceId || account?.workspace_id)
   };
   const rawBuffer = await compileRawRfc2822(composerOpts);
   const rawBase64Url = rawBuffer
@@ -436,7 +544,10 @@ async function syncGmailMessages(account, { maxResults = 30, labelIds = ['INBOX'
 
   const parsedMessages = [];
   for (const msgId of collected) {
-    const existing = db.prepare('SELECT id FROM email_messages WHERE account_id = ? AND provider_message_id = ?').get(account.id, msgId);
+    const existing = await queryOne(
+      'SELECT id FROM email_messages WHERE account_id = $1 AND provider_message_id = $2',
+      [account.id, msgId]
+    );
     if (existing) continue;
 
     const msgRes = await fetch(`${GMAIL_API_BASE}/messages/${encodeURIComponent(msgId)}?format=full`, {
@@ -512,8 +623,8 @@ async function modifyGmailMessageLabels(account, providerMessageId, { addLabelId
 // ============================================================================
 // MICROSOFT / OUTLOOK OAUTH2 + GRAPH MAIL API
 // ============================================================================
-function getMicrosoftAuthUrl(redirectUri, state = 'ms_auth') {
-  const { clientId, tenant } = getMicrosoftCredentials();
+async function getMicrosoftAuthUrl(redirectUri, state = 'ms_auth', workspaceId = null) {
+  const { clientId, tenant } = await getMicrosoftCredentials(workspaceId);
   const params = new URLSearchParams({
     client_id: clientId,
     response_type: 'code',
@@ -526,8 +637,8 @@ function getMicrosoftAuthUrl(redirectUri, state = 'ms_auth') {
   return `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${params.toString()}`;
 }
 
-async function exchangeMicrosoftCode(code, redirectUri) {
-  const { clientId, clientSecret, tenant } = getMicrosoftCredentials();
+async function exchangeMicrosoftCode(code, redirectUri, workspaceId = null) {
+  const { clientId, clientSecret, tenant } = await getMicrosoftCredentials(workspaceId);
   const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -568,7 +679,7 @@ async function exchangeMicrosoftCode(code, redirectUri) {
 async function ensureFreshMicrosoftToken(account) {
   const nowSec = Math.floor(Date.now() / 1000);
   const currentAccess = decryptSecret(account.oauth_access_token_enc);
-  if (currentAccess && account.token_expires_at && account.token_expires_at > nowSec + 90) {
+  if (currentAccess && account.token_expires_at && Number(account.token_expires_at) > nowSec + 90) {
     return currentAccess;
   }
 
@@ -578,7 +689,7 @@ async function ensureFreshMicrosoftToken(account) {
     throw new Error('Microsoft refresh token missing. Reconnect this Outlook account.');
   }
 
-  const { clientId, clientSecret, tenant } = getMicrosoftCredentials();
+  const { clientId, clientSecret, tenant } = await getMicrosoftCredentials(account.workspace_id);
   const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -592,22 +703,25 @@ async function ensureFreshMicrosoftToken(account) {
   });
   const data = await res.json();
   if (!res.ok || !data.access_token) {
-    db.prepare("UPDATE email_accounts SET status = 'needs_reauth', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run(data.error_description || data.error || 'Microsoft token expired', account.id);
+    await execute(
+      "UPDATE email_accounts SET status = 'needs_reauth', last_error = $1, updated_at = NOW() WHERE id = $2",
+      [data.error_description || data.error || 'Microsoft token expired', account.id]
+    );
     throw new Error(data.error_description || data.error || 'Microsoft token refresh failed; please reconnect.');
   }
 
   const nextExpiry = Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600);
-  db.prepare(`
-    UPDATE email_accounts
-    SET oauth_access_token_enc = ?,
-        oauth_refresh_token_enc = COALESCE(?, oauth_refresh_token_enc),
-        token_expires_at = ?,
-        status = 'active',
-        last_error = NULL,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(encryptSecret(data.access_token), data.refresh_token ? encryptSecret(data.refresh_token) : null, nextExpiry, account.id);
+  await execute(
+    `UPDATE email_accounts
+     SET oauth_access_token_enc = $1,
+         oauth_refresh_token_enc = COALESCE($2, oauth_refresh_token_enc),
+         token_expires_at = $3,
+         status = 'active',
+         last_error = NULL,
+         updated_at = NOW()
+     WHERE id = $4`,
+    [encryptSecret(data.access_token), data.refresh_token ? encryptSecret(data.refresh_token) : null, nextExpiry, account.id]
+  );
 
   return data.access_token;
 }
@@ -629,14 +743,15 @@ async function verifyMicrosoftConnection(account) {
 }
 
 function toMsRecipients(list) {
-  return parseAddressList(list).map(r => ({
+  return parseAddressList(list).map((r) => ({
     emailAddress: { address: r.email, name: r.name || undefined }
   }));
 }
 
 async function sendViaMicrosoftGraph(account, mailOptions) {
   const accessToken = await ensureFreshMicrosoftToken(account);
-  const attachments = buildComposerAttachments(mailOptions.attachments).map(att => {
+  const resolvedAtts = await buildComposerAttachments(mailOptions.attachments, mailOptions.workspaceId || account?.workspace_id);
+  const attachments = resolvedAtts.map((att) => {
     const contentBuf = att.path ? fs.readFileSync(att.path) : att.content;
     return {
       '@odata.type': '#microsoft.graph.fileAttachment',
@@ -660,9 +775,7 @@ async function sendViaMicrosoftGraph(account, mailOptions) {
   };
 
   if (mailOptions.inReplyTo) {
-    message.internetMessageHeaders = [
-      { name: 'In-Reply-To', value: String(mailOptions.inReplyTo) }
-    ];
+    message.internetMessageHeaders = [{ name: 'In-Reply-To', value: String(mailOptions.inReplyTo) }];
     if (mailOptions.references) {
       message.internetMessageHeaders.push({ name: 'References', value: String(mailOptions.references) });
     }
@@ -715,7 +828,10 @@ async function syncMicrosoftMessages(account, { top = 30, folders = ['inbox', 's
     }
 
     for (const msg of data.value || []) {
-      const existing = db.prepare('SELECT id FROM email_messages WHERE account_id = ? AND provider_message_id = ?').get(account.id, msg.id);
+      const existing = await queryOne(
+        'SELECT id FROM email_messages WHERE account_id = $1 AND provider_message_id = $2',
+        [account.id, msg.id]
+      );
       if (existing) continue;
 
       let attachments = [];
@@ -725,7 +841,7 @@ async function syncMicrosoftMessages(account, { top = 30, folders = ['inbox', 's
         });
         if (attRes.ok) {
           const attData = await attRes.json();
-          attachments = (attData.value || []).map(a => ({
+          attachments = (attData.value || []).map((a) => ({
             attachmentId: a.id,
             filename: a.name,
             contentType: a.contentType || 'application/octet-stream',
@@ -736,9 +852,10 @@ async function syncMicrosoftMessages(account, { top = 30, folders = ['inbox', 's
 
       const fromEmail = (msg.from?.emailAddress?.address || '').toLowerCase();
       const bodyHtml = msg.body?.contentType === 'html' ? msg.body.content : '';
-      const bodyText = msg.body?.contentType === 'html'
-        ? String(msg.body.content || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
-        : String(msg.body?.content || msg.bodyPreview || '');
+      const bodyText =
+        msg.body?.contentType === 'html'
+          ? String(msg.body.content || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+          : String(msg.body?.content || msg.bodyPreview || '');
 
       results.push({
         providerMessageId: msg.id,
@@ -750,8 +867,8 @@ async function syncMicrosoftMessages(account, { top = 30, folders = ['inbox', 's
         direction: msFolder === 'sentitems' || fromEmail === String(account.email_address).toLowerCase() ? 'outbound' : 'inbound',
         fromName: msg.from?.emailAddress?.name || fromEmail,
         fromEmail,
-        toList: (msg.toRecipients || []).map(r => ({ name: r.emailAddress?.name || '', email: (r.emailAddress?.address || '').toLowerCase() })),
-        ccList: (msg.ccRecipients || []).map(r => ({ name: r.emailAddress?.name || '', email: (r.emailAddress?.address || '').toLowerCase() })),
+        toList: (msg.toRecipients || []).map((r) => ({ name: r.emailAddress?.name || '', email: (r.emailAddress?.address || '').toLowerCase() })),
+        ccList: (msg.ccRecipients || []).map((r) => ({ name: r.emailAddress?.name || '', email: (r.emailAddress?.address || '').toLowerCase() })),
         replyTo: msg.replyTo?.[0]?.emailAddress?.address || null,
         subject: msg.subject || '(No Subject)',
         snippet: msg.bodyPreview || '',
@@ -789,21 +906,30 @@ function createSmtpTransport(account) {
     host: account.smtp_host || account.smtpHost,
     port: Number(account.smtp_port || account.smtpPort || 587),
     secure: Boolean(account.smtp_secure !== undefined ? account.smtp_secure : Number(account.smtp_port) === 465),
-    auth: (account.smtp_user || account.smtpUser) ? {
-      user: account.smtp_user || account.smtpUser,
-      pass
-    } : undefined,
+    auth:
+      account.smtp_user || account.smtpUser
+        ? {
+            user: account.smtp_user || account.smtpUser,
+            pass
+          }
+        : undefined,
     connectionTimeout: 15000,
     greetingTimeout: 10000
   });
 }
 
 async function verifySmtpImapConnection(account) {
+  const smtpHost = account.smtp_host || account.smtpHost;
+  const imapHost = account.imap_host || account.imapHost;
+  await assertSafePublicHostname(smtpHost, { workspaceId: account.workspace_id, port: String(account.smtp_port || account.smtpPort || '') });
+  if (imapHost) {
+    await assertSafePublicHostname(imapHost, { workspaceId: account.workspace_id, port: String(account.imap_port || account.imapPort || '') });
+  }
+
   const transport = createSmtpTransport(account);
   await transport.verify();
 
   let imapVerified = false;
-  const imapHost = account.imap_host || account.imapHost;
   if (imapHost) {
     const client = new ImapFlow({
       host: imapHost,
@@ -825,6 +951,10 @@ async function verifySmtpImapConnection(account) {
 }
 
 async function sendViaSmtp(account, mailOptions) {
+  await assertSafePublicHostname(account.smtp_host || account.smtpHost, {
+    workspaceId: account.workspace_id,
+    port: String(account.smtp_port || account.smtpPort || '')
+  });
   const transport = createSmtpTransport(account);
   const info = await transport.sendMail({
     from: mailOptions.from,
@@ -838,7 +968,7 @@ async function sendViaSmtp(account, mailOptions) {
     inReplyTo: mailOptions.inReplyTo || undefined,
     references: mailOptions.references || undefined,
     headers: mailOptions.headers || undefined,
-    attachments: buildComposerAttachments(mailOptions.attachments)
+    attachments: await buildComposerAttachments(mailOptions.attachments, mailOptions.workspaceId || account?.workspace_id)
   });
 
   return {
@@ -852,6 +982,10 @@ async function syncImapMessages(account, { limit = 25, mailbox = 'INBOX' } = {})
   if (!account.imap_host) {
     throw new Error('IMAP host is not configured for this account (SMTP-only accounts cannot pull inbox messages).');
   }
+  await assertSafePublicHostname(account.imap_host, {
+    workspaceId: account.workspace_id,
+    port: String(account.imap_port || '')
+  });
   const pass = decryptSecret(account.imap_pass_enc || account.smtp_pass_enc || '');
   const client = new ImapFlow({
     host: account.imap_host,
@@ -864,10 +998,7 @@ async function syncImapMessages(account, { limit = 25, mailbox = 'INBOX' } = {})
     logger: false
   });
 
-  const attachDir = path.join(__dirname, '../../uploads/email_attachments');
-  if (!fs.existsSync(attachDir)) {
-    fs.mkdirSync(attachDir, { recursive: true });
-  }
+  const attachDir = getWorkspaceScopedUploadDir(account.workspace_id, 'email_attachments');
 
   const parsedMessages = [];
   await client.connect();
@@ -879,7 +1010,10 @@ async function syncImapMessages(account, { limit = 25, mailbox = 'INBOX' } = {})
         const startSeq = Math.max(1, total - Math.min(limit, 50) + 1);
         for await (const msg of client.fetch(`${startSeq}:${total}`, { uid: true, flags: true, source: true })) {
           const provId = `imap_${mailbox}_${msg.uid}`;
-          const existing = db.prepare('SELECT id FROM email_messages WHERE account_id = ? AND provider_message_id = ?').get(account.id, provId);
+          const existing = await queryOne(
+            'SELECT id FROM email_messages WHERE account_id = $1 AND provider_message_id = $2',
+            [account.id, provId]
+          );
           if (existing) continue;
 
           const parsed = await simpleParser(msg.source);
@@ -887,15 +1021,14 @@ async function syncImapMessages(account, { limit = 25, mailbox = 'INBOX' } = {})
           const savedAttachments = [];
           for (const att of parsed.attachments || []) {
             const safeName = `${Date.now()}_${String(att.filename || 'file').replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-            const diskPath = path.join(attachDir, safeName);
+            const diskPath = resolveSafeContainedPath(safeName, attachDir, { mustExist: false });
             fs.writeFileSync(diskPath, att.content);
             savedAttachments.push({
               attachmentId: safeName,
               filename: att.filename || safeName,
               contentType: att.contentType || 'application/octet-stream',
               size: att.size || att.content.length,
-              localPath: diskPath,
-              url: `/uploads/email_attachments/${safeName}`
+              localPath: diskPath
             });
           }
 
@@ -904,13 +1037,13 @@ async function syncImapMessages(account, { limit = 25, mailbox = 'INBOX' } = {})
             threadId: parsed.inReplyTo || (Array.isArray(parsed.references) ? parsed.references[0] : parsed.references) || parsed.messageId || parsed.subject || provId,
             messageIdHeader: parsed.messageId || null,
             inReplyTo: parsed.inReplyTo || null,
-            referencesHeader: Array.isArray(parsed.references) ? parsed.references.join(' ') : (parsed.references || null),
+            referencesHeader: Array.isArray(parsed.references) ? parsed.references.join(' ') : parsed.references || null,
             folder: mailbox.toLowerCase().includes('sent') ? 'sent' : mailbox.toLowerCase().includes('spam') || mailbox.toLowerCase().includes('junk') ? 'spam' : 'inbox',
             direction: String(fromAddr.address || '').toLowerCase() === String(account.email_address).toLowerCase() ? 'outbound' : 'inbound',
             fromName: fromAddr.name || fromAddr.address || '',
             fromEmail: String(fromAddr.address || '').toLowerCase(),
-            toList: (parsed.to?.value || []).map(v => ({ name: v.name || '', email: String(v.address || '').toLowerCase() })),
-            ccList: (parsed.cc?.value || []).map(v => ({ name: v.name || '', email: String(v.address || '').toLowerCase() })),
+            toList: (parsed.to?.value || []).map((v) => ({ name: v.name || '', email: String(v.address || '').toLowerCase() })),
+            ccList: (parsed.cc?.value || []).map((v) => ({ name: v.name || '', email: String(v.address || '').toLowerCase() })),
             replyTo: parsed.replyTo?.value?.[0]?.address || null,
             subject: parsed.subject || '(No Subject)',
             snippet: String(parsed.text || '').replace(/\s+/g, ' ').trim().slice(0, 180),
@@ -938,7 +1071,11 @@ module.exports = {
   getGmailOAuthCredentials,
   getGmailOAuthConfigSummary,
   resolveBackendOrigin,
+  resolveProviderRedirectUri,
   resolveGmailRedirectUri,
+  resolveYouTubeRedirectUri,
+  resolveInstagramRedirectUri,
+  resolveOutlookRedirectUri,
   testGmailOAuthConfiguration,
   getGmailAuthUrl,
   exchangeGmailCode,
@@ -958,6 +1095,7 @@ module.exports = {
   verifySmtpImapConnection,
   sendViaSmtp,
   syncImapMessages,
+  buildComposerAttachments,
   parseAddressHeader,
   parseAddressList
 };

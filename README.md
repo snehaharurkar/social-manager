@@ -4,6 +4,49 @@ A self-hosted, personal social media automation application with post scheduling
 
 ---
 
+## Windows Quick-Start (Beginner-Friendly)
+
+### 1. Install Prerequisites
+Install the required tools on Windows:
+- **Git for Windows**: https://git-scm.com/download/win
+- **Node.js 22.5+**: https://nodejs.org/
+
+And choose **one** PostgreSQL database option (Docker is **optional**):
+- **Option A — Docker Desktop (Easiest):** https://www.docker.com/products/docker-desktop/ (open Docker Desktop and wait until it says **Engine running**).
+- **Option B — Existing PostgreSQL (No Docker required):** PostgreSQL 15+ installed on Windows (https://www.postgresql.org/download/windows/) or an accessible remote PostgreSQL server.
+
+### 2. Clone the Repository
+```bat
+git clone <your-repository-url>
+cd social-manager
+```
+
+### 3. Run `setup.bat`
+Double-click `setup.bat` (or run `setup.bat` in Command Prompt / PowerShell).
+
+`setup.bat` automatically detects your environment and supports both paths:
+- **Path 1 — Docker PostgreSQL (port `5433`):** If Docker Desktop is running and you choose `[1] Docker PostgreSQL`, `setup.bat` creates `.env` with strong random secrets, starts the `postgres:16-alpine` container on `127.0.0.1:5433` (mapped to container port `5432`) with persistent named volume `socialmanager_pgdata`, installs dependencies, runs `npm run db:migrate`, and builds the frontend.
+- **Path 2 — Existing PostgreSQL (No Docker):** If Docker is not installed/running (or you choose `[2] Existing PostgreSQL`), `setup.bat` checks for a local PostgreSQL service/installation, lets you enter your PostgreSQL host, port (e.g. `5432`), database name, username, password, and SSL setting, **validates the connection** before saving `.env`, runs `npm run db:migrate`, and builds the frontend.
+- **Existing `.env` safety:** If `.env` already exists (for example, pointing to an existing PostgreSQL on port `5432`), `setup.bat` never overwrites it and validates the existing connection directly.
+
+### 4. Run `start.bat`
+Double-click `start.bat` (or run `start.bat` in Command Prompt / PowerShell).
+
+`start.bat` will:
+- Verify setup is complete and test PostgreSQL connectivity directly (Docker is **not** required when using an existing PostgreSQL server; if using Docker PostgreSQL, `start.bat` starts the container if stopped).
+- Launch the Express backend (`npm start`) and background worker (`npm run worker`) in separate terminal windows so logs remain visible.
+- Open **http://localhost:5000** in your default browser.
+
+### 5. Open http://localhost:5000
+On your very first visit to **http://localhost:5000**, follow the on-screen **Initialize Workspace Admin** prompt to create your own administrator username and password. Optional API keys (Gemini, OpenAI, Google/YouTube, Meta/Instagram, Telegram, etc.) can be added later in **Settings** or in `.env`.
+
+### 6. How to Stop and Restart the App
+- **Stop:** Double-click `stop.bat` (or run `stop.bat`). This gracefully stops the backend and worker processes without requiring Docker and while **preserving** your PostgreSQL database/volumes, uploaded files in `uploads/`, and `.env`.
+- **Restart:** Run `start.bat` again (make sure your PostgreSQL service or Docker Desktop is running).
+- **Important:** Do **not** run `docker compose down -v` or delete the `socialmanager_pgdata` volume unless you intentionally want to wipe all Docker PostgreSQL data.
+
+---
+
 ## 🚀 How to Run in VS Code
 
 ### Method 1: One-Click Run & Debug (F5)

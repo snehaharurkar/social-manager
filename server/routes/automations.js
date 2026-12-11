@@ -1,39 +1,40 @@
 const express = require('express');
 const router = express.Router();
-const { db, getSetting, setSetting, logAutomationExecution } = require('../db');
+const { query, queryOne, execute, getSetting, setSetting, logAutomationExecution } = require('../db');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { polishReplyWithAi } = require('../services/ai');
 const { triggerNotificationEvent, retryNotificationLog } = require('../services/notificationsEngine');
 
-ensureExtendedSchema();
-
-// 0. GET /api/automations/center - Unified Centralized Automation Center payload
-router.get('/center', (req, res) => {
+router.get('/center', async (req, res) => {
   try {
-    const botEnabled = getSetting('TELEGRAM_AUTO_REPLY_ENABLED') !== '0';
-    const botUsername = getSetting('TELEGRAM_BOT_USERNAME');
-    const tgChannelId = getSetting('TELEGRAM_CHANNEL_ID') || getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID') || '';
+    const wsId = req.user.workspaceId;
+    await ensureExtendedSchema(wsId);
 
-    const lastAiExec = db.prepare("SELECT * FROM automation_executions WHERE rule_name LIKE '%Telegram%' ORDER BY id DESC LIMIT 1").get();
-    const aiRepliesCount = db.prepare('SELECT COUNT(*) as c FROM telegram_messages WHERE ai_generated = 1').get().c;
-    const escalatedCount = db.prepare('SELECT COUNT(*) as c FROM telegram_messages WHERE is_escalated = 1').get().c;
+    const botEnabled = (await getSetting('TELEGRAM_AUTO_REPLY_ENABLED', wsId)) !== '0';
+    const botUsername = await getSetting('TELEGRAM_BOT_USERNAME', wsId);
+    const tgChannelId = (await getSetting('TELEGRAM_CHANNEL_ID', wsId)) || (await getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID', wsId)) || '';
 
-    const scheduledTelegram = db.prepare('SELECT * FROM telegram_scheduled_messages ORDER BY scheduled_at DESC LIMIT 30').all();
-    const telegramBroadcasts = db.prepare('SELECT * FROM telegram_broadcasts ORDER BY created_at DESC LIMIT 20').all();
-    const notificationRules = db.prepare('SELECT * FROM telegram_notification_rules ORDER BY id ASC').all();
-    const notificationLogs = db.prepare('SELECT * FROM telegram_notification_logs ORDER BY id DESC LIMIT 40').all();
-    const scheduledSocialPosts = db.prepare(`
-      SELECT p.*,
-             COALESCE(NULLIF(c.custom_label, ''), c.display_name, td.label, td.title) as channel_name
-      FROM scheduled_posts p
-      LEFT JOIN channels c ON p.channel_id = c.id
-      LEFT JOIN telegram_destinations td ON p.channel_id = ('tg_dest_' || td.id)
-      WHERE p.is_draft = 0
-      ORDER BY p.scheduled_at DESC
-      LIMIT 30
-    `).all();
-    const commentRules = db.prepare('SELECT * FROM rules ORDER BY id DESC').all();
-    const recentExecutions = db.prepare('SELECT * FROM automation_executions ORDER BY id DESC LIMIT 40').all();
+    const lastAiExec = await queryOne("SELECT * FROM automation_executions WHERE workspace_id = $1 AND rule_name LIKE '%Telegram%' ORDER BY id DESC LIMIT 1", [wsId]);
+    const aiRepliesCount = (await queryOne('SELECT COUNT(*)::int AS c FROM telegram_messages WHERE workspace_id = $1 AND ai_generated = 1', [wsId]))?.c || 0;
+    const escalatedCount = (await queryOne('SELECT COUNT(*)::int AS c FROM telegram_messages WHERE workspace_id = $1 AND is_escalated = 1', [wsId]))?.c || 0;
+
+    const scheduledTelegram = await query('SELECT * FROM telegram_scheduled_messages WHERE workspace_id = $1 ORDER BY scheduled_at DESC LIMIT 30', [wsId]);
+    const telegramBroadcasts = await query('SELECT * FROM telegram_broadcasts WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 20', [wsId]);
+    const notificationRules = await query('SELECT * FROM telegram_notification_rules WHERE workspace_id = $1 ORDER BY id ASC', [wsId]);
+    const notificationLogs = await query('SELECT * FROM telegram_notification_logs WHERE workspace_id = $1 ORDER BY id DESC LIMIT 40', [wsId]);
+    const scheduledSocialPosts = await query(
+      `SELECT p.*,
+              COALESCE(NULLIF(c.custom_label, ''), c.display_name, td.label, td.title) AS channel_name
+       FROM scheduled_posts p
+       LEFT JOIN channels c ON p.channel_id = c.id AND c.workspace_id = p.workspace_id
+       LEFT JOIN telegram_destinations td ON p.channel_id = ('tg_dest_' || td.id::text) AND td.workspace_id = p.workspace_id
+       WHERE p.workspace_id = $1 AND p.is_draft = 0
+       ORDER BY p.scheduled_at DESC
+       LIMIT 30`,
+      [wsId]
+    );
+    const commentRules = await query('SELECT * FROM rules WHERE workspace_id = $1 ORDER BY id DESC', [wsId]);
+    const recentExecutions = await query('SELECT * FROM automation_executions WHERE workspace_id = $1 ORDER BY id DESC LIMIT 40', [wsId]);
 
     res.json({
       success: true,
@@ -72,81 +73,85 @@ router.get('/center', (req, res) => {
   }
 });
 
-// Toggle Telegram AI Auto-Replies from Automation Center
-router.post('/telegram-ai/toggle', (req, res) => {
+router.post('/telegram-ai/toggle', async (req, res) => {
   try {
-    const current = getSetting('TELEGRAM_AUTO_REPLY_ENABLED') !== '0';
+    const wsId = req.user.workspaceId;
+    const current = (await getSetting('TELEGRAM_AUTO_REPLY_ENABLED', wsId)) !== '0';
     const next = req.body.enabled !== undefined ? Boolean(req.body.enabled) : !current;
-    setSetting('TELEGRAM_AUTO_REPLY_ENABLED', next ? '1' : '0');
+    await setSetting('TELEGRAM_AUTO_REPLY_ENABLED', next ? '1' : '0', wsId);
     res.json({ success: true, enabled: next });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Notification Rules CRUD, Trigger & Retry
-router.get('/notifications', (req, res) => {
+router.get('/notifications', async (req, res) => {
   try {
-    const rules = db.prepare('SELECT * FROM telegram_notification_rules ORDER BY id ASC').all();
-    const logs = db.prepare('SELECT * FROM telegram_notification_logs ORDER BY id DESC LIMIT 50').all();
+    const wsId = req.user.workspaceId;
+    const rules = await query('SELECT * FROM telegram_notification_rules WHERE workspace_id = $1 ORDER BY id ASC', [wsId]);
+    const logs = await query('SELECT * FROM telegram_notification_logs WHERE workspace_id = $1 ORDER BY id DESC LIMIT 50', [wsId]);
     res.json({ success: true, rules, logs });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.post('/notifications', (req, res) => {
+router.post('/notifications', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { name, event_type, description = '', chat_id = '', template, is_enabled = 1, include_link_preview = 0 } = req.body;
     if (!name || !event_type || !template) {
       return res.status(400).json({ success: false, error: 'Name, event_type, and template are required.' });
     }
-    const info = db.prepare(`
-      INSERT INTO telegram_notification_rules (name, event_type, description, chat_id, template, is_enabled, include_link_preview)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(name.trim(), event_type.trim(), description, String(chat_id || '').trim(), template, is_enabled ? 1 : 0, include_link_preview ? 1 : 0);
-
-    const rule = db.prepare('SELECT * FROM telegram_notification_rules WHERE id = ?').get(Number(info.lastInsertRowid));
+    const rule = await queryOne(
+      `INSERT INTO telegram_notification_rules (workspace_id, name, event_type, description, chat_id, template, is_enabled, include_link_preview)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [wsId, name.trim(), event_type.trim(), description, String(chat_id || '').trim(), template, is_enabled ? 1 : 0, include_link_preview ? 1 : 0]
+    );
     res.json({ success: true, rule });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.put('/notifications/:id', (req, res) => {
+router.put('/notifications/:id', async (req, res) => {
   try {
-    const existing = db.prepare('SELECT * FROM telegram_notification_rules WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const existing = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Notification rule not found' });
 
     const { name, event_type, description, chat_id, template, is_enabled, include_link_preview } = req.body;
-    db.prepare(`
-      UPDATE telegram_notification_rules
-      SET name = ?, event_type = ?, description = ?, chat_id = ?, template = ?, is_enabled = ?, include_link_preview = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      name ?? existing.name,
-      event_type ?? existing.event_type,
-      description ?? existing.description,
-      chat_id !== undefined ? String(chat_id || '').trim() : existing.chat_id,
-      template ?? existing.template,
-      is_enabled !== undefined ? (is_enabled ? 1 : 0) : existing.is_enabled,
-      include_link_preview !== undefined ? (include_link_preview ? 1 : 0) : existing.include_link_preview,
-      req.params.id
+    const rule = await queryOne(
+      `UPDATE telegram_notification_rules
+       SET name = $1, event_type = $2, description = $3, chat_id = $4, template = $5, is_enabled = $6, include_link_preview = $7, updated_at = NOW()
+       WHERE id = $8 AND workspace_id = $9
+       RETURNING *`,
+      [
+        name ?? existing.name,
+        event_type ?? existing.event_type,
+        description ?? existing.description,
+        chat_id !== undefined ? String(chat_id || '').trim() : existing.chat_id,
+        template ?? existing.template,
+        is_enabled !== undefined ? (is_enabled ? 1 : 0) : existing.is_enabled,
+        include_link_preview !== undefined ? (include_link_preview ? 1 : 0) : existing.include_link_preview,
+        Number(req.params.id),
+        wsId
+      ]
     );
-
-    const rule = db.prepare('SELECT * FROM telegram_notification_rules WHERE id = ?').get(req.params.id);
     res.json({ success: true, rule });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.post('/notifications/:id/toggle', (req, res) => {
+router.post('/notifications/:id/toggle', async (req, res) => {
   try {
-    const existing = db.prepare('SELECT * FROM telegram_notification_rules WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const existing = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Notification rule not found' });
     const next = req.body.is_enabled !== undefined ? (req.body.is_enabled ? 1 : 0) : (existing.is_enabled ? 0 : 1);
-    db.prepare('UPDATE telegram_notification_rules SET is_enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(next, req.params.id);
+    await execute('UPDATE telegram_notification_rules SET is_enabled = $1, updated_at = NOW() WHERE id = $2 AND workspace_id = $3', [next, Number(req.params.id), wsId]);
     res.json({ success: true, is_enabled: next });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -155,7 +160,8 @@ router.post('/notifications/:id/toggle', (req, res) => {
 
 router.post('/notifications/:id/test', async (req, res) => {
   try {
-    const rule = db.prepare('SELECT * FROM telegram_notification_rules WHERE id = ?').get(req.params.id);
+    const wsId = req.user.workspaceId;
+    const rule = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!rule) return res.status(404).json({ success: false, error: 'Notification rule not found' });
 
     const samplePayload = {
@@ -177,7 +183,7 @@ router.post('/notifications/:id/test', async (req, res) => {
       ...(req.body.payload || {})
     };
 
-    const result = await triggerNotificationEvent(rule.event_type, samplePayload, { ruleId: rule.id });
+    const result = await triggerNotificationEvent(rule.event_type, samplePayload, { workspaceId: wsId, ruleId: rule.id });
     res.json({ success: true, ...result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -186,64 +192,59 @@ router.post('/notifications/:id/test', async (req, res) => {
 
 router.post('/notifications/logs/:logId/retry', async (req, res) => {
   try {
-    const result = await retryNotificationLog(req.params.logId);
+    const result = await retryNotificationLog(Number(req.params.logId), req.user.workspaceId);
     res.json({ success: true, ...result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.delete('/notifications/:id', (req, res) => {
+router.delete('/notifications/:id', async (req, res) => {
   try {
-    db.prepare('DELETE FROM telegram_notification_rules WHERE id = ?').run(req.params.id);
+    await execute('DELETE FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Trigger arbitrary custom application or webhook event -> fires matching Telegram notification rules
 router.post('/events/trigger', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { event_type, payload = {}, dedup_key } = req.body;
     if (!event_type) {
       return res.status(400).json({ success: false, error: 'event_type is required' });
     }
     const result = await triggerNotificationEvent(String(event_type).trim(), payload, {
+      workspaceId: wsId,
       dedupKey: dedup_key ? String(dedup_key) : undefined
     });
-    try {
-      const { triggerEmailEvent } = require('../services/emailAutomationEngine');
-      await triggerEmailEvent(String(event_type).trim(), payload);
-    } catch {}
     res.json({ success: true, ...result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 1. GET /api/automations/executions - Full execution log history
-router.get('/executions', (req, res) => {
+router.get('/executions', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { status, limit = 50 } = req.query;
-    let query = 'SELECT * FROM automation_executions';
-    const params = [];
-
+    const params = [wsId];
+    let sql = 'SELECT * FROM automation_executions WHERE workspace_id = $1';
     if (status && status !== 'all') {
-      query += ' WHERE status = ?';
       params.push(status);
+      sql += ` AND status = $${params.length}`;
     }
-    query += ' ORDER BY id DESC LIMIT ?';
     params.push(Number(limit));
+    sql += ` ORDER BY id DESC LIMIT $${params.length}`;
 
-    const executions = db.prepare(query).all(...params);
+    const executions = await query(sql, params);
     res.json({ success: true, executions });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 2. GET /api/automations/templates - Production-grade automation templates
 router.get('/templates', (req, res) => {
   const templates = [
     {
@@ -253,82 +254,71 @@ router.get('/templates', (req, res) => {
       platform: 'all',
       trigger_type: 'contains',
       keywords: 'learn, guitar, lesson, fees, syllabus, tutorial, beginner',
-      reply_template: 'Hi {name}! 🌷 We offer beginner and intermediate online guitar lessons. You can check our lesson details, or let us know if you would like Sneha to get in touch with you!',
+      reply_template: 'Hi {name}! We offer beginner and intermediate online lessons. Let us know if you would like more details!',
       use_ai_polish: 1,
-      ai_prompt: 'Be welcoming, encouraging, and mention our beginner acoustic curriculum without making price commitments.'
+      ai_prompt: 'Be welcoming, encouraging, and clear.'
     },
     {
       id: 'template_lead_capture',
       name: 'High-Intent Lead Capture & WhatsApp Handoff',
-      description: 'Captures purchase or collaboration intent and directs the contact to WhatsApp support.',
+      description: 'Captures purchase or collaboration intent and directs the contact to support.',
       platform: 'all',
       trigger_type: 'contains',
       keywords: 'price, cost, buy, purchase, booking, hire, collaborate, sponsor',
-      reply_template: 'Hello {name}! 🎵 Thank you for your interest. To help you with exact booking rates and availability, feel free to reach our team on WhatsApp at +91 98765 43210!',
+      reply_template: 'Hello {name}! Thank you for your interest. Our team can share pricing and availability on WhatsApp!',
       use_ai_polish: 1,
-      ai_prompt: 'Polite, professional, clear referral to WhatsApp support.'
+      ai_prompt: 'Polite, professional, clear.'
     },
     {
       id: 'template_praise_moderation',
       name: 'Fan Love & Appreciation Booster',
-      description: 'Acknowledges positive feedback on YouTube covers and Instagram reels with personalized thank-yous.',
+      description: 'Acknowledges positive feedback on videos and posts with personalized thank-yous.',
       platform: 'all',
       trigger_type: 'contains',
       keywords: 'beautiful, loved it, amazing cover, melody, voice, soothing, wonderful',
-      reply_template: 'Thank you so much {name}! ❤️ Your kind words mean the world to our music journey. More acoustic songs coming this week!',
+      reply_template: 'Thank you so much {name}! Your kind words mean a lot to us!',
       use_ai_polish: 1,
       ai_prompt: 'Warm, humble, enthusiastic creator persona.'
     },
     {
       id: 'template_support_escalator',
       name: 'Urgent Help & Escalation Notice',
-      description: 'Detects complaints or urgent questions and notifies the manager while acknowledging receipt.',
+      description: 'Detects complaints or urgent questions and notifies the manager.',
       platform: 'all',
       trigger_type: 'contains',
       keywords: 'urgent, problem, issue, refund, complaint, cancel, help',
-      reply_template: 'Hi {name}, we take your experience very seriously. Our support manager Sneha has been notified and will assist you directly within 2 hours.',
+      reply_template: 'Hi {name}, our support manager has been notified and will assist you directly shortly.',
       use_ai_polish: 0,
       ai_prompt: 'Urgent, professional, reassuring.'
     }
   ];
-
   res.json({ success: true, templates });
 });
 
-// 3. POST /api/automations/test - Interactive Sandbox Simulator (Zero Side-Effects)
 router.post('/test', async (req, res) => {
   const startTime = Date.now();
   try {
+    const wsId = req.user.workspaceId;
     const { message, platform = 'all', authorName = 'Test User' } = req.body;
     if (!message || !message.trim()) {
       return res.status(400).json({ success: false, error: 'Test message is required' });
     }
 
     const cleanInput = message.trim().toLowerCase();
-    const rules = db.prepare('SELECT * FROM rules WHERE is_active = 1').all();
+    const rules = await query('SELECT * FROM rules WHERE workspace_id = $1 AND is_active = 1', [wsId]);
 
     let matchedRule = null;
     for (const rule of rules) {
-      if (rule.platform !== 'all' && platform !== 'all' && rule.platform !== platform) {
-        continue;
-      }
-
+      if (rule.platform !== 'all' && platform !== 'all' && rule.platform !== platform) continue;
       const keywords = (rule.keywords || '').split(',').map(k => k.trim().toLowerCase()).filter(Boolean);
       let isMatch = false;
-
-      if (rule.trigger_type === 'exact') {
-        isMatch = keywords.some(k => cleanInput === k);
-      } else if (rule.trigger_type === 'starts_with') {
-        isMatch = keywords.some(k => cleanInput.startsWith(k));
-      } else if (rule.trigger_type === 'regex') {
-        isMatch = keywords.some(k => {
-          try { return new RegExp(k, 'i').test(cleanInput); } catch { return false; }
-        });
+      if (rule.trigger_type === 'exact') isMatch = keywords.some(k => cleanInput === k);
+      else if (rule.trigger_type === 'starts_with') isMatch = keywords.some(k => cleanInput.startsWith(k));
+      else if (rule.trigger_type === 'regex') {
+        isMatch = keywords.some(k => { try { return new RegExp(k, 'i').test(cleanInput); } catch { return false; } });
       } else {
-        // Default 'contains'
         isMatch = keywords.some(k => cleanInput.includes(k));
       }
-
       if (isMatch) {
         matchedRule = rule;
         break;
@@ -336,59 +326,43 @@ router.post('/test', async (req, res) => {
     }
 
     if (!matchedRule) {
-      logAutomationExecution({
-        rule_id: null,
-        rule_name: 'No Match',
+      await logAutomationExecution({
+        workspaceId: wsId,
+        ruleId: null,
+        ruleName: 'No Match',
         platform,
-        trigger_type: 'test_simulation',
-        input_content: message,
-        author_name: authorName,
+        triggerType: 'test_simulation',
+        inputContent: message,
+        authorName,
         status: 'skipped',
-        action_taken: 'none',
-        output_content: 'No active automation rule matched the test message.',
-        execution_time_ms: Date.now() - startTime
+        actionTaken: 'none',
+        outputContent: 'No active automation rule matched the test message.',
+        executionTimeMs: Date.now() - startTime
       });
-
-      return res.json({
-        success: true,
-        matched: false,
-        message: 'No active rule matched this test message.',
-        actions: ['No action taken']
-      });
+      return res.json({ success: true, matched: false, message: 'No active rule matched this test message.', actions: ['No action taken'] });
     }
 
-    // Generate response using template & AI if enabled
     let finalReply = matchedRule.reply_template.replace('{name}', authorName);
     let usedAi = false;
-
     if (matchedRule.use_ai_polish) {
       try {
-        const aiPrompt = matchedRule.ai_prompt || 'Be warm and conversational.';
-        finalReply = await polishReplyWithAi(finalReply, message, aiPrompt);
+        finalReply = await polishReplyWithAi(finalReply, message, matchedRule.ai_prompt || 'Be warm and conversational.');
         usedAi = true;
-      } catch (e) {
-        console.warn('AI polish failed in simulation, falling back to template:', e.message);
-      }
+      } catch {}
     }
 
-    const proposedActions = [
-      `Reply generated with template "${matchedRule.name}"`,
-      usedAi ? 'AI tone polish applied' : 'Standard template output',
-      'Rule cooldown timer checked (simulated)',
-      'Telemetry audit entry recorded'
-    ];
-
-    logAutomationExecution({
-      rule_id: matchedRule.id,
-      rule_name: matchedRule.name,
+    await logAutomationExecution({
+      workspaceId: wsId,
+      ruleId: matchedRule.id,
+      ruleName: matchedRule.name,
       platform,
-      trigger_type: matchedRule.trigger_type,
-      input_content: message,
-      author_name: authorName,
+      triggerType: matchedRule.trigger_type,
+      inputContent: message,
+      authorName,
       status: 'simulated',
-      action_taken: 'simulated_reply',
-      output_content: finalReply,
-      execution_time_ms: Date.now() - startTime
+      actionTaken: 'simulated_reply',
+      outputContent: finalReply,
+      executionTimeMs: Date.now() - startTime
     });
 
     res.json({
@@ -397,7 +371,7 @@ router.post('/test', async (req, res) => {
       rule: matchedRule,
       usedAi,
       finalReply,
-      actions: proposedActions,
+      actions: [`Reply generated with "${matchedRule.name}"`, usedAi ? 'AI tone polish applied' : 'Standard template output'],
       executionTimeMs: Date.now() - startTime
     });
   } catch (err) {
@@ -405,10 +379,9 @@ router.post('/test', async (req, res) => {
   }
 });
 
-// 4. POST /api/automations/clear-executions - Clear execution history
-router.post('/clear-executions', (req, res) => {
+router.post('/clear-executions', async (req, res) => {
   try {
-    db.prepare('DELETE FROM automation_executions').run();
+    await execute('DELETE FROM automation_executions WHERE workspace_id = $1', [req.user.workspaceId]);
     res.json({ success: true, message: 'Automation execution history cleared' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

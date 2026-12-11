@@ -3,28 +3,34 @@ import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { OverviewView } from './components/OverviewView';
 import { ChannelsView } from './components/ChannelsView';
-import { RulesView } from './components/RulesView';
 import { ContentPublishingView } from './components/ContentPublishingView';
+import { CalendarQueueView } from './components/CalendarQueueView';
 import { InboxView } from './components/InboxView';
+import { CommentEngagementView } from './components/CommentEngagementView';
 import { CallingAgentView } from './components/CallingAgentView';
 import { SettingsView } from './components/SettingsView';
 import { CrmView } from './components/CrmView';
 import { AutomationsView } from './components/AutomationsView';
+import { MissionsView } from './components/MissionsView';
 import { TelegramView } from './components/TelegramView';
-import { EmailView } from './components/email/EmailView';
+import { EmailView, type LegacyOrCurrentEmailTab } from './components/email/EmailView';
 import { WhatsAppView } from './components/WhatsAppView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { ActivityLogView } from './components/ActivityLogView';
 import { NotificationsView } from './components/NotificationsView';
+import { KnowledgeHubView } from './components/KnowledgeHubView';
 import { CopilotDrawer } from './components/CopilotDrawer';
-import { api } from './api';
+import { AuthGateModal } from './components/AuthGateModal';
+import { api, checkBackendHealth } from './api';
+import type { BackendHealthState } from './api';
 import type { DashboardStats, ActivityLog, Channel, Rule, ScheduledPost, CommentItem } from './types';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 
 export const App: React.FC = () => {
   const [currentTab, setCurrentTab] = useState('overview');
-  const [emailSubTab, setEmailSubTab] = useState<'inbox' | 'campaigns' | 'contacts' | 'automations' | 'calendar' | 'analytics' | 'settings'>('inbox');
+  const [emailSubTab, setEmailSubTab] = useState<LegacyOrCurrentEmailTab>('overview');
   const [loading, setLoading] = useState(true);
+  const [backendHealth, setBackendHealth] = useState<BackendHealthState | 'checking'>('checking');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
 
@@ -47,9 +53,16 @@ export const App: React.FC = () => {
   // Modals
   const [showCreateRuleModal, setShowCreateRuleModal] = useState(false);
   const [showCreatePostModal, setShowCreatePostModal] = useState(false);
+  const [publishingFilterIntent, setPublishingFilterIntent] = useState<{
+    tab?: 'all' | 'scheduled' | 'published' | 'failed' | 'drafts';
+    platform?: string;
+    nonce: number;
+  } | null>(null);
 
   // Toast / Notification banner from OAuth redirect
   const [notification, setNotification] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
 
   // Load initial data
   const refreshAllData = async () => {
@@ -82,13 +95,50 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    refreshAllData();
+    let active = true;
+    let sessionReady = false;
+    const checkBackendConnection = async () => {
+      try {
+        const health = await checkBackendHealth();
+        if (active) setBackendHealth(health);
+      } catch {
+        if (active) setBackendHealth('disconnected');
+      }
+    };
+
+    const checkSessionAndBoot = async () => {
+      try {
+        const session = await api.getAuthSession();
+        if (!active) return;
+        if (session.authRequired && !session.authenticated) {
+          setNeedsAdminSetup(Boolean(session.needsSetup));
+          setAuthModalOpen(true);
+          setLoading(false);
+          return;
+        }
+        sessionReady = true;
+        setAuthModalOpen(false);
+        await refreshAllData();
+      } catch {
+        sessionReady = true;
+        await refreshAllData();
+      }
+    };
+
+    void checkBackendConnection();
+    checkSessionAndBoot();
+
+    const onAuthRequired = () => {
+      sessionReady = false;
+      setAuthModalOpen(true);
+    };
+    window.addEventListener('sm:auth-required', onAuthRequired);
 
     // Check URL params for OAuth results
     const params = new URLSearchParams(window.location.search);
     const requestedEmailTab = params.get('emailTab');
-    if (requestedEmailTab && ['inbox', 'campaigns', 'contacts', 'automations', 'calendar', 'analytics', 'settings'].includes(requestedEmailTab)) {
-      setEmailSubTab(requestedEmailTab as any);
+    if (requestedEmailTab && ['overview', 'inbox', 'campaigns', 'contacts', 'automations', 'reports', 'calendar', 'analytics', 'settings'].includes(requestedEmailTab)) {
+      setEmailSubTab(requestedEmailTab as LegacyOrCurrentEmailTab);
     }
     if (params.get('connected')) {
       const platform = params.get('connected') || 'channel';
@@ -121,47 +171,88 @@ export const App: React.FC = () => {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    // Auto-refresh stats every 30 seconds
-    const interval = setInterval(refreshAllData, 30000);
-    return () => clearInterval(interval);
+    // Auto-refresh stats every 30 seconds when authenticated
+    const interval = setInterval(() => {
+      void checkBackendConnection();
+      if (sessionReady) {
+        refreshAllData();
+      }
+    }, 30000);
+    return () => {
+      active = false;
+      window.removeEventListener('sm:auth-required', onAuthRequired);
+      clearInterval(interval);
+    };
   }, []);
 
   const unrepliedCount = comments.filter(c => c.replied === 0).length;
 
+  const navigateToTab = (
+    tab: string,
+    options?: { publishingTab?: 'all' | 'scheduled' | 'published' | 'failed' | 'drafts'; platform?: string }
+  ) => {
+    if (options?.publishingTab || options?.platform) {
+      setPublishingFilterIntent({
+        tab: options.publishingTab || 'all',
+        platform: options.platform || 'all',
+        nonce: Date.now()
+      });
+    }
+    switch (tab) {
+      case 'content-studio':
+        setCurrentTab('content-publishing');
+        break;
+      case 'scheduler':
+        setCurrentTab('calendar-queue');
+        break;
+      default:
+        setCurrentTab(tab || 'overview');
+        break;
+    }
+  };
+
   const getHeaderMeta = () => {
     switch (currentTab) {
       case 'overview':
-        return { title: 'Overview', subtitle: 'Live automation metrics and real-time operations health' };
+        return { title: 'Overview', subtitle: 'Publishing queue, platform performance, and AI operations summary' };
       case 'content-publishing':
-      case 'scheduler':
       case 'content-studio':
-        return { title: 'Content & Publishing', subtitle: 'Unified multi-platform publishing, scheduled posts, drafts, and calendar' };
+        return { title: 'Content & Publishing', subtitle: 'Upload finished media, customize captions, publish now, or schedule posts' };
+      case 'calendar-queue':
+      case 'scheduler':
+        return { title: 'Calendar & Queue', subtitle: 'Scheduled calendar, published history, failed post retries, and queue actions' };
       case 'inbox':
-        return { title: 'Unified Inbox', subtitle: 'Cross-platform conversation stream, sentiment analysis, and AI replies' };
-      case 'crm':
-        return { title: 'Leads & CRM Pipeline', subtitle: 'Cross-platform captured leads, scoring, stages, and export' };
+        return { title: 'Unified Inbox', subtitle: 'Cross-platform social comments, sentiment inspection, and AI replies' };
+      case 'comment-engagement':
+        return { title: 'Comment Agent AI', subtitle: 'Semantic intent classification, KB grounding, Tool Gateway approvals, and replies' };
       case 'automations':
-        return { title: 'AI Automations & Center', subtitle: 'Centralized automations, Telegram alerts, schedules, and rule builder' };
-      case 'telegram':
-        return { title: 'Telegram AI Bot & Hub', subtitle: 'AI auto-replies, inbox, interactive message & poll builder, and scheduled queue' };
-      case 'email':
-        return { title: 'Email Automation & Marketing', subtitle: 'Multi-account Gmail, Outlook & SMTP/IMAP inbox, AI assistant, campaigns, sequences, and workflows' };
-      case 'whatsapp':
-        return { title: 'WhatsApp Automation & AI Hub', subtitle: 'Multi-account Cloud API & QR messenger, 3-column inbox, AI chatbot, workflows, follow-ups, campaigns, and Flows' };
-      case 'calling':
-        return { title: 'AI Calling Agent', subtitle: 'AI Voice Calling, automated campaigns, and verified lead management' };
+        return { title: 'Social Media Automation', subtitle: 'AI comment automation, link rules, publishing alerts, and rule workflows' };
       case 'analytics':
-        return { title: 'Performance Analytics', subtitle: 'Real platform metrics, engagement timeseries, and conversion rates' };
+        return { title: 'Analytics', subtitle: 'Platform performance, combined metrics, post delivery, and engagement analytics' };
+      case 'knowledge':
+        return { title: 'Knowledge Hub', subtitle: 'Manage the verified documents and knowledge your AI agents use across platforms' };
+      case 'telegram':
+        return { title: 'Telegram Bot & Hub', subtitle: 'AI auto-replies, inbox, interactive message & poll builder, and scheduled queue' };
+      case 'whatsapp':
+        return { title: 'WhatsApp Automation', subtitle: 'Multi-account Cloud API & QR inbox, AI chatbot, workflows, and campaigns' };
+      case 'email':
+        return { title: 'Email Automation', subtitle: 'Multi-account Gmail, Outlook & SMTP/IMAP inbox, contacts, campaigns, and automations' };
+      case 'calling':
+        return { title: 'AI Calling Agent', subtitle: 'AI Voice Calling, automated campaigns, and call outcome tracking' };
+      case 'crm':
+        return { title: 'Leads & CRM', subtitle: 'Cross-platform captured leads, qualification scoring, pipeline stages, and export' };
+      case 'missions':
+        return { title: 'Mission Control', subtitle: 'Objective planning, tool-gated DAG execution, approvals, and verified reports' };
       case 'channels':
-        return { title: 'Connected Accounts', subtitle: 'YouTube, Instagram (Uplika), WhatsApp, and Telegram integrations' };
+        return { title: 'Connected Accounts', subtitle: 'YouTube, Instagram, Telegram, and WhatsApp integrations' };
       case 'notifications':
         return { title: 'Notifications', subtitle: 'Real-time delivery status, call outcomes, and automated alert logs' };
       case 'activity':
-        return { title: 'Activity Audit Log', subtitle: 'Immutable chronological trace of all automations, posts, and webhooks' };
+        return { title: 'Activity Log', subtitle: 'Immutable chronological trace of automations, posts, and webhooks' };
       case 'settings':
-        return { title: 'Settings & Knowledge Base', subtitle: 'Brand voice, business FAQ memory, and API credentials' };
+        return { title: 'Settings', subtitle: 'API credentials, Brand Voice, and business FAQ configuration' };
       default:
-        return { title: 'SocialManager', subtitle: 'Self-hosted AI social automation platform' };
+        return { title: 'SocialManager', subtitle: 'Social media management & AI automation suite' };
     }
   };
 
@@ -172,7 +263,7 @@ export const App: React.FC = () => {
       {/* Navigation Sidebar */}
       <Sidebar
         currentTab={currentTab}
-        onSelectTab={setCurrentTab}
+        onSelectTab={navigateToTab}
         pendingPostsCount={stats.pendingScheduled}
         unrepliedCount={unrepliedCount}
         unreadNotificationsCount={unreadNotificationsCount}
@@ -187,25 +278,23 @@ export const App: React.FC = () => {
         <Header
           title={headerMeta.title}
           subtitle={headerMeta.subtitle}
+          backendHealth={backendHealth}
           onOpenNewRule={() => {
             if (currentTab === 'automations') {
               setShowCreateRuleModal(true);
             } else {
-              setCurrentTab('automations');
+              navigateToTab('automations');
               setShowCreateRuleModal(true);
             }
           }}
           onOpenNewPost={() => {
-            setCurrentTab('content-publishing');
+            navigateToTab('content-publishing');
             setShowCreatePostModal(true);
-          }}
-          onOpenAddLead={() => {
-            setCurrentTab('crm');
           }}
           onOpenCopilot={() => setCopilotOpen(true)}
           onRefresh={refreshAllData}
           onToggleMobileMenu={() => setMobileMenuOpen(prev => !prev)}
-          onNavigate={setCurrentTab}
+          onNavigate={navigateToTab}
         />
 
         {/* Global Notification Banner */}
@@ -245,17 +334,35 @@ export const App: React.FC = () => {
                   stats={stats}
                   logs={logs}
                   channels={channels}
-                  onNavigate={setCurrentTab}
+                  onNavigate={navigateToTab}
+                  onOpenNewPost={() => {
+                    navigateToTab('content-publishing');
+                    setShowCreatePostModal(true);
+                  }}
+                  onRefresh={refreshAllData}
                 />
               )}
 
-              {(currentTab === 'content-publishing' || currentTab === 'scheduler' || currentTab === 'content-studio') && (
+              {(currentTab === 'content-publishing' || currentTab === 'content-studio') && (
                 <ContentPublishingView
                   posts={posts}
                   channels={publishingTargets.length > 0 ? publishingTargets : channels}
                   onRefresh={refreshAllData}
                   showCreateModal={showCreatePostModal}
                   onCloseCreateModal={() => setShowCreatePostModal(false)}
+                  initialFilter={publishingFilterIntent}
+                />
+              )}
+
+              {(currentTab === 'calendar-queue' || currentTab === 'scheduler') && (
+                <CalendarQueueView
+                  posts={posts}
+                  channels={publishingTargets.length > 0 ? publishingTargets : channels}
+                  onRefresh={refreshAllData}
+                  onOpenNewPost={() => {
+                    navigateToTab('content-publishing');
+                    setShowCreatePostModal(true);
+                  }}
                 />
               )}
 
@@ -263,14 +370,12 @@ export const App: React.FC = () => {
                 <InboxView
                   comments={comments}
                   onRefresh={refreshAllData}
-                  onNavigate={setCurrentTab}
+                  onNavigate={navigateToTab}
                 />
               )}
 
-              {currentTab === 'crm' && (
-                <CrmView
-                  onNavigate={setCurrentTab}
-                />
+              {currentTab === 'comment-engagement' && (
+                <CommentEngagementView onNavigate={navigateToTab} />
               )}
 
               {currentTab === 'automations' && (
@@ -282,45 +387,55 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {currentTab === 'telegram' && (
-                <TelegramView />
+              {currentTab === 'analytics' && (
+                <AnalyticsView />
               )}
 
-              {currentTab === 'email' && (
-                <EmailView initialTab={emailSubTab} />
+              {currentTab === 'knowledge' && (
+                <KnowledgeHubView />
+              )}
+
+              {currentTab === 'telegram' && (
+                <TelegramView />
               )}
 
               {currentTab === 'whatsapp' && (
                 <WhatsAppView />
               )}
 
+              {currentTab === 'email' && (
+                <EmailView initialTab={emailSubTab} />
+              )}
+
               {currentTab === 'calling' && (
                 <CallingAgentView />
               )}
 
-              {currentTab === 'analytics' && (
-                <AnalyticsView />
+              {currentTab === 'crm' && (
+                <CrmView onNavigate={navigateToTab} />
+              )}
+
+              {currentTab === 'missions' && (
+                <MissionsView />
               )}
 
               {currentTab === 'channels' && (
                 <ChannelsView
                   channels={channels}
                   onRefresh={refreshAllData}
-                  onNavigate={setCurrentTab}
+                  onNavigate={navigateToTab}
                 />
               )}
 
               {currentTab === 'notifications' && (
-                <NotificationsView
-                  onNavigate={setCurrentTab}
-                />
+                <NotificationsView onNavigate={navigateToTab} />
               )}
 
               {currentTab === 'activity' && (
                 <ActivityLogView
                   logs={logs}
                   onRefresh={refreshAllData}
-                  onNavigate={setCurrentTab}
+                  onNavigate={navigateToTab}
                 />
               )}
 
@@ -337,8 +452,19 @@ export const App: React.FC = () => {
         open={copilotOpen}
         onClose={() => setCopilotOpen(false)}
         onNavigate={(tab) => {
-          setCurrentTab(tab);
+          navigateToTab(tab);
           setCopilotOpen(false);
+        }}
+      />
+
+      {/* Minimal Phase 0 Session Auth Gate (shown only when authentication is required) */}
+      <AuthGateModal
+        open={authModalOpen}
+        needsSetup={needsAdminSetup}
+        onAuthenticated={() => {
+          setAuthModalOpen(false);
+          setNeedsAdminSetup(false);
+          refreshAllData();
         }}
       />
     </div>

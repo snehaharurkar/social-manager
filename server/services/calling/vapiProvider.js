@@ -1,6 +1,7 @@
 const BaseCallingProvider = require('./baseProvider');
 const { NormalizedCallStatus, buildUnifiedBusinessContext } = require('./types');
-const { db, getSetting, logActivity } = require('../../db');
+const { queryOne, execute, getSetting, logActivity } = require('../../db');
+const { getCurrentWorkspaceId } = require('../requestContext');
 const { formatPhoneNumber, isNumberSuppressed, addToDoNotContact } = require('../vapi');
 
 const VAPI_BASE_URL = 'https://api.vapi.ai';
@@ -10,16 +11,16 @@ class VapiProvider extends BaseCallingProvider {
     super('vapi', 'Vapi');
   }
 
-  getApiKey() {
-    return getSetting('VAPI_API_KEY') || process.env.VAPI_API_KEY || '';
+  async getApiKey(wsId = null) {
+    return (await getSetting('VAPI_API_KEY', getCurrentWorkspaceId(wsId))) || process.env.VAPI_API_KEY || '';
   }
 
-  getAssistantId() {
-    return getSetting('VAPI_ASSISTANT_ID') || '';
+  async getAssistantId(wsId = null) {
+    return (await getSetting('VAPI_ASSISTANT_ID', getCurrentWorkspaceId(wsId))) || '';
   }
 
-  getPhoneNumberId() {
-    return getSetting('VAPI_PHONE_NUMBER_ID') || '';
+  async getPhoneNumberId(wsId = null) {
+    return (await getSetting('VAPI_PHONE_NUMBER_ID', getCurrentWorkspaceId(wsId))) || '';
   }
 
   normalizeStatus(vapiStatus) {
@@ -35,9 +36,9 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async validateConfig() {
-    const apiKey = this.getApiKey();
-    const assistantId = this.getAssistantId();
-    const phoneNumberId = this.getPhoneNumberId();
+    const apiKey = await this.getApiKey();
+    const assistantId = await this.getAssistantId();
+    const phoneNumberId = await this.getPhoneNumberId();
 
     const missing = [];
     if (!apiKey) missing.push('VAPI_API_KEY');
@@ -60,7 +61,7 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async testConnection() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) {
       return { success: false, message: 'Vapi API key is missing. Add it in Provider Settings.' };
     }
@@ -87,7 +88,7 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async listAssistants() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) return [];
 
     try {
@@ -109,7 +110,7 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async listPhoneNumbers() {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey) return [];
 
     try {
@@ -132,18 +133,19 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async dispatchCall({ lead, campaign, customOpeningMessage, assistantId: overrideAssistantId }) {
-    const apiKey = this.getApiKey();
-    const phoneNumberId = this.getPhoneNumberId();
-    const assistantId = overrideAssistantId || this.getAssistantId();
+    const wsId = getCurrentWorkspaceId(lead?.workspace_id || campaign?.workspace_id);
+    const apiKey = await this.getApiKey(wsId);
+    const phoneNumberId = await this.getPhoneNumberId(wsId);
+    const assistantId = overrideAssistantId || (await this.getAssistantId(wsId));
 
     if (!apiKey) {
       throw new Error('Vapi API Key is missing. Please configure it in Provider Settings.');
     }
 
     // 1. Consent and DND verification
-    const dndEntry = isNumberSuppressed(lead.phone_number);
+    const dndEntry = await isNumberSuppressed(lead.phone_number, wsId);
     if (dndEntry || lead.do_not_contact === 1) {
-      db.prepare("UPDATE calling_leads SET call_status = 'dnc' WHERE id = ?").run(lead.id);
+      await execute("UPDATE calling_leads SET call_status = 'dnc' WHERE id = $1 AND workspace_id = $2", [lead.id, wsId]);
       throw new Error(`Call blocked: Number ${lead.phone_number} is on the Do Not Contact list (${dndEntry?.reason || 'Opted out'}).`);
     }
 
@@ -154,7 +156,7 @@ class VapiProvider extends BaseCallingProvider {
     }
 
     // 3. Build unified business context and prompt overrides
-    const context = buildUnifiedBusinessContext(lead, customOpeningMessage || campaign?.call_script);
+    const context = await buildUnifiedBusinessContext(lead, customOpeningMessage || campaign?.call_script, wsId);
 
     const payload = {
       phoneNumberId: phoneNumberId || undefined,
@@ -220,7 +222,7 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async syncCallDetails(callId) {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey || !callId) return null;
 
     try {
@@ -258,8 +260,8 @@ class VapiProvider extends BaseCallingProvider {
         if (lower.includes('do not call') || lower.includes('stop calling') || lower.includes('remove my number')) {
           leadStatus = 'dnc';
           outcomeText = 'Customer requested Do Not Contact.';
-          const lead = db.prepare('SELECT phone_number FROM calling_leads WHERE external_call_id = ?').get(callId);
-          if (lead) addToDoNotContact(lead.phone_number, 'Customer opt-out via Vapi', 'vapi');
+          const lead = await queryOne('SELECT workspace_id, phone_number FROM calling_leads WHERE external_call_id = $1', [callId]);
+          if (lead) await addToDoNotContact(lead.phone_number, 'Customer opt-out via Vapi', 'vapi', lead.workspace_id);
         } else if (lower.includes('interested') || lower.includes('send brochure') || lower.includes('trial lesson')) {
           leadStatus = 'interested';
           outcomeText = 'Interested in program.';
@@ -293,7 +295,7 @@ class VapiProvider extends BaseCallingProvider {
   }
 
   async endCall(callId) {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     if (!apiKey || !callId) return false;
 
     try {

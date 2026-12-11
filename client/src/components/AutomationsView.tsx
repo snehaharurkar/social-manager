@@ -19,6 +19,7 @@ import {
 import type { Rule, AutomationExecution, AutomationTemplate } from '../types';
 import { api } from '../api';
 import { AutomationCenterPanel } from './AutomationCenterPanel';
+import { CommentAutomationPanel } from './CommentAutomationPanel';
 
 interface AutomationsViewProps {
   rules: Rule[];
@@ -33,7 +34,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   showCreateModal = false,
   onCloseCreateModal
 }) => {
-  const [activeTab, setActiveTab] = useState<'center' | 'notifications' | 'rules' | 'templates' | 'simulator' | 'history'>('center');
+  const [activeTab, setActiveTab] = useState<'center' | 'comment-settings' | 'notifications' | 'rules' | 'templates' | 'simulator' | 'history'>('center');
   const [modalOpen, setModalOpen] = useState(showCreateModal);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
@@ -183,10 +184,10 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
         <div>
           <h2 className="text-xl font-bold text-slate-800 tracking-tight flex items-center gap-2">
             <Zap className="w-5 h-5 text-amber-500" />
-            AI Automation Engine & Rule Workflows
+            Social Media Automation
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Build keyword triggers, configure AI tone rephrasing, test with dry-run simulations, and monitor live executions.
+            Configure automatic comment fetching, AI classification &amp; replies, scheduled publishing workflows, failed-post recovery, and keyword rules.
           </p>
         </div>
 
@@ -199,7 +200,15 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                 activeTab === 'center' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
               }`}
             >
-              Automation Center
+              Publishing &amp; Alerts
+            </button>
+            <button
+              onClick={() => setActiveTab('comment-settings')}
+              className={`px-3 py-1.5 rounded-lg transition ${
+                activeTab === 'comment-settings' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              Comment Automation
             </button>
             <button
               onClick={() => setActiveTab('notifications')}
@@ -259,6 +268,11 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
           mode={activeTab}
           onRefreshParent={onRefresh}
         />
+      )}
+
+      {/* TAB: COMMENT AUTOMATION */}
+      {activeTab === 'comment-settings' && (
+        <CommentAutomationPanel onRefreshParent={onRefresh} />
       )}
 
       {/* TAB 1: ACTIVE RULES */}

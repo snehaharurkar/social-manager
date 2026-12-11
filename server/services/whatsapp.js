@@ -1,9 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { db, getSetting, logActivity, createNotification } = require('../db');
+const { query, queryOne, execute, parseJsonField, getSetting, logActivity, createNotification } = require('../db');
+const { getCurrentWorkspaceId } = require('./requestContext');
 const { polishReplyWithAi } = require('./ai');
 const baileys = require('./baileys');
-const { ensureWhatsAppSchema } = require('./whatsappSchema');
 const {
   GRAPH_BASE,
   formatPhoneNumber,
@@ -16,18 +16,9 @@ const {
   generateWhatsAppAiReply,
   qualifyLeadFromConversation
 } = require('./whatsappAi');
-
-ensureWhatsAppSchema();
-
-function parseJson(raw, fallback) {
-  if (!raw) return fallback;
-  if (typeof raw !== 'string') return raw;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
+const { resolveWorkspaceMediaFile } = require('./pathSecurity');
+const { getCourseTopicQuery } = require('./knowledge/messagingKnowledge');
+const { logger } = require('./logger');
 
 function renderWhatsAppTemplate(template, vars = {}) {
   const safe = {
@@ -42,11 +33,18 @@ function renderWhatsAppTemplate(template, vars = {}) {
     .replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => (safe[k] !== undefined && safe[k] !== null ? String(safe[k]) : ''));
 }
 
-function getHumanEscalationMessage(senderName, account = null) {
+function configEnabled(value, fallback = true) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  return !['0', 'false', 'off', 'no'].includes(String(value).trim().toLowerCase());
+}
+
+async function getHumanEscalationMessage(senderName, account = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
   const aiCfg = account?.aiConfig || {};
-  const helpName = aiCfg.handoffName || getSetting('WHATSAPP_HUMAN_HELP_NAME') || 'Our Support Manager';
-  const helpPhone = aiCfg.handoffPhone || getSetting('WHATSAPP_HUMAN_HELP_PHONE') || '';
-  const helpEmail = aiCfg.handoffEmail || getSetting('WHATSAPP_HUMAN_HELP_EMAIL') || '';
+  const helpName = aiCfg.handoffName || (await getSetting('WHATSAPP_HUMAN_HELP_NAME', wsId)) || 'Our Support Manager';
+  const helpPhone = aiCfg.handoffPhone || (await getSetting('WHATSAPP_HUMAN_HELP_PHONE', wsId)) || '';
+  const helpEmail = aiCfg.handoffEmail || (await getSetting('WHATSAPP_HUMAN_HELP_EMAIL', wsId)) || '';
   const greeting = senderName ? `Hi ${senderName}! ` : '';
 
   const lines = [`${greeting}I understand you'd like to speak with our team!`];
@@ -59,38 +57,38 @@ function getHumanEscalationMessage(senderName, account = null) {
 
 function isWithinCustomerServiceWindow(contact) {
   if (!contact?.last_inbound_at) return false;
-  const ts = Date.parse(String(contact.last_inbound_at).replace(' ', 'T') + (String(contact.last_inbound_at).includes('T') || String(contact.last_inbound_at).endsWith('Z') ? '' : 'Z'));
+  const ts = Date.parse(String(contact.last_inbound_at));
   if (!Number.isFinite(ts)) return false;
-  return (Date.now() - ts) <= 24 * 60 * 60 * 1000;
+  return Date.now() - ts <= 24 * 60 * 60 * 1000;
 }
 
-function resolveLocalUploadPath(mediaUrl) {
+async function resolveLocalUploadPath(mediaUrl, workspaceId = null) {
   if (!mediaUrl || typeof mediaUrl !== 'string') return null;
-  if (mediaUrl.startsWith('/uploads/')) {
-    const cleanRel = mediaUrl.replace(/^\/uploads\//, '').replace(/\.\./g, '');
-    const full = path.join(__dirname, '../../uploads', cleanRel);
-    return fs.existsSync(full) ? full : null;
-  }
-  return null;
+  const resolved = await resolveWorkspaceMediaFile({
+    mediaUrl: mediaUrl.trim(),
+    workspaceId: getCurrentWorkspaceId(workspaceId)
+  });
+  return resolved?.filePath || null;
 }
 
 async function uploadMediaToMeta(account, localFilePath, mimeType = 'application/octet-stream') {
   const buf = fs.readFileSync(localFilePath);
   const filename = path.basename(localFilePath);
   const ext = path.extname(filename).toLowerCase();
-  const inferredMime = mimeType !== 'application/octet-stream'
-    ? mimeType
-    : ext === '.png'
-      ? 'image/png'
-      : (ext === '.jpg' || ext === '.jpeg')
-        ? 'image/jpeg'
-        : ext === '.webp'
-          ? 'image/webp'
-          : ext === '.mp4'
-            ? 'video/mp4'
-            : ext === '.pdf'
-              ? 'application/pdf'
-              : 'application/octet-stream';
+  const inferredMime =
+    mimeType !== 'application/octet-stream'
+      ? mimeType
+      : ext === '.png'
+        ? 'image/png'
+        : ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.mp4'
+              ? 'video/mp4'
+              : ext === '.pdf'
+                ? 'application/pdf'
+                : 'application/octet-stream';
 
   const form = new FormData();
   form.append('messaging_product', 'whatsapp');
@@ -240,17 +238,20 @@ async function sendRichWhatsAppMessage({
   modelUsed = null,
   bypassOptInCheck = false,
   enforce24hWindow = false,
-  senderName = 'Business Desk'
+  senderName = 'Business Desk',
+  workspaceId = null
 }) {
   const cleanPhone = formatPhoneNumber(toPhone);
   if (!cleanPhone) {
     throw new Error('Valid recipient phone number is required.');
   }
 
-  let account = resolveWhatsAppAccount(accountId);
+  let account = await resolveWhatsAppAccount(accountId, null, workspaceId);
+  const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
   if (!account && allowSimulated) {
     account = {
       id: accountId || 'wa_default',
+      workspace_id: wsId,
       connection_type: 'cloud_api',
       phone_number_id: '',
       accessToken: '',
@@ -261,8 +262,10 @@ async function sendRichWhatsAppMessage({
     throw new Error('No WhatsApp Business account connected. Add a Cloud API or QR account in Settings first.');
   }
 
-  const contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE account_id = ? AND phone_number = ?')
-    .get(account.id, cleanPhone);
+  const contact = await queryOne(
+    'SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3',
+    [wsId, account.id, cleanPhone]
+  );
 
   if (contact && contact.opt_in_status === 'opted_out' && !bypassOptInCheck) {
     throw new Error(`Policy block: ${cleanPhone} has opted out (STOP). Re-opt-in required before sending.`);
@@ -276,7 +279,7 @@ async function sendRichWhatsAppMessage({
 
   let renderedText = content || '';
   if (contact) {
-    const cf = parseJson(contact.custom_fields_json, {});
+    const cf = parseJsonField(contact.custom_fields_json, {});
     renderedText = renderWhatsAppTemplate(renderedText, {
       name: contact.name,
       phone: contact.phone_number,
@@ -289,7 +292,7 @@ async function sendRichWhatsAppMessage({
   let externalMessageId = null;
   let deliveryStatus = 'sent';
   let deliveryError = null;
-  const localFilePath = resolveLocalUploadPath(mediaUrl);
+  const localFilePath = mediaUrl ? await resolveLocalUploadPath(mediaUrl, wsId) : null;
 
   if (account.connection_type === 'baileys_qr' && !allowSimulated) {
     const st = baileys.getStatus(account.id);
@@ -297,11 +300,12 @@ async function sendRichWhatsAppMessage({
       throw new Error(`WhatsApp Web QR account "${account.account_name}" is disconnected. Scan QR to connect.`);
     }
     try {
-      const outboundText = messageType === 'interactive'
-        ? formatInteractiveAsPlainText(interactive, renderedText)
-        : messageType === 'template'
-          ? (renderedText || `[Template: ${template?.name}]`)
-          : renderedText;
+      const outboundText =
+        messageType === 'interactive'
+          ? formatInteractiveAsPlainText(interactive, renderedText)
+          : messageType === 'template'
+            ? renderedText || `[Template: ${template?.name}]`
+            : renderedText;
 
       await baileys.sendBaileysMessage(
         account.id,
@@ -316,7 +320,7 @@ async function sendRichWhatsAppMessage({
     }
   } else if (account.connection_type === 'cloud_api' && account.phone_number_id && account.accessToken) {
     try {
-      let apiPayload = {
+      const apiPayload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
         to: cleanPhone
@@ -380,47 +384,49 @@ async function sendRichWhatsAppMessage({
     throw new Error(`WhatsApp account "${account.account_name}" is missing Cloud API Phone Number ID or Access Token.`);
   }
 
-  const storedText = messageType === 'interactive'
-    ? formatInteractiveAsPlainText(interactive, renderedText)
-    : messageType === 'template'
-      ? (renderedText || `[Template: ${template?.name}]`)
-      : renderedText;
+  const storedText =
+    messageType === 'interactive'
+      ? formatInteractiveAsPlainText(interactive, renderedText)
+      : messageType === 'template'
+        ? renderedText || `[Template: ${template?.name}]`
+        : renderedText;
 
   const messageId = `wa_out_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  db.prepare(`
-    INSERT INTO whatsapp_messages (
-      id, account_id, external_message_id, phone_number, direction, sender_name,
-      message_type, message_text, media_url, media_mime, media_filename,
-      interactive_json, template_name, ai_generated, model_used,
-      status, delivery_error, is_escalated
-    ) VALUES (?, ?, ?, ?, 'outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-  `).run(
-    messageId,
-    account.id,
-    externalMessageId,
-    cleanPhone,
-    senderName,
-    messageType,
-    storedText,
-    mediaUrl || null,
-    mediaMime || null,
-    mediaFilename || null,
-    interactive ? JSON.stringify(interactive) : null,
-    template?.name || null,
-    aiGenerated ? 1 : 0,
-    modelUsed || null,
-    deliveryStatus,
-    deliveryError
+  await execute(
+    `INSERT INTO whatsapp_messages (
+       id, workspace_id, account_id, external_message_id, phone_number, direction, sender_name,
+       message_type, message_text, media_url, media_mime, media_filename,
+       interactive_json, template_name, ai_generated, model_used,
+       status, delivery_error, is_escalated
+     ) VALUES ($1,$2,$3,$4,$5,'outbound',$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,0)`,
+    [
+      messageId,
+      wsId,
+      account.id,
+      externalMessageId,
+      cleanPhone,
+      senderName,
+      messageType,
+      storedText,
+      mediaUrl || null,
+      mediaMime || null,
+      mediaFilename || null,
+      interactive ? JSON.stringify(interactive) : null,
+      template?.name || null,
+      aiGenerated ? 1 : 0,
+      modelUsed || null,
+      deliveryStatus,
+      deliveryError
+    ]
   );
 
-  db.prepare(`
-    UPDATE whatsapp_contacts
-    SET last_contacted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-    WHERE account_id = ? AND phone_number = ?
-  `).run(account.id, cleanPhone);
+  await execute(
+    'UPDATE whatsapp_contacts SET last_contacted_at = NOW(), updated_at = NOW() WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3',
+    [wsId, account.id, cleanPhone]
+  );
 
   if (deliveryStatus === 'failed') {
-    logActivity('whatsapp', 'message_failed', 'failed', `Send to ${cleanPhone} failed: ${deliveryError}`);
+    await logActivity('whatsapp', 'message_failed', 'failed', `Send to ${cleanPhone} failed: ${deliveryError}`, wsId);
     throw new Error(deliveryError || 'WhatsApp delivery failed');
   }
 
@@ -433,48 +439,57 @@ async function sendRichWhatsAppMessage({
   };
 }
 
-// Backward-compatible wrapper
-async function sendWhatsAppMessage(toPhone, messageText, options = {}) {
+async function sendWhatsAppMessage(toPhone, messageText, options = {}, workspaceId = null) {
   return await sendRichWhatsAppMessage({
-    accountId: options.accountId || null,
+    accountId: options?.accountId || null,
     toPhone,
-    messageType: options.messageType || 'text',
+    messageType: options?.messageType || 'text',
     content: messageText,
-    mediaUrl: options.mediaUrl || null,
-    interactive: options.interactive || null,
-    template: options.template || null,
-    allowSimulated: Boolean(options.allowSimulated),
-    aiGenerated: Boolean(options.aiGenerated),
-    modelUsed: options.modelUsed || null
+    mediaUrl: options?.mediaUrl || null,
+    interactive: options?.interactive || null,
+    template: options?.template || null,
+    allowSimulated: Boolean(options?.allowSimulated),
+    aiGenerated: Boolean(options?.aiGenerated),
+    modelUsed: options?.modelUsed || null,
+    workspaceId: workspaceId || options?.workspaceId || null
   });
 }
 
-function upsertContactOnInbound(accountId, cleanPhone, senderName) {
-  let contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE account_id = ? AND phone_number = ?').get(accountId, cleanPhone);
+async function upsertContactOnInbound(workspaceId, accountId, cleanPhone, senderName) {
+  let contact = await queryOne(
+    'SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3',
+    [workspaceId, accountId, cleanPhone]
+  );
   let isNewContact = false;
 
   if (!contact) {
     isNewContact = true;
-    db.prepare(`
-      INSERT INTO whatsapp_contacts (
-        account_id, phone_number, name, source, status, tags, opt_in_status,
-        lead_quality, lead_score, conversation_status, unread_count, last_inbound_at, last_contacted_at
-      ) VALUES (?, ?, ?, 'inbound', 'new', 'lead', 'opted_in', 'warm', 25, 'open', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-    `).run(accountId, cleanPhone, senderName || `WhatsApp ${cleanPhone}`);
-    contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE account_id = ? AND phone_number = ?').get(accountId, cleanPhone);
+    await execute(
+      `INSERT INTO whatsapp_contacts (
+         workspace_id, account_id, phone_number, name, source, status, tags, opt_in_status,
+         lead_quality, lead_score, conversation_status, unread_count, last_inbound_at, last_contacted_at
+       ) VALUES ($1,$2,$3,$4,'inbound','new','lead','opted_in','warm',25,'open',1,NOW(),NOW())
+       ON CONFLICT (workspace_id, account_id, phone_number) DO NOTHING`,
+      [workspaceId, accountId, cleanPhone, senderName || `WhatsApp ${cleanPhone}`]
+    );
+    contact = await queryOne(
+      'SELECT * FROM whatsapp_contacts WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3',
+      [workspaceId, accountId, cleanPhone]
+    );
   } else {
     const shouldUpdateName = senderName && (!contact.name || contact.name.startsWith('WhatsApp ') || contact.name === 'New Lead');
-    db.prepare(`
-      UPDATE whatsapp_contacts
-      SET name = COALESCE(?, name),
-          conversation_status = CASE WHEN conversation_status = 'resolved' THEN 'open' ELSE conversation_status END,
-          unread_count = COALESCE(unread_count, 0) + 1,
-          last_inbound_at = CURRENT_TIMESTAMP,
-          last_contacted_at = CURRENT_TIMESTAMP,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(shouldUpdateName ? senderName : null, contact.id);
-    contact = db.prepare('SELECT * FROM whatsapp_contacts WHERE id = ?').get(contact.id);
+    await execute(
+      `UPDATE whatsapp_contacts
+       SET name = COALESCE($1, name),
+           conversation_status = CASE WHEN conversation_status = 'resolved' THEN 'open' ELSE conversation_status END,
+           unread_count = COALESCE(unread_count, 0) + 1,
+           last_inbound_at = NOW(),
+           last_contacted_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $2`,
+      [shouldUpdateName ? senderName : null, contact.id]
+    );
+    contact = await queryOne('SELECT * FROM whatsapp_contacts WHERE id = $1', [contact.id]);
   }
 
   return { contact, isNewContact };
@@ -514,107 +529,151 @@ async function handleIncomingWhatsAppMessage({
   interactiveReplyTitle = null,
   flowResponseJson = null,
   messageId = null,
-  isSimulation = false
+  isSimulation = false,
+  workspaceId = null
 }) {
   const cleanPhone = formatPhoneNumber(from);
   if (!cleanPhone) return null;
-  const effectiveText = (text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
+  const selectedTopic = getCourseTopicQuery(interactiveReplyId);
+  const effectiveText = (selectedTopic || text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
   if (!effectiveText && !mediaUrl) return null;
 
-  const rawMsgId = messageId || `wa_in_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  let account = await resolveWhatsAppAccount(accountId, phoneNumberId, workspaceId);
+  const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
 
-  // Deduplicate repeated Meta webhook deliveries
+  if (!account && isSimulation) {
+    account = await saveWhatsAppAccount(
+      {
+        id: accountId || 'wa_default',
+        account_name: 'Primary WhatsApp Business',
+        connection_type: phoneNumberId ? 'cloud_api' : 'baileys_qr',
+        phone_number_id: phoneNumberId || '',
+        is_default: true
+      },
+      wsId
+    );
+    account = await resolveWhatsAppAccount(account.id, null, wsId);
+  }
+  if (!account) {
+    logger.warn('whatsapp_inbound_ignored', {
+      reason: 'account_not_found',
+      workspaceId: wsId,
+      accountId: accountId || null,
+      phoneNumberId: phoneNumberId || null
+    });
+    return { status: 'account_not_found' };
+  }
+
   if (messageId) {
-    try {
-      db.prepare('INSERT INTO whatsapp_webhook_events (event_key, account_id) VALUES (?, ?)').run(`msg:${messageId}`, accountId || phoneNumberId || '');
-    } catch {
+    const dedupIns = await execute(
+      'INSERT INTO whatsapp_webhook_events (event_key, workspace_id, account_id) VALUES ($1, $2, $3) ON CONFLICT (event_key) DO NOTHING',
+      [`msg:${wsId}:${account.id}:${messageId}`, wsId, account.id]
+    );
+    if (dedupIns.rowCount === 0) {
+      logger.info('whatsapp_inbound_ignored', {
+        reason: 'duplicate_message',
+        workspaceId: wsId,
+        accountId: account.id,
+        messageId
+      });
       return { status: 'duplicate_skipped', messageId };
     }
   }
 
-  let account = resolveWhatsAppAccount(accountId, phoneNumberId);
-  if (!account) {
-    account = saveWhatsAppAccount({
-      id: accountId || 'wa_default',
-      account_name: 'Primary WhatsApp Business',
-      connection_type: phoneNumberId ? 'cloud_api' : 'baileys_qr',
-      phone_number_id: phoneNumberId || '',
-      is_default: true
-    });
-    account = resolveWhatsAppAccount(account.id);
-  }
-
-  // Update webhook health timestamp
   if (!isSimulation && phoneNumberId) {
-    db.prepare("UPDATE whatsapp_accounts SET webhook_status = 'verified', last_webhook_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run(account.id);
+    await execute("UPDATE whatsapp_accounts SET webhook_status = 'verified', last_webhook_at = NOW() WHERE id = $1", [account.id]);
   }
 
-  const { contact, isNewContact } = upsertContactOnInbound(account.id, cleanPhone, senderName);
+  const rawMsgId = messageId
+    ? `wa_in_${account.id}_${messageId}`
+    : `wa_in_${account.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const { contact, isNewContact } = await upsertContactOnInbound(wsId, account.id, cleanPhone, senderName);
 
-  // Stop any waiting follow-up sequences & reply-wait workflow runs for this contact
   try {
-    db.prepare(`
-      UPDATE whatsapp_followup_enrollments
-      SET status = 'stopped', stop_reason = 'customer_replied', updated_at = CURRENT_TIMESTAMP
-      WHERE account_id = ? AND phone_number = ? AND status = 'active'
-    `).run(account.id, cleanPhone);
-  } catch {}
+    await execute(
+      `UPDATE whatsapp_followup_enrollments
+       SET status = 'stopped', stop_reason = 'customer_replied', updated_at = NOW()
+       WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 AND status = 'active'`,
+      [wsId, account.id, cleanPhone]
+    );
+  } catch (err) {
+    logger.warn('whatsapp_followup_stop_failed', {
+      workspaceId: wsId,
+      accountId: account.id,
+      contactId: contact.id,
+      error: err.message
+    });
+  }
 
-  // Store inbound message
-  db.prepare(`
-    INSERT INTO whatsapp_messages (
-      id, account_id, external_message_id, phone_number, direction, sender_name,
-      message_type, message_text, media_url, media_mime, media_filename,
-      interactive_json, status
-    ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, ?, ?, ?, ?, 'received')
-    ON CONFLICT(id) DO NOTHING
-  `).run(
-    rawMsgId,
-    account.id,
-    messageId || null,
-    cleanPhone,
-    senderName || contact.name || 'Customer',
-    messageType,
-    effectiveText,
-    mediaUrl,
-    mediaMime,
-    mediaFilename,
-    interactiveReplyId || flowResponseJson ? JSON.stringify({ interactiveReplyId, interactiveReplyTitle, flowResponseJson }) : null
+  await execute(
+    `INSERT INTO whatsapp_messages (
+       id, workspace_id, account_id, external_message_id, phone_number, direction, sender_name,
+       message_type, message_text, media_url, media_mime, media_filename,
+       interactive_json, status
+     ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10,$11,$12::jsonb,'received')
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      rawMsgId,
+      wsId,
+      account.id,
+      messageId || null,
+      cleanPhone,
+      senderName || contact.name || 'Customer',
+      messageType,
+      effectiveText,
+      mediaUrl,
+      mediaMime,
+      mediaFilename,
+      interactiveReplyId || flowResponseJson ? JSON.stringify({ interactiveReplyId, interactiveReplyTitle, flowResponseJson }) : null
+    ]
   );
 
-  // Save WhatsApp Flow response submission if nfm_reply arrived
   if (flowResponseJson) {
     try {
-      const parsedFlow = parseJson(flowResponseJson, {});
-      db.prepare(`
-        INSERT INTO whatsapp_flow_submissions (account_id, contact_id, phone_number, response_json, crm_synced)
-        VALUES (?, ?, ?, ?, 1)
-      `).run(account.id, contact.id, cleanPhone, JSON.stringify(parsedFlow));
+      const parsedFlow = parseJsonField(flowResponseJson, {});
+      await execute(
+        `INSERT INTO whatsapp_flow_submissions (workspace_id, account_id, contact_id, phone_number, response_json, crm_synced)
+         VALUES ($1,$2,$3,$4,$5::jsonb,1)`,
+        [wsId, account.id, contact.id, cleanPhone, JSON.stringify(parsedFlow)]
+      );
 
       const nextName = parsedFlow.name || parsedFlow.full_name || null;
       const nextEmail = parsedFlow.email || null;
-      const prevCf = parseJson(contact.custom_fields_json, {});
-      db.prepare(`
-        UPDATE whatsapp_contacts
-        SET name = COALESCE(?, name), email = COALESCE(?, email),
-            custom_fields_json = ?, tags = CASE WHEN COALESCE(tags,'') = '' THEN 'flow_submission' ELSE tags || ',flow_submission' END,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(nextName, nextEmail, JSON.stringify({ ...prevCf, ...parsedFlow }), contact.id);
-    } catch {}
+      const prevCf = parseJsonField(contact.custom_fields_json, {});
+      await execute(
+        `UPDATE whatsapp_contacts
+         SET name = COALESCE($1, name), email = COALESCE($2, email),
+             custom_fields_json = $3::jsonb,
+             tags = CASE WHEN COALESCE(tags,'') = '' THEN 'flow_submission' ELSE tags || ',flow_submission' END,
+             updated_at = NOW()
+         WHERE id = $4`,
+        [nextName, nextEmail, JSON.stringify({ ...prevCf, ...parsedFlow }), contact.id]
+      );
+    } catch (err) {
+      logger.warn('whatsapp_flow_submission_persist_failed', {
+        workspaceId: wsId,
+        accountId: account.id,
+        contactId: contact.id,
+        error: err.message
+      });
+    }
   }
 
-  logActivity('whatsapp', 'whatsapp_message', 'success', `[${account.account_name}] Inbound from ${senderName || cleanPhone}: "${effectiveText.slice(0, 50)}"`);
+  await logActivity('whatsapp', 'whatsapp_message', 'success', `[${account.account_name}] Inbound from ${senderName || cleanPhone}: "${effectiveText.slice(0, 50)}"`, wsId);
 
-  // Check Opt-Out / Opt-In keywords
   const msgSettings = account.messagingSettings || {};
-  const optOutWords = String(msgSettings.optOutKeywords || 'STOP,UNSUBSCRIBE,CANCEL,END,QUIT').split(',').map((w) => w.trim().toLowerCase()).filter(Boolean);
-  const optInWords = String(msgSettings.optInKeywords || 'START,SUBSCRIBE,YES').split(',').map((w) => w.trim().toLowerCase()).filter(Boolean);
+  const optOutWords = String(msgSettings.optOutKeywords || 'STOP,UNSUBSCRIBE,CANCEL,END,QUIT')
+    .split(',')
+    .map((w) => w.trim().toLowerCase())
+    .filter(Boolean);
+  const optInWords = String(msgSettings.optInKeywords || 'START,SUBSCRIBE,YES')
+    .split(',')
+    .map((w) => w.trim().toLowerCase())
+    .filter(Boolean);
   const lowerMsg = effectiveText.toLowerCase();
 
   if (optOutWords.includes(lowerMsg)) {
-    db.prepare("UPDATE whatsapp_contacts SET opt_in_status = 'opted_out', opted_out_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(contact.id);
+    await execute("UPDATE whatsapp_contacts SET opt_in_status = 'opted_out', opted_out_at = NOW(), updated_at = NOW() WHERE id = $1", [contact.id]);
     const byeText = 'You have been unsubscribed from promotional WhatsApp messages. Reply START anytime to opt back in.';
     try {
       await sendRichWhatsAppMessage({
@@ -623,79 +682,124 @@ async function handleIncomingWhatsAppMessage({
         content: byeText,
         allowSimulated: isSimulation,
         bypassOptInCheck: true,
-        senderName: account.account_name
+        senderName: account.account_name,
+        workspaceId: wsId
       });
-    } catch {}
+    } catch (err) {
+      logger.warn('whatsapp_opt_out_confirmation_failed', {
+        workspaceId: wsId,
+        accountId: account.id,
+        contactId: contact.id,
+        messageId: messageId || null,
+        error: err.message
+      });
+    }
     return { type: 'opted_out', reply: byeText, contactId: contact.id };
   }
 
   if (contact.opt_in_status === 'opted_out' && optInWords.includes(lowerMsg)) {
-    db.prepare("UPDATE whatsapp_contacts SET opt_in_status = 'opted_in', opted_out_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(contact.id);
+    await execute("UPDATE whatsapp_contacts SET opt_in_status = 'opted_in', opted_out_at = NULL, updated_at = NOW() WHERE id = $1", [contact.id]);
+  } else if (contact.opt_in_status === 'opted_out') {
+    logger.info('whatsapp_inbound_ignored', {
+      reason: 'contact_opted_out',
+      workspaceId: wsId,
+      accountId: account.id,
+      contactId: contact.id,
+      messageId: messageId || null
+    });
+    return { type: 'opted_out_no_reply', contactId: contact.id, reply: null };
   }
 
-  // Trigger native WhatsApp workflows & campaign reply tracking asynchronously
   try {
-    db.prepare(`
-      UPDATE whatsapp_campaign_recipients
-      SET replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP)
-      WHERE account_id = ? AND phone_number = ? AND replied_at IS NULL AND sent_at >= datetime('now', '-14 days')
-    `).run(account.id, cleanPhone);
+    await execute(
+      `UPDATE whatsapp_campaign_recipients
+       SET replied_at = COALESCE(replied_at, NOW())
+       WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 AND replied_at IS NULL AND sent_at >= NOW() - interval '14 days'`,
+      [wsId, account.id, cleanPhone]
+    );
   } catch {}
 
   try {
     const { triggerWhatsAppWorkflowEvent } = require('./whatsappAutomationEngine');
     if (isNewContact) {
-      triggerWhatsAppWorkflowEvent('new_contact', { accountId: account.id, contactId: contact.id, phone_number: cleanPhone, name: contact.name, text: effectiveText, allowSimulated: isSimulation }).catch(() => {});
+      triggerWhatsAppWorkflowEvent(
+        'new_contact',
+        { accountId: account.id, contactId: contact.id, phone_number: cleanPhone, name: contact.name, text: effectiveText, allowSimulated: isSimulation },
+        wsId
+      ).catch(() => {});
     }
-    triggerWhatsAppWorkflowEvent('incoming_message', { accountId: account.id, contactId: contact.id, phone_number: cleanPhone, name: contact.name, text: effectiveText, messageType, allowSimulated: isSimulation }).catch(() => {});
+    triggerWhatsAppWorkflowEvent(
+      'incoming_message',
+      { accountId: account.id, contactId: contact.id, phone_number: cleanPhone, name: contact.name, text: effectiveText, messageType, allowSimulated: isSimulation },
+      wsId
+    ).catch(() => {});
     if (flowResponseJson) {
-      triggerWhatsAppWorkflowEvent('form_submission', { accountId: account.id, contactId: contact.id, phone_number: cleanPhone, name: contact.name, formData: parseJson(flowResponseJson, {}), allowSimulated: isSimulation }).catch(() => {});
+      triggerWhatsAppWorkflowEvent(
+        'form_submission',
+        { accountId: account.id, contactId: contact.id, phone_number: cleanPhone, name: contact.name, formData: parseJsonField(flowResponseJson, {}), allowSimulated: isSimulation },
+        wsId
+      ).catch(() => {});
     }
   } catch {}
 
   const aiCfg = account.aiConfig || {};
-  const autoReplyEnabled = aiCfg.enabled !== false && aiCfg.autoReplyEnabled !== false;
+  const autoReplyEnabled = configEnabled(aiCfg.enabled) && configEnabled(aiCfg.autoReplyEnabled);
+  if (!autoReplyEnabled) {
+    logger.info('whatsapp_inbound_ignored', {
+      reason: 'auto_reply_disabled',
+      workspaceId: wsId,
+      accountId: account.id,
+      messageId: messageId || null
+    });
+    return { type: 'received_no_autoreply', contactId: contact.id, reply: null };
+  }
 
-  // Check manual human takeover AI pause
   if (contact.ai_paused) {
     const pauseExpired = contact.ai_paused_until && Date.now() >= Date.parse(contact.ai_paused_until);
     if (pauseExpired) {
-      db.prepare('UPDATE whatsapp_contacts SET ai_paused = 0, ai_paused_until = NULL WHERE id = ?').run(contact.id);
+      await execute('UPDATE whatsapp_contacts SET ai_paused = 0, ai_paused_until = NULL WHERE id = $1', [contact.id]);
     } else {
+      logger.info('whatsapp_inbound_ignored', {
+        reason: 'human_handoff_paused',
+        workspaceId: wsId,
+        accountId: account.id,
+        contactId: contact.id
+      });
       return { type: 'ai_paused_human_takeover', contactId: contact.id, reply: null };
     }
   }
 
-  // Check welcome menu / quick-reply option click BEFORE keyword/AI
   const matchedOption = matchWelcomeOption(account.welcomeConfig, effectiveText, interactiveReplyId);
   if (matchedOption) {
     if (matchedOption.tag) {
-      const existingTags = String(contact.tags || '').split(',').map((t) => t.trim()).filter(Boolean);
+      const existingTags = String(contact.tags || '')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
       if (!existingTags.includes(matchedOption.tag)) {
         existingTags.push(matchedOption.tag);
-        db.prepare('UPDATE whatsapp_contacts SET tags = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(existingTags.join(','), contact.id);
+        await execute('UPDATE whatsapp_contacts SET tags = $1, updated_at = NOW() WHERE id = $2', [existingTags.join(','), contact.id]);
       }
     }
     if (matchedOption.assignTo) {
-      db.prepare('UPDATE whatsapp_contacts SET assigned_to = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(matchedOption.assignTo, contact.id);
+      await execute('UPDATE whatsapp_contacts SET assigned_to = $1, updated_at = NOW() WHERE id = $2', [matchedOption.assignTo, contact.id]);
     }
     if (matchedOption.actionType === 'handoff') {
-      db.prepare("UPDATE whatsapp_contacts SET status = 'escalated', ai_paused = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(contact.id);
-      const handoffReply = renderWhatsAppTemplate(matchedOption.responseText || getHumanEscalationMessage(contact.name, account), { name: contact.name });
-      await sendRichWhatsAppMessage({ accountId: account.id, toPhone: cleanPhone, content: handoffReply, allowSimulated: isSimulation, senderName: aiCfg.botName || account.account_name });
-      db.prepare('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = ?').run(rawMsgId);
-      createNotification('WhatsApp Human Handoff', `${contact.name || cleanPhone} requested human assistance on ${account.account_name}`, 'whatsapp', 'warning', 'whatsapp_inbox', contact.id);
+      await execute("UPDATE whatsapp_contacts SET status = 'escalated', ai_paused = 1, updated_at = NOW() WHERE id = $1", [contact.id]);
+      const handoffReply = renderWhatsAppTemplate(matchedOption.responseText || (await getHumanEscalationMessage(contact.name, account, wsId)), { name: contact.name });
+      await sendRichWhatsAppMessage({ accountId: account.id, toPhone: cleanPhone, content: handoffReply, allowSimulated: isSimulation, senderName: aiCfg.botName || account.account_name, workspaceId: wsId });
+      await execute('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = $1', [rawMsgId]);
+      await createNotification('WhatsApp Human Handoff', `${contact.name || cleanPhone} requested human assistance on ${account.account_name}`, 'whatsapp', 'warning', 'whatsapp_inbox', contact.id, null, wsId);
       return { type: 'interactive_handoff', optionId: matchedOption.id, reply: handoffReply, contact };
     }
     if (matchedOption.responseText) {
       const optReply = renderWhatsAppTemplate(matchedOption.responseText, { name: contact.name });
-      await sendRichWhatsAppMessage({ accountId: account.id, toPhone: cleanPhone, content: optReply, allowSimulated: isSimulation, senderName: aiCfg.botName || account.account_name });
-      db.prepare("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(contact.id);
+      await sendRichWhatsAppMessage({ accountId: account.id, toPhone: cleanPhone, content: optReply, allowSimulated: isSimulation, senderName: aiCfg.botName || account.account_name, workspaceId: wsId });
+      await execute("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = NOW() WHERE id = $1", [contact.id]);
       return { type: 'interactive_menu_reply', optionId: matchedOption.id, reply: optReply, contact };
     }
   }
 
-  // Welcome message on first inbound message if configured
   if (isNewContact && account.welcomeConfig?.enabled && account.welcomeConfig?.sendOnFirstInbound) {
     const welcomePayload = buildWelcomeInteractivePayload(account, contact);
     try {
@@ -706,9 +810,9 @@ async function handleIncomingWhatsAppMessage({
         content: welcomePayload.content,
         interactive: welcomePayload.interactive,
         allowSimulated: isSimulation,
-        senderName: aiCfg.botName || account.account_name
+        senderName: aiCfg.botName || account.account_name,
+        workspaceId: wsId
       });
-      // If user only said a simple greeting like "hi", return welcome cleanly without double-replying
       if (/^(hi|hello|hey|namaste|good morning|good evening|hii+)[\s!.]*$/i.test(effectiveText)) {
         return { type: 'welcome_sent', reply: sentWelcome.text, contact };
       }
@@ -717,188 +821,186 @@ async function handleIncomingWhatsAppMessage({
     }
   }
 
-  if (!autoReplyEnabled) {
-    return { type: 'received_no_autoreply', contactId: contact.id, reply: null };
-  }
-
-  // Human Escalation Keywords
   if (aiCfg.handoffEnabled !== false && isHumanEscalationRequested(effectiveText, aiCfg.handoffKeywords)) {
-    const escalationReply = getHumanEscalationMessage(senderName || contact.name, account);
+    const escalationReply = await getHumanEscalationMessage(senderName || contact.name, account, wsId);
     const pauseUntil = aiCfg.resumeAfterMinutes ? new Date(Date.now() + Number(aiCfg.resumeAfterMinutes) * 60000).toISOString() : null;
-    db.prepare(`
-      UPDATE whatsapp_contacts
-      SET status = 'escalated',
-          ai_paused = ?,
-          ai_paused_until = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(aiCfg.pauseOnHumanTakeover !== false ? 1 : 0, pauseUntil, contact.id);
+    await execute(
+      `UPDATE whatsapp_contacts SET status = 'escalated', ai_paused = $1, ai_paused_until = $2, updated_at = NOW() WHERE id = $3`,
+      [aiCfg.pauseOnHumanTakeover !== false ? 1 : 0, pauseUntil, contact.id]
+    );
 
     await sendRichWhatsAppMessage({
       accountId: account.id,
       toPhone: cleanPhone,
       content: escalationReply,
       allowSimulated: isSimulation,
-      senderName: aiCfg.botName || account.account_name
+      senderName: aiCfg.botName || account.account_name,
+      workspaceId: wsId
     });
-    db.prepare('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = ?').run(rawMsgId);
-    createNotification('WhatsApp Human Handoff', `${contact.name || cleanPhone} asked to speak with a human agent.`, 'whatsapp', 'warning', 'whatsapp_inbox', contact.id);
-    logActivity('whatsapp', 'whatsapp_escalation', 'success', `Escalated ${cleanPhone} on ${account.account_name}`);
+    await execute('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = $1', [rawMsgId]);
+    await createNotification('WhatsApp Human Handoff', `${contact.name || cleanPhone} asked to speak with a human agent.`, 'whatsapp', 'warning', 'whatsapp_inbox', contact.id, null, wsId);
+    await logActivity('whatsapp', 'whatsapp_escalation', 'success', `Escalated ${cleanPhone} on ${account.account_name}`, wsId);
     return { type: 'escalated', reply: escalationReply, contact };
   }
 
-  // Keyword Auto-Reply Rules
-  const rules = db.prepare(`
-    SELECT * FROM rules
-    WHERE is_active = 1 AND (platform = 'whatsapp' OR platform = 'all')
-    ORDER BY id ASC
-  `).all();
+  const rules = await query(
+    `SELECT * FROM rules
+     WHERE workspace_id = $1 AND is_active = 1 AND (platform = 'whatsapp' OR platform = 'all')
+     ORDER BY id ASC`,
+    [wsId]
+  );
   for (const rule of rules) {
     const keywords = (rule.keywords || '').split(',').map((k) => k.trim().toLowerCase()).filter(Boolean);
     const matched = keywords.some((k) => lowerMsg.includes(k));
     if (matched) {
       let reply = rule.reply_template.replace(/\{name\}/gi, senderName || contact.name || 'friend');
       if (rule.use_ai_polish) {
-        reply = await polishReplyWithAi(reply, effectiveText, rule.ai_prompt);
+        reply = await polishReplyWithAi(reply, effectiveText, rule.ai_prompt, wsId);
       }
       await sendRichWhatsAppMessage({
         accountId: account.id,
         toPhone: cleanPhone,
         content: reply,
         allowSimulated: isSimulation,
-        senderName: aiCfg.botName || account.account_name
+        senderName: aiCfg.botName || account.account_name,
+        workspaceId: wsId
       });
-      db.prepare('UPDATE rules SET match_count = match_count + 1 WHERE id = ?').run(rule.id);
-      db.prepare("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(contact.id);
+      await execute('UPDATE rules SET match_count = match_count + 1 WHERE id = $1', [rule.id]);
+      await execute("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = NOW() WHERE id = $1", [contact.id]);
       return { type: 'rule_matched', ruleName: rule.name, reply, contact };
     }
   }
 
-  // Business Hours Check (still lets AI reply unless outside hours message overrides when AI is off)
   const inHours = isWithinBusinessHours(aiCfg.businessHours);
-
-  // Smart AI Assistant Reply with Conversation History & Knowledge Base
-  const history = db.prepare(`
-    SELECT * FROM whatsapp_messages
-    WHERE account_id = ? AND phone_number = ? AND id != ?
-    ORDER BY datetime(created_at) ASC, rowid ASC
-  `).all(account.id, cleanPhone, rawMsgId);
+  const history = await query(
+    `SELECT * FROM whatsapp_messages
+     WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3 AND id != $4
+     ORDER BY created_at ASC`,
+    [wsId, account.id, cleanPhone, rawMsgId]
+  );
 
   const aiResult = await generateWhatsAppAiReply({
     account,
     contact,
     conversationHistory: history,
-    incomingText: effectiveText
+    incomingText: effectiveText,
+    workspaceId: wsId
   });
 
   if (!aiResult.escalate && aiResult.answer) {
     await sendRichWhatsAppMessage({
       accountId: account.id,
       toPhone: cleanPhone,
+      messageType: aiResult.interactive ? 'interactive' : 'text',
       content: aiResult.answer,
+      interactive: aiResult.interactive || null,
       allowSimulated: isSimulation,
       aiGenerated: true,
       modelUsed: `${aiResult.provider}:${aiResult.model}`,
-      senderName: aiCfg.botName || account.account_name
+      senderName: aiCfg.botName || account.account_name,
+      workspaceId: wsId
     });
-    db.prepare("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(contact.id);
-    logActivity('whatsapp', 'whatsapp_ai_reply', 'success', `AI answered ${cleanPhone} via ${aiResult.model}`);
+    await execute("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = NOW() WHERE id = $1", [contact.id]);
+    await logActivity('whatsapp', 'whatsapp_ai_reply', 'success', `AI answered ${cleanPhone} via ${aiResult.model}`, wsId);
 
-    // Background AI lead qualification without blocking response
     if (aiCfg.qualifyLeads !== false) {
       const updatedHistory = [...history, { direction: 'inbound', message_text: effectiveText }, { direction: 'outbound', message_text: aiResult.answer }];
-      qualifyLeadFromConversation({ account, contact, conversationHistory: updatedHistory }).then((qual) => {
-        if (!qual) return;
-        const mergedTags = [...new Set([...String(contact.tags || '').split(',').map((t) => t.trim()).filter(Boolean), ...qual.tags])].join(',');
-        db.prepare(`
-          UPDATE whatsapp_contacts
-          SET intent = COALESCE(?, intent),
-              budget = COALESCE(?, budget),
-              requirements = COALESCE(?, requirements),
-              urgency = COALESCE(?, urgency),
-              lead_quality = ?,
-              lead_score = ?,
-              ai_last_summary = COALESCE(?, ai_last_summary),
-              tags = ?,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `).run(qual.intent, qual.budget, qual.requirements, qual.urgency, qual.lead_quality, qual.lead_score, qual.summary, mergedTags, contact.id);
-      }).catch(() => {});
+      qualifyLeadFromConversation({ account, contact, conversationHistory: updatedHistory, workspaceId: wsId })
+        .then(async (qual) => {
+          if (!qual) return;
+          const mergedTags = [...new Set([...String(contact.tags || '').split(',').map((t) => t.trim()).filter(Boolean), ...qual.tags])].join(',');
+          await execute(
+            `UPDATE whatsapp_contacts
+             SET intent = COALESCE($1, intent),
+                 budget = COALESCE($2, budget),
+                 requirements = COALESCE($3, requirements),
+                 urgency = COALESCE($4, urgency),
+                 lead_quality = $5,
+                 lead_score = $6,
+                 ai_last_summary = COALESCE($7, ai_last_summary),
+                 tags = $8,
+                 updated_at = NOW()
+             WHERE id = $9`,
+            [qual.intent, qual.budget, qual.requirements, qual.urgency, qual.lead_quality, qual.lead_score, qual.summary, mergedTags, contact.id]
+          );
+        })
+        .catch(() => {});
     }
 
     return { type: 'ai_answered', reply: aiResult.answer, model: aiResult.model, contact };
   }
 
-  // Configurable Fallback / Human Escalation when knowledge unavailable
   const fallbackReply = !inHours && aiCfg.businessHours?.outOfHoursMessage
     ? aiCfg.businessHours.outOfHoursMessage
-    : (aiCfg.fallbackMessage && aiCfg.handoffEnabled === false
+    : aiCfg.fallbackMessage && aiCfg.handoffEnabled === false
       ? renderWhatsAppTemplate(aiCfg.fallbackMessage, { name: contact.name })
-      : getHumanEscalationMessage(senderName || contact.name, account));
+      : await getHumanEscalationMessage(senderName || contact.name, account, wsId);
 
-  db.prepare(`
-    UPDATE whatsapp_contacts
-    SET status = 'escalated', updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(contact.id);
+  await execute("UPDATE whatsapp_contacts SET status = 'escalated', updated_at = NOW() WHERE id = $1", [contact.id]);
 
   await sendRichWhatsAppMessage({
     accountId: account.id,
     toPhone: cleanPhone,
     content: fallbackReply,
     allowSimulated: isSimulation,
-    senderName: aiCfg.botName || account.account_name
+    senderName: aiCfg.botName || account.account_name,
+    workspaceId: wsId
   });
-  db.prepare('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = ?').run(rawMsgId);
-  createNotification('WhatsApp Escalation', `Query from ${contact.name || cleanPhone} escalated to human support.`, 'whatsapp', 'info', 'whatsapp_inbox', contact.id);
+  await execute('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = $1', [rawMsgId]);
+  await createNotification('WhatsApp Escalation', `Query from ${contact.name || cleanPhone} escalated to human support.`, 'whatsapp', 'info', 'whatsapp_inbox', contact.id, null, wsId);
 
   return { type: 'escalated_fallback', reply: fallbackReply, contact };
 }
 
-function handleWhatsAppStatusWebhook(statusObj = {}, account = null) {
+async function handleWhatsAppStatusWebhook(statusObj = {}) {
   const extId = statusObj.id;
-  const st = statusObj.status; // 'sent' | 'delivered' | 'read' | 'failed'
+  const st = statusObj.status;
   if (!extId || !st) return false;
 
-  const errorText = Array.isArray(statusObj.errors) && statusObj.errors.length > 0
-    ? statusObj.errors.map((e) => e.title || e.message || e.code).join('; ')
-    : null;
+  const errorText =
+    Array.isArray(statusObj.errors) && statusObj.errors.length > 0
+      ? statusObj.errors.map((e) => e.title || e.message || e.code).join('; ')
+      : null;
 
-  db.prepare(`
-    UPDATE whatsapp_messages
-    SET status = ?,
-        delivery_error = COALESCE(?, delivery_error),
-        delivered_at = CASE WHEN ? IN ('delivered', 'read') THEN COALESCE(delivered_at, CURRENT_TIMESTAMP) ELSE delivered_at END,
-        read_at = CASE WHEN ? = 'read' THEN COALESCE(read_at, CURRENT_TIMESTAMP) ELSE read_at END
-    WHERE external_message_id = ?
-  `).run(st, errorText, st, st, extId);
+  await execute(
+    `UPDATE whatsapp_messages
+     SET status = $1,
+         delivery_error = COALESCE($2, delivery_error),
+         delivered_at = CASE WHEN $1 IN ('delivered', 'read') THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
+         read_at = CASE WHEN $1 = 'read' THEN COALESCE(read_at, NOW()) ELSE read_at END
+     WHERE external_message_id = $3`,
+    [st, errorText, extId]
+  );
 
-  const rec = db.prepare('SELECT id, campaign_id FROM whatsapp_campaign_recipients WHERE external_message_id = ?').get(extId);
+  const rec = await queryOne('SELECT id, campaign_id FROM whatsapp_campaign_recipients WHERE external_message_id = $1', [extId]);
   if (rec) {
-    db.prepare(`
-      UPDATE whatsapp_campaign_recipients
-      SET status = ?,
-          error_message = COALESCE(?, error_message),
-          delivered_at = CASE WHEN ? IN ('delivered', 'read') THEN COALESCE(delivered_at, CURRENT_TIMESTAMP) ELSE delivered_at END,
-          read_at = CASE WHEN ? = 'read' THEN COALESCE(read_at, CURRENT_TIMESTAMP) ELSE read_at END
-      WHERE id = ?
-    `).run(st, errorText, st, st, rec.id);
+    await execute(
+      `UPDATE whatsapp_campaign_recipients
+       SET status = $1,
+           error_message = COALESCE($2, error_message),
+           delivered_at = CASE WHEN $1 IN ('delivered', 'read') THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
+           read_at = CASE WHEN $1 = 'read' THEN COALESCE(read_at, NOW()) ELSE read_at END
+       WHERE id = $3`,
+      [st, errorText, rec.id]
+    );
 
-    const counts = db.prepare(`
-      SELECT
-        SUM(CASE WHEN status IN ('sent','delivered','read') THEN 1 ELSE 0 END) as sent_c,
-        SUM(CASE WHEN status IN ('delivered','read') THEN 1 ELSE 0 END) as deliv_c,
-        SUM(CASE WHEN status = 'read' THEN 1 ELSE 0 END) as read_c,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as fail_c,
-        SUM(CASE WHEN replied_at IS NOT NULL THEN 1 ELSE 0 END) as rep_c
-      FROM whatsapp_campaign_recipients WHERE campaign_id = ?
-    `).get(rec.campaign_id);
+    const counts = await queryOne(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status IN ('sent','delivered','read') THEN 1 ELSE 0 END), 0)::int as sent_c,
+         COALESCE(SUM(CASE WHEN status IN ('delivered','read') THEN 1 ELSE 0 END), 0)::int as deliv_c,
+         COALESCE(SUM(CASE WHEN status = 'read' THEN 1 ELSE 0 END), 0)::int as read_c,
+         COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)::int as fail_c,
+         COALESCE(SUM(CASE WHEN replied_at IS NOT NULL THEN 1 ELSE 0 END), 0)::int as rep_c
+       FROM whatsapp_campaign_recipients WHERE campaign_id = $1`,
+      [rec.campaign_id]
+    );
 
-    db.prepare(`
-      UPDATE whatsapp_campaigns
-      SET sent_count = ?, delivered_count = ?, read_count = ?, failed_count = ?, reply_count = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(counts.sent_c || 0, counts.deliv_c || 0, counts.read_c || 0, counts.fail_c || 0, counts.rep_c || 0, rec.campaign_id);
+    await execute(
+      `UPDATE whatsapp_campaigns
+       SET sent_count = $1, delivered_count = $2, read_count = $3, failed_count = $4, reply_count = $5, updated_at = NOW()
+       WHERE id = $6`,
+      [counts?.sent_c || 0, counts?.deliv_c || 0, counts?.read_c || 0, counts?.fail_c || 0, counts?.rep_c || 0, rec.campaign_id]
+    );
   }
 
   return true;

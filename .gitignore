@@ -11,16 +11,23 @@ dist/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/*.sqlite*
+data/*.sql
 data/backups/
+pgdata*/
 uploads/*
 !uploads/.gitkeep
 whatsapp_session/
 whatsapp_sessions/
+.baileys_auth/
+coverage/
 
-# Environment Secrets
+# Environment & Private Key Secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Cloud Platform & Tooling
 .netlify/

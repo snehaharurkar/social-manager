@@ -6,8 +6,8 @@ const { getSetting } = require('../db');
  */
 
 // Generate OAuth URL for Instagram / Facebook Login
-function getInstagramAuthUrl(redirectUri, state) {
-  const appId = getSetting('META_APP_ID');
+async function getInstagramAuthUrl(redirectUri, state, workspaceId = null) {
+  const appId = await getSetting('META_APP_ID', workspaceId);
   if (!appId) {
     throw new Error('META_APP_ID is not configured in Settings');
   }
@@ -32,9 +32,9 @@ function getInstagramAuthUrl(redirectUri, state) {
 }
 
 // Exchange authorization code for token
-async function exchangeInstagramCode(code, redirectUri) {
-  const appId = getSetting('META_APP_ID');
-  const appSecret = getSetting('META_APP_SECRET');
+async function exchangeInstagramCode(code, redirectUri, workspaceId = null) {
+  const appId = await getSetting('META_APP_ID', workspaceId);
+  const appSecret = await getSetting('META_APP_SECRET', workspaceId);
 
   if (!appId || !appSecret) {
     throw new Error('META_APP_ID and META_APP_SECRET must be configured in Settings');
@@ -174,11 +174,92 @@ async function publishInstagramPost(accessToken, igUserId, imageUrl, caption) {
   return publishData; // { id: "media_id" }
 }
 
+async function waitForInstagramContainerReady(accessToken, containerId, maxAttempts = 6) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const statusRes = await fetch(
+      `https://graph.facebook.com/v21.0/${containerId}?fields=status_code&access_token=${accessToken}`
+    );
+    const statusData = await statusRes.json().catch(() => ({}));
+    if (statusData?.status_code === 'FINISHED' || !statusData?.status_code) return;
+    if (statusData?.status_code === 'ERROR') {
+      throw new Error(`Instagram media container ${containerId} processing failed.`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+}
+
+// Publish an Instagram Carousel post (2 to 10 images/videos)
+async function publishInstagramCarouselPost(accessToken, igUserId, mediaItems, caption) {
+  if (!Array.isArray(mediaItems) || mediaItems.length < 2 || mediaItems.length > 10) {
+    throw new Error('Instagram carousel posts require between 2 and 10 image or video items.');
+  }
+
+  const childIds = [];
+  for (const item of mediaItems) {
+    const url = typeof item === 'string' ? item : item?.url;
+    if (!url) throw new Error('Carousel item is missing a valid media URL.');
+    const isVideo = (typeof item === 'object' && item?.media_type === 'video')
+      || /\.(mp4|mov|avi|mkv|webm|m4v)(\?|#|$)/i.test(String(url));
+
+    const itemPayload = isVideo
+      ? { is_carousel_item: true, video_url: url, media_type: 'VIDEO' }
+      : { is_carousel_item: true, image_url: url };
+
+    const itemRes = await fetch(
+      `https://graph.facebook.com/v21.0/${igUserId}/media?access_token=${accessToken}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(itemPayload)
+      }
+    );
+    const itemData = await itemRes.json();
+    if (itemData.error) throw new Error(itemData.error.message);
+    if (!itemData.id) throw new Error('Failed to create Instagram carousel item container.');
+    if (isVideo) {
+      await waitForInstagramContainerReady(accessToken, itemData.id);
+    }
+    childIds.push(itemData.id);
+  }
+
+  const carouselRes = await fetch(
+    `https://graph.facebook.com/v21.0/${igUserId}/media?access_token=${accessToken}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        media_type: 'CAROUSEL',
+        children: childIds,
+        caption
+      })
+    }
+  );
+  const carouselData = await carouselRes.json();
+  if (carouselData.error) throw new Error(carouselData.error.message);
+
+  const publishRes = await fetch(
+    `https://graph.facebook.com/v21.0/${igUserId}/media_publish?access_token=${accessToken}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ creation_id: carouselData.id })
+    }
+  );
+  const publishData = await publishRes.json();
+  if (publishData.error) throw new Error(publishData.error.message);
+
+  return {
+    ...publishData,
+    carouselCount: childIds.length
+  };
+}
+
 module.exports = {
   getInstagramAuthUrl,
   exchangeInstagramCode,
   getInstagramMedia,
   getInstagramComments,
   replyToInstagramComment,
-  publishInstagramPost
+  publishInstagramPost,
+  publishInstagramCarouselPost
 };

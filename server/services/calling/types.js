@@ -1,4 +1,5 @@
 const { getSetting } = require('../../db');
+const { getCurrentWorkspaceId } = require('../requestContext');
 
 // Normalized calling statuses supported across all providers
 const NormalizedCallStatus = {
@@ -18,22 +19,23 @@ const NormalizedCallStatus = {
  * Build unified business context and prompt variables from database settings.
  * Ensures identical business knowledge, pricing, and guidelines across Vapi, Retell, and OmniDimension.
  */
-function buildUnifiedBusinessContext(lead, customScript = null) {
-  const companyName = getSetting('CALLING_COMPANY_NAME') || 'Sneharmony Music & Creator Academy';
-  const callerName = getSetting('CALLING_AGENT_NAME') || 'Aria';
-  const businessDesc = getSetting('CALLING_BUSINESS_DESCRIPTION') || '';
-  const productDetails = getSetting('CALLING_PRODUCT_DETAILS') || '';
-  const pricing = getSetting('CALLING_PRICING') || '';
-  const offers = getSetting('CALLING_OFFERS') || '';
-  const eligibility = getSetting('CALLING_ELIGIBILITY') || '';
-  const faqs = getSetting('CALLING_FAQS') || '';
-  const salesObjectives = getSetting('CALLING_SALES_OBJECTIVES') || '';
-  const qualQuestions = getSetting('CALLING_QUALIFICATION_QUESTIONS') || '';
-  const objections = getSetting('CALLING_OBJECTION_HANDLING') || '';
-  const handoff = getSetting('CALLING_HUMAN_HANDOFF_CONTACT') || '';
-  const closingMsg = getSetting('CALLING_CLOSING_MESSAGE') || '';
+async function buildUnifiedBusinessContext(lead, customScript = null, workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId || lead?.workspace_id);
+  const companyName = (await getSetting('CALLING_COMPANY_NAME', wsId)) || 'Sneharmony Music & Creator Academy';
+  const callerName = (await getSetting('CALLING_AGENT_NAME', wsId)) || 'Aria';
+  const businessDesc = (await getSetting('CALLING_BUSINESS_DESCRIPTION', wsId)) || '';
+  const productDetails = (await getSetting('CALLING_PRODUCT_DETAILS', wsId)) || '';
+  const pricing = (await getSetting('CALLING_PRICING', wsId)) || '';
+  const offers = (await getSetting('CALLING_OFFERS', wsId)) || '';
+  const eligibility = (await getSetting('CALLING_ELIGIBILITY', wsId)) || '';
+  const faqs = (await getSetting('CALLING_FAQS', wsId)) || '';
+  const salesObjectives = (await getSetting('CALLING_SALES_OBJECTIVES', wsId)) || '';
+  const qualQuestions = (await getSetting('CALLING_QUALIFICATION_QUESTIONS', wsId)) || '';
+  const objections = (await getSetting('CALLING_OBJECTION_HANDLING', wsId)) || '';
+  const handoff = (await getSetting('CALLING_HUMAN_HANDOFF_CONTACT', wsId)) || '';
+  const closingMsg = (await getSetting('CALLING_CLOSING_MESSAGE', wsId)) || '';
 
-  const rawScript = customScript || getSetting('CALLING_DEFAULT_SCRIPT') || `Hello {name}! This is {agent_name} calling on behalf of {company_name}.`;
+  const rawScript = customScript || (await getSetting('CALLING_DEFAULT_SCRIPT', wsId)) || `Hello {name}! This is {agent_name} calling on behalf of {company_name}.`;
 
   const leadName = lead.name || 'there';
   const leadInterest = lead.interest || 'our programs';

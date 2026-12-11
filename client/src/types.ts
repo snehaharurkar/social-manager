@@ -56,6 +56,7 @@ export interface TelegramBotAccount extends Channel {
   aiConfig?: {
     botName?: string;
     autoReplyEnabled?: boolean;
+    autoWelcomeMenu?: boolean;
     provider?: string;
     model?: string;
     personality?: string;
@@ -68,6 +69,62 @@ export interface TelegramBotAccount extends Channel {
   };
   destinationsCount?: number;
   subscribersCount?: number;
+}
+
+export interface UploadedMediaFile {
+  filename: string;
+  originalName: string;
+  size: number;
+  mimeType: string;
+  mediaType: 'video' | 'image' | 'document' | 'audio';
+  url: string;
+  localPath?: string;
+  assetId?: string;
+  storageDriver?: string;
+}
+
+export interface TelegramMediaItem {
+  url: string;
+  type: 'photo' | 'video' | 'document';
+  name?: string;
+  mimeType?: string;
+  size?: number;
+}
+
+export interface PostMediaItem {
+  url: string;
+  media_type: 'image' | 'video' | 'document';
+  name?: string;
+  mime_type?: string;
+  size?: number;
+}
+
+export interface TelegramMessageDraft {
+  id?: number;
+  botChannelId: string;
+  draftName: string;
+  messageType: 'text' | 'photo' | 'video' | 'document' | 'poll' | 'quiz';
+  sendMode: 'now' | 'schedule' | 'broadcast';
+  targetMode: 'private' | 'destinations' | 'manual';
+  destinationIds: number[];
+  chatId: string;
+  audience: 'subscribers' | 'channel' | 'selected_destinations' | 'all';
+  targetStatus: string;
+  title: string;
+  content: string;
+  mediaUrl: string;
+  mediaItems?: TelegramMediaItem[];
+  linkUrl: string;
+  disableLinkPreview: boolean;
+  keyboardType: 'none' | 'inline' | 'reply';
+  buttonRows: Array<Array<{ text: string; actionType: 'url' | 'callback'; value: string }>>;
+  oneTimeReplyKeyboard: boolean;
+  replyMarkup?: any;
+  pollConfig?: any;
+  scheduledAt?: string;
+  repeatInterval?: 'none' | 'daily' | 'weekly';
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Rule {
@@ -94,14 +151,16 @@ export interface ScheduledPost {
   title?: string;
   content: string;
   media_url?: string;
+  media_items?: PostMediaItem[];
+  media_items_json?: string | PostMediaItem[];
   privacy_status?: 'public' | 'unlisted' | 'private';
-  media_type?: 'video' | 'image' | 'text';
+  media_type?: 'video' | 'image' | 'text' | 'carousel' | 'media_group';
   hashtags?: string;
   link_url?: string;
   platform_meta_json?: string;
   published_url?: string;
   scheduled_at: string;
-  status: 'pending' | 'published' | 'failed' | 'draft' | 'publishing';
+  status: 'pending' | 'published' | 'failed' | 'draft' | 'publishing' | 'unknown';
   published_at?: string;
   error_message?: string;
   is_draft?: number;
@@ -681,7 +740,8 @@ export interface PlatformPostOverride {
   title?: string;
   content?: string;
   media_url?: string;
-  media_type?: 'video' | 'image' | 'text';
+  media_items?: PostMediaItem[];
+  media_type?: 'video' | 'image' | 'text' | 'carousel' | 'media_group';
   privacy_status?: 'public' | 'unlisted' | 'private';
   hashtags?: string;
   link_url?: string;
@@ -698,6 +758,7 @@ export interface MultiPublishRequest {
   title?: string;
   content?: string;
   media_url?: string;
+  media_items?: PostMediaItem[];
   media_type?: string;
   scheduled_at?: string;
   privacy_status?: string;
@@ -1000,6 +1061,7 @@ export interface EmailCampaign {
   click_count: number;
   reply_count: number;
   bounce_count: number;
+  suppressed_count?: number;
   last_error?: string | null;
   created_at: string;
 }
@@ -1067,4 +1129,461 @@ export interface EmailAnalyticsData {
   sequenceStats: Array<any>;
   automationStats: Array<any>;
   dailySeries: Array<{ day: string; sent: number; failed: number; opens: number }>;
+}
+
+export type MissionStatus =
+  | 'SUBMITTED'
+  | 'PLANNING'
+  | 'PLAN_READY'
+  | 'APPROVAL_PENDING'
+  | 'EXECUTING'
+  | 'VERIFYING'
+  | 'COMPLETED'
+  | 'PAUSED'
+  | 'WAITING_FOR_INPUT'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'NEEDS_ATTENTION';
+
+export type MissionExecutionMode = 'AUTONOMOUS' | 'APPROVAL_REQUIRED' | 'DRY_RUN' | 'MANUAL';
+
+export interface MissionTaskItem {
+  id: string;
+  mission_id: string;
+  task_key: string;
+  title: string;
+  description: string;
+  task_type: 'tool' | 'ai_synthesis' | 'verification' | 'report';
+  tool_id: string | null;
+  tool_input: Record<string, any>;
+  dependencies: string[];
+  parallel_group: string | null;
+  priority: number;
+  risk_level: string;
+  requires_approval: boolean;
+  execution_mode: string;
+  status: 'PENDING' | 'READY' | 'RUNNING' | 'APPROVAL_REQUIRED' | 'WAITING_FOR_INPUT' | 'COMPLETED' | 'FAILED' | 'SKIPPED' | 'CANCELLED';
+  idempotency_key: string;
+  tool_execution_id: string | null;
+  approval_ref: string | null;
+  output_summary: Record<string, any> | null;
+  error_message: string | null;
+  retry_count: number;
+  max_retries: number;
+  gateway_status?: string | null;
+  gateway_duration_ms?: number | null;
+  created_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface MissionEventItem {
+  id: number;
+  mission_id: string;
+  task_id: string | null;
+  event_type: string;
+  from_state: string | null;
+  to_state: string | null;
+  actor_id: string | null;
+  message: string;
+  metadata_json: Record<string, any>;
+  created_at: string;
+}
+
+export interface MissionRecord {
+  id: string;
+  workspace_id: string;
+  title: string;
+  objective: string;
+  status: MissionStatus;
+  execution_mode: MissionExecutionMode;
+  created_by: string;
+  created_by_role: string;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  plan_summary?: { summary?: string; taskCount?: number; replanCount?: number };
+  budget_estimate?: Record<string, any>;
+  restricted_actions?: Array<{ taskKey: string; toolId: string; riskLevel: string; title: string }>;
+  questions?: string[];
+  user_answers?: Record<string, any>;
+  final_report?: Record<string, any> | null;
+  error_message?: string | null;
+  priority: number;
+  replan_count: number;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  taskSummary?: {
+    total_tasks: number;
+    completed_tasks: number;
+    approval_tasks: number;
+    failed_tasks: number;
+  };
+}
+
+export interface MissionDetailsResponse {
+  mission: MissionRecord;
+  tasks: MissionTaskItem[];
+  events: MissionEventItem[];
+  agentRuns: Array<{
+    id: string;
+    node_name: string;
+    status: string;
+    provider?: string;
+    model?: string;
+    input_tokens: number;
+    output_tokens: number;
+    estimated_cost_usd: string | number;
+    started_at: string;
+    completed_at?: string;
+  }>;
+  latestCheckpoint: {
+    id: string;
+    node_name: string;
+    step_number: number;
+    mission_status: string;
+    created_at: string;
+  } | null;
+}
+
+export type CommentAutonomyMode = 'disabled' | 'suggestions_only' | 'approval_required' | 'autonomous';
+
+export interface SocialCommentItem {
+  id: string;
+  workspace_id: string;
+  channel_id: string;
+  channel_name?: string;
+  channel_username?: string;
+  platform: 'instagram' | 'facebook' | 'youtube';
+  platform_comment_id: string;
+  parent_comment_id?: string | null;
+  post_id: string;
+  post_title?: string | null;
+  post_caption?: string | null;
+  author_id?: string | null;
+  author_username?: string | null;
+  author_name: string;
+  comment_text: string;
+  commented_at?: string | null;
+  status: string;
+  duplicate_count?: number;
+  intent?: string | null;
+  sentiment?: 'positive' | 'neutral' | 'negative' | null;
+  language?: string | null;
+  confidence?: number | null;
+  risk_level?: 'LOW' | 'MEDIUM' | 'HIGH' | null;
+  recommended_action?: string | null;
+  requires_approval?: boolean;
+  escalation_reason?: string | null;
+  knowledge_sources?: string[];
+  knowledge_gaps?: string[];
+  guard_findings?: Record<string, any>;
+  draft_id?: string | null;
+  draft_text?: string | null;
+  edited_text?: string | null;
+  final_text?: string | null;
+  draft_status?: string | null;
+  tool_execution_id?: string | null;
+  approval_ref?: string | null;
+  provider_reply_id?: string | null;
+  verified_at?: string | null;
+  failure_reason?: string | null;
+  lead_link_id?: string | null;
+  crm_table?: string | null;
+  crm_record_id?: string | null;
+  lead_status?: string | null;
+  lead_score?: number | null;
+}
+
+export interface CommentAgentChannelSettings {
+  id?: string;
+  workspace_id: string;
+  channel_id: string;
+  autonomy_mode: CommentAutonomyMode;
+  confidence_threshold: number;
+  max_daily_replies: number;
+  reply_cooldown_seconds: number;
+  allowed_intents: string[];
+  blocked_topics: string[];
+  supported_languages: string[];
+  brand_voice?: string | null;
+  quiet_hours: { enabled: boolean; startHour: number; endHour: number; timezone?: string };
+  emergency_paused: boolean;
+  escalation_rules: {
+    alwaysEscalateRefunds?: boolean;
+    alwaysEscalateComplaints?: boolean;
+    alwaysEscalateMissingKnowledge?: boolean;
+  };
+}
+
+export interface CommentEngagementAnalytics {
+  totalComments: number;
+  publishedReplies: number;
+  pendingApprovals: number;
+  escalated: number;
+  ignored: number;
+  failed: number;
+  qualifiedLeads: number;
+  avgConfidence: number;
+  byPlatform: Array<{ platform: string; count: number }>;
+  byIntent: Array<{ intent: string; count: number }>;
+  bySentiment: Array<{ sentiment: string; count: number }>;
+  topKnowledgeGaps: Array<{ gap: string; count: number }>;
+}
+
+export interface PlatformCommentCapability {
+  platform: string;
+  provider: string;
+  monitoring: boolean;
+  publicReply: boolean;
+  privateDm: boolean;
+  monitoringReason?: string | null;
+  publicReplyReason?: string | null;
+  privateDmReason?: string | null;
+}
+
+export type CommentAutomationRuleType = 'link_automation' | 'ai_reply';
+export type CommentDeliveryMode = 'public_reply' | 'private_dm' | 'dm_with_public_fallback';
+
+export interface CommentAutomationRule {
+  id: string;
+  workspace_id: string;
+  name: string;
+  enabled: boolean;
+  rule_type: CommentAutomationRuleType;
+  channel_ids: string[];
+  post_scope: 'all' | 'specific';
+  post_ids: string[];
+  trigger_phrases: string[];
+  trigger_intents: string[];
+  destination_url?: string | null;
+  reply_template?: string | null;
+  delivery_mode: CommentDeliveryMode;
+  autonomy_mode: 'approval_required' | 'autonomous';
+  knowledge_source_ids: string[];
+  match_count: number;
+  last_triggered_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommentAutomationTestResult {
+  success: boolean;
+  dryRun: boolean;
+  analysis: {
+    intent: string;
+    sentiment: string;
+    language: string;
+    confidence: number;
+    knowledge_gaps: string[];
+  };
+  matchedRule: {
+    id: string;
+    name: string;
+    rule_type: string;
+    matchReason?: string | null;
+    destination_url?: string | null;
+  } | null;
+  replyText: string;
+  knowledgeSources: Array<{ id: string; title: string; category: string }>;
+  delivery: {
+    deliveryChannel: string;
+    fallbackUsed: boolean;
+    supported: boolean;
+    unsupportedReason?: string | null;
+    capabilities: PlatformCommentCapability;
+  };
+  policy: {
+    decision: string;
+    recommendedAction: string;
+    requiresApproval: boolean;
+    riskLevel: string;
+    reasons: string[];
+  };
+  guards?: Record<string, any>;
+}
+
+export interface CommandCentreAnalytics {
+  success: boolean;
+  range: '7d' | '30d' | '90d';
+  granularity: 'daily' | 'weekly' | 'monthly';
+  platform: 'all' | 'youtube' | 'instagram' | 'telegram';
+  kpis: {
+    connectedAccounts: {
+      total: number;
+      active: number;
+      needsReauth: number;
+      byPlatform: Record<string, number>;
+    };
+    postsPublished: {
+      value: number;
+      previous: number;
+      changePct: number | null;
+    };
+    postsScheduled: {
+      value: number;
+      nextScheduledAt: string | null;
+    };
+    failedTasks: {
+      value: number;
+      previous: number;
+      changePct: number | null;
+    };
+    engagement: {
+      available: boolean;
+      totalInteractions: number;
+      previousInteractions: number;
+      changePct: number | null;
+      youtubeChannelViews: number | null;
+      commentsCount: number;
+      repliedCommentsCount: number;
+      messagesCount: number;
+      likesAvailable: boolean;
+      sharesAvailable: boolean;
+      viewsAvailable: boolean;
+    };
+  };
+  publishingPerformance: Array<{
+    bucket: string;
+    label: string;
+    total: number;
+    published: number;
+    failed: number;
+    pending: number;
+    youtube: number;
+    instagram: number;
+    telegram: number;
+  }>;
+  platformDistribution: Array<{
+    platform: string;
+    label: string;
+    postsCount: number;
+    publishedCount: number;
+    channelsCount: number;
+    pct: number;
+  }>;
+  engagementOverview: {
+    series: Array<{
+      bucket: string;
+      label: string;
+      comments: number;
+      replies: number;
+      messages: number;
+      views: number | null;
+      likes: number | null;
+      shares: number | null;
+    }>;
+    availability: Record<
+      'views' | 'likes' | 'comments' | 'shares' | 'messages',
+      { available: boolean; total: number | null; note: string }
+    >;
+  };
+  publishingHealth: {
+    published: number;
+    failed: number;
+    pending: number;
+    total: number;
+  };
+  weeklyActivity: Array<{
+    dayIndex: number;
+    day: string;
+    published: number;
+    scheduled: number;
+    failed: number;
+    total: number;
+  }>;
+  aiCommandCentre: {
+    activeAgents: Array<{
+      id: string;
+      name: string;
+      status: string;
+      activeCount: number;
+      metricLabel: string;
+      route: string;
+    }>;
+    automationStats: {
+      total: number;
+      success: number;
+      failed: number;
+      successRate: number | null;
+    };
+    recentExecutions: Array<{
+      id: number;
+      rule_name: string | null;
+      platform: string;
+      trigger_type: string;
+      status: string;
+      action_taken: string | null;
+      error_details: string | null;
+      execution_time_ms: number;
+      created_at: string;
+    }>;
+    recentCommentReplies: Array<{
+      id: string;
+      platform: string;
+      author_name: string;
+      text: string;
+      reply_text: string | null;
+      published_at: string | null;
+      created_at: string;
+    }>;
+    knowledgeSummary: {
+      total: number;
+      ready: number;
+      processing: number;
+      failed: number;
+      recentSources: Array<{
+        id: string;
+        source_name: string;
+        source_type: string;
+        ingestion_status: string;
+        updated_at: string;
+      }>;
+    };
+    latestErrors: Array<{
+      id: string;
+      source: string;
+      platform: string;
+      title: string;
+      message: string;
+      timestamp: string;
+      route: string;
+    }>;
+  };
+  platformComparison: Array<{
+    platform: string;
+    label: string;
+    connectedAccounts: number;
+    accountNames: string[];
+    publishedPosts: number;
+    failedPosts: number;
+    pendingPosts: number;
+    engagementMetricLabel: string;
+    engagementValue: number | null;
+    commentsCount: number;
+    messagesCount: number;
+    leadsCount: number;
+    recentPost: {
+      id: number;
+      title: string | null;
+      content: string;
+      published_at: string | null;
+      scheduled_at: string;
+      published_url: string | null;
+    } | null;
+    availabilityNote: string | null;
+  }>;
+  recentTimeline: Array<{
+    id: string;
+    kind: 'post_published' | 'post_failed' | 'post_scheduled' | 'automation' | 'ai_reply';
+    postId?: number;
+    platform: string;
+    accountName: string;
+    title: string;
+    detail: string;
+    status: string;
+    publishedUrl?: string | null;
+    timestamp: string;
+  }>;
 }

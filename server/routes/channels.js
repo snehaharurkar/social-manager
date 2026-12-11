@@ -1,43 +1,49 @@
 const express = require('express');
 const router = express.Router();
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const {
+  query, queryOne, execute, getSetting, setSetting, logActivity,
+  encryptChannelToken, decryptChannelRow, parseJsonField
+} = require('../db');
 const { runFullSync } = require('../services/scheduler');
 const { getUplikaInstagramAccounts } = require('../services/uplika');
-const { verifyTelegramBot, verifyTelegramChannel, startBotPolling, stopBotPolling } = require('../services/telegram');
+const { verifyTelegramBot, verifyTelegramChannel, isHttpPollerEnabled, startBotPolling, stopBotPolling } = require('../services/telegram');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { listUnifiedPublishingTargets } = require('../services/targetResolver');
 
-ensureExtendedSchema();
+const enableHttpPoller = () => isHttpPollerEnabled() && (Boolean(global.__telegramPollerOwner) || String(process.env.RUN_EMBEDDED_WORKER || 'false').toLowerCase() === 'true');
 
-// List all publishable targets across platforms (YouTube channels, Instagram accounts, Telegram destinations)
-router.get('/targets', (req, res) => {
+router.get('/targets', async (req, res) => {
   try {
-    const targets = listUnifiedPublishingTargets();
+    const wsId = req.user.workspaceId;
+    await ensureExtendedSchema(wsId);
+    const targets = await listUnifiedPublishingTargets(wsId);
     res.json({ success: true, targets });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// List all connected channels
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
-    const channels = db.prepare(`
-      SELECT id, platform, platform_id, display_name, custom_label, username, avatar_url, 
-             token_expires_at, metadata, status, created_at, updated_at
-      FROM channels
-      ORDER BY platform, created_at DESC
-    `).all();
+    const wsId = req.user.workspaceId;
+    const channels = await query(
+      `SELECT id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url,
+              token_expires_at, metadata, status, created_at, updated_at
+       FROM channels
+       WHERE workspace_id = $1
+       ORDER BY platform, created_at DESC`,
+      [wsId]
+    );
 
     const formatted = channels.map(c => {
-      let meta = {};
-      try { meta = JSON.parse(c.metadata || '{}'); } catch {}
+      const meta = parseJsonField(c.metadata, {});
+      if (meta && meta.apiKey) delete meta.apiKey;
       return {
         ...c,
         display_name: c.custom_label || c.display_name,
         meta,
-        isTokenValid: c.token_expires_at ? c.token_expires_at > Date.now() : true
+        isTokenValid: c.token_expires_at ? Number(c.token_expires_at) > Date.now() : true
       };
     });
 
@@ -47,22 +53,19 @@ router.get('/', (req, res) => {
   }
 });
 
-// Get a single channel by ID
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   try {
-    const { id } = req.params;
-    const channel = db.prepare(`
-      SELECT id, platform, platform_id, display_name, custom_label, username, avatar_url, 
-             token_expires_at, metadata, status, created_at, updated_at
-      FROM channels WHERE id = ?
-    `).get(id);
+    const wsId = req.user.workspaceId;
+    const channel = await queryOne(
+      `SELECT id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url,
+              token_expires_at, metadata, status, created_at, updated_at
+       FROM channels WHERE id = $1 AND workspace_id = $2`,
+      [req.params.id, wsId]
+    );
+    if (!channel) return res.status(404).json({ success: false, error: 'Channel not found' });
 
-    if (!channel) {
-      return res.status(404).json({ success: false, error: 'Channel not found' });
-    }
-
-    let meta = {};
-    try { meta = JSON.parse(channel.metadata || '{}'); } catch {}
+    const meta = parseJsonField(channel.metadata, {});
+    if (meta && meta.apiKey) delete meta.apiKey;
 
     res.json({
       success: true,
@@ -70,7 +73,7 @@ router.get('/:id', (req, res) => {
         ...channel,
         display_name: channel.custom_label || channel.display_name,
         meta,
-        isTokenValid: channel.token_expires_at ? channel.token_expires_at > Date.now() : true
+        isTokenValid: channel.token_expires_at ? Number(channel.token_expires_at) > Date.now() : true
       }
     });
   } catch (err) {
@@ -78,44 +81,25 @@ router.get('/:id', (req, res) => {
   }
 });
 
-// Update an existing channel's configuration (isolated to that specific account)
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { id } = req.params;
-    const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
-
-    if (!channel) {
-      return res.status(404).json({ success: false, error: 'Channel not found' });
-    }
+    const channel = await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    if (!channel) return res.status(404).json({ success: false, error: 'Channel not found' });
 
     const {
-      display_name,
-      custom_label,
-      username,
-      platform_id,
-      access_token,
-      metadata,
-      status: newStatus,
-      auto_reply_enabled,
-      publishing_enabled,
-      target_chat_id
+      display_name, custom_label, username, platform_id, access_token,
+      metadata, status: newStatus, auto_reply_enabled, publishing_enabled, target_chat_id
     } = req.body;
 
-    let existingMeta = {};
-    try { existingMeta = JSON.parse(channel.metadata || '{}'); } catch {}
-
-    const updatedMeta = {
-      ...existingMeta,
-      ...(metadata || {})
-    };
+    const existingMeta = parseJsonField(channel.metadata, {});
+    const updatedMeta = { ...existingMeta, ...(metadata || {}) };
 
     if (auto_reply_enabled !== undefined) {
       updatedMeta.autoReplyEnabled = Boolean(auto_reply_enabled);
       if (channel.platform === 'telegram') {
-        updatedMeta.aiConfig = {
-          ...(updatedMeta.aiConfig || {}),
-          autoReplyEnabled: Boolean(auto_reply_enabled)
-        };
+        updatedMeta.aiConfig = { ...(updatedMeta.aiConfig || {}), autoReplyEnabled: Boolean(auto_reply_enabled) };
       }
     }
     if (publishing_enabled !== undefined) updatedMeta.publishingEnabled = Boolean(publishing_enabled);
@@ -131,80 +115,60 @@ router.put('/:id', (req, res) => {
 
     let finalToken = channel.access_token;
     if (access_token && !access_token.includes('••••')) {
-      finalToken = access_token.trim();
+      finalToken = encryptChannelToken(access_token.trim());
     }
 
-    db.prepare(`
-      UPDATE channels 
-      SET display_name = ?,
-          custom_label = ?,
-          username = ?,
-          platform_id = ?,
-          access_token = ?,
-          metadata = ?,
-          status = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      finalDisplayName,
-      finalLabel,
-      finalUsername,
-      finalPlatformId,
-      finalToken,
-      JSON.stringify(updatedMeta),
-      finalStatus,
-      id
+    const updated = await queryOne(
+      `UPDATE channels
+       SET display_name = $1, custom_label = $2, username = $3, platform_id = $4,
+           access_token = $5, metadata = $6::jsonb, status = $7, updated_at = NOW()
+       WHERE id = $8 AND workspace_id = $9
+       RETURNING id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url, metadata, status, updated_at`,
+      [finalDisplayName, finalLabel, finalUsername, finalPlatformId, finalToken, JSON.stringify(updatedMeta), finalStatus, id, wsId]
     );
 
-    if (channel.platform === 'telegram') {
+    if (channel.platform === 'telegram' && enableHttpPoller()) {
       stopBotPolling(id);
       if (finalStatus === 'active' && finalToken) {
-        const refreshedBot = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
+        const refreshedBot = decryptChannelRow(await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [id, wsId]));
         startBotPolling(refreshedBot);
       }
     }
 
-    logActivity(channel.platform, 'channel_edit', 'success', `Updated configuration for ${channel.platform} account "${finalLabel || finalDisplayName}"`);
-
-    const updated = db.prepare('SELECT id, platform, platform_id, display_name, custom_label, username, avatar_url, metadata, status, updated_at FROM channels WHERE id = ?').get(id);
-    let parsedMeta = {};
-    try { parsedMeta = JSON.parse(updated.metadata || '{}'); } catch {}
+    await logActivity(channel.platform, 'channel_edit', 'success', `Updated configuration for ${channel.platform} account "${finalLabel || finalDisplayName}"`, wsId);
+    const parsedMeta = parseJsonField(updated.metadata, {});
+    if (parsedMeta.apiKey) delete parsedMeta.apiKey;
 
     res.json({
       success: true,
-      channel: {
-        ...updated,
-        display_name: updated.custom_label || updated.display_name,
-        meta: parsedMeta
-      },
+      channel: { ...updated, display_name: updated.custom_label || updated.display_name, meta: parsedMeta },
       message: 'Channel configuration updated successfully'
     });
   } catch (err) {
-    console.error('Error updating channel:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Live test a specific connected account (never fakes success)
 router.post('/:id/test', async (req, res) => {
+  const wsId = req.user.workspaceId;
   const { id } = req.params;
-  const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
-  if (!channel) {
-    return res.status(404).json({ success: false, error: 'Account not found' });
-  }
+  const rawChannel = await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+  if (!rawChannel) return res.status(404).json({ success: false, error: 'Account not found' });
 
-  let meta = {};
-  try { meta = JSON.parse(channel.metadata || '{}'); } catch {}
+  const channel = decryptChannelRow(rawChannel);
+  const meta = parseJsonField(channel.metadata, {});
 
   try {
     let message = '';
     if (channel.platform === 'youtube') {
       let token = channel.access_token;
-      if (channel.refresh_token && channel.token_expires_at && Date.now() > (channel.token_expires_at - 60000)) {
+      if (channel.refresh_token && channel.token_expires_at && Date.now() > (Number(channel.token_expires_at) - 60000)) {
         const refreshed = await refreshYouTubeAccessToken(channel.refresh_token);
         token = refreshed.accessToken;
-        db.prepare('UPDATE channels SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(refreshed.accessToken, refreshed.expiresAt, id);
+        await execute(
+          'UPDATE channels SET access_token = $1, token_expires_at = $2, updated_at = NOW() WHERE id = $3 AND workspace_id = $4',
+          [encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, id, wsId]
+        );
       }
       const ytRes = await fetch(
         `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&id=${encodeURIComponent(channel.platform_id)}`,
@@ -212,23 +176,19 @@ router.post('/:id/test', async (req, res) => {
       );
       const ytData = await ytRes.json().catch(() => ({}));
       if (!ytRes.ok || !ytData.items?.length) {
-        throw new Error(ytData.error?.message || `YouTube channel "${channel.display_name}" verification failed (HTTP ${ytRes.status}).`);
+        throw new Error(ytData.error?.message || `YouTube channel verification failed (HTTP ${ytRes.status}).`);
       }
       message = `Verified YouTube channel "${ytData.items[0].snippet?.title}" (${ytData.items[0].statistics?.subscriberCount || 0} subscribers).`;
     } else if (channel.platform === 'instagram') {
       if (meta.provider === 'uplika') {
         const accounts = await getUplikaInstagramAccounts(channel.access_token);
         const matched = (meta.connectionId && accounts.find(a => String(a.connectionId) === String(meta.connectionId))) || accounts[0];
-        if (!matched) {
-          throw new Error('Matching Uplika Instagram connection was not found in workspace.');
-        }
+        if (!matched) throw new Error('Matching Uplika Instagram connection was not found in workspace.');
         message = `Verified Instagram account @${matched.handle} via Uplika.`;
       } else {
         const igRes = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(channel.platform_id)}?fields=id,username,name&access_token=${encodeURIComponent(channel.access_token)}`);
         const igData = await igRes.json().catch(() => ({}));
-        if (!igRes.ok || igData.error) {
-          throw new Error(igData.error?.message || `Instagram Graph API check failed (HTTP ${igRes.status}).`);
-        }
+        if (!igRes.ok || igData.error) throw new Error(igData.error?.message || `Instagram Graph API check failed (HTTP ${igRes.status}).`);
         message = `Verified Instagram @${igData.username || igData.name} via Meta Graph API.`;
       }
     } else if (channel.platform === 'telegram') {
@@ -238,72 +198,57 @@ router.post('/:id/test', async (req, res) => {
 
     delete meta.lastError;
     meta.lastTestedAt = new Date().toISOString();
-    db.prepare("UPDATE channels SET status = 'active', metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run(JSON.stringify(meta), id);
-
-    logActivity(channel.platform, 'account_test', 'success', message);
+    await execute("UPDATE channels SET status = 'active', metadata = $1::jsonb, updated_at = NOW() WHERE id = $2 AND workspace_id = $3", [JSON.stringify(meta), id, wsId]);
+    await logActivity(channel.platform, 'account_test', 'success', message, wsId);
     res.json({ success: true, message });
   } catch (err) {
     meta.lastError = err.message;
     meta.lastTestedAt = new Date().toISOString();
-    db.prepare("UPDATE channels SET status = 'needs_reauth', metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run(JSON.stringify(meta), id);
-
-    logActivity(channel.platform, 'account_test', 'failed', `${channel.display_name}: ${err.message}`);
+    await execute("UPDATE channels SET status = 'needs_reauth', metadata = $1::jsonb, updated_at = NOW() WHERE id = $2 AND workspace_id = $3", [JSON.stringify(meta), id, wsId]);
+    await logActivity(channel.platform, 'account_test', 'failed', `${channel.display_name}: ${err.message}`, wsId);
     res.status(400).json({ success: false, error: err.message });
   }
 });
 
-// Disconnect a single account without affecting other accounts on the same platform
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { id } = req.params;
-    const channel = db.prepare('SELECT display_name, custom_label, platform FROM channels WHERE id = ?').get(id);
-    
-    if (!channel) {
-      return res.status(404).json({ success: false, error: 'Channel not found' });
-    }
+    const channel = await queryOne('SELECT display_name, custom_label, platform FROM channels WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    if (!channel) return res.status(404).json({ success: false, error: 'Channel not found' });
 
     if (channel.platform === 'telegram') {
-      stopBotPolling(id);
-      db.prepare('DELETE FROM telegram_destinations WHERE bot_channel_id = ?').run(id);
+      if (enableHttpPoller()) stopBotPolling(id);
+      await execute('DELETE FROM telegram_destinations WHERE bot_channel_id = $1 AND workspace_id = $2', [id, wsId]);
     }
 
-    db.prepare('DELETE FROM channels WHERE id = ?').run(id);
-    logActivity(channel.platform, 'channel_disconnect', 'success', `Disconnected ${channel.platform} account "${channel.custom_label || channel.display_name}"`);
-
+    await execute('DELETE FROM channels WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    await logActivity(channel.platform, 'channel_disconnect', 'success', `Disconnected ${channel.platform} account "${channel.custom_label || channel.display_name}"`, wsId);
     res.json({ success: true, message: 'Account disconnected cleanly without affecting sibling accounts' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Trigger manual sync for all or single channel
 router.post('/sync', async (req, res) => {
   try {
-    runFullSync().catch(console.error);
+    const wsId = req.user.workspaceId;
+    runFullSync(wsId).catch(console.error);
     res.json({ success: true, message: 'Sync started in background' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Connect one or multiple Instagram accounts via Uplika / MCP
 router.post('/connect-uplika', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { apiKey, mcpUrl, customUsername, customLabel, connectionId: requestedConnId } = req.body;
-    if (!apiKey && !mcpUrl) {
-      return res.status(400).json({ success: false, error: 'Uplika API Key or MCP URL is required.' });
-    }
+    if (!apiKey && !mcpUrl) return res.status(400).json({ success: false, error: 'Uplika API Key or MCP URL is required.' });
 
     const accounts = await getUplikaInstagramAccounts(apiKey);
-    const chosenList = requestedConnId
-      ? accounts.filter(a => String(a.connectionId) === String(requestedConnId))
-      : accounts;
-
-    if (chosenList.length === 0) {
-      return res.status(404).json({ success: false, error: 'Requested Instagram connection ID was not found in Uplika.' });
-    }
+    const chosenList = requestedConnId ? accounts.filter(a => String(a.connectionId) === String(requestedConnId)) : accounts;
+    if (chosenList.length === 0) return res.status(404).json({ success: false, error: 'Requested Instagram connection ID was not found.' });
 
     const connected = [];
     for (let idx = 0; idx < chosenList.length; idx++) {
@@ -311,21 +256,21 @@ router.post('/connect-uplika', async (req, res) => {
       const rawHandle = idx === 0 && customUsername ? customUsername.replace(/^@/, '') : verified.handle.replace(/^@/, '');
       const username = `@${rawHandle}`;
       const displayName = (idx === 0 && customLabel?.trim()) || verified.displayName || rawHandle;
-      const channelId = `ig_uplika_${verified.connectionId || rawHandle.replace(/[^a-zA-Z0-9_]/g, '')}`;
+      const baseSlug = `ig_uplika_${verified.connectionId || rawHandle.replace(/[^a-zA-Z0-9_]/g, '')}`;
+      const channelId = wsId === '00000000-0000-4000-8000-000000000001' ? baseSlug : `${baseSlug}_${wsId.slice(0, 8)}`;
 
       const metadata = JSON.stringify({
         provider: 'uplika',
         connectionId: verified.connectionId,
         mcpUrl: mcpUrl || 'https://api.uplika.com/mcp',
-        apiKey,
         verifiedAt: new Date().toISOString()
       });
 
-      db.prepare(`
-        INSERT INTO channels (
-          id, platform, platform_id, display_name, custom_label, username, avatar_url,
+      await execute(
+        `INSERT INTO channels (
+          id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url,
           access_token, metadata, status, updated_at
-        ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
+        ) VALUES ($1, $2, 'instagram', $3, $4, $5, $6, $7, $8, $9::jsonb, 'active', NOW())
         ON CONFLICT(id) DO UPDATE SET
           platform_id = excluded.platform_id,
           display_name = COALESCE(NULLIF(channels.custom_label, ''), excluded.display_name),
@@ -335,19 +280,15 @@ router.post('/connect-uplika', async (req, res) => {
           access_token = excluded.access_token,
           metadata = excluded.metadata,
           status = 'active',
-          updated_at = CURRENT_TIMESTAMP
-      `).run(
-        channelId,
-        verified.connectionId || channelId,
-        displayName,
-        idx === 0 && customLabel?.trim() ? customLabel.trim() : null,
-        username,
-        verified.avatarUrl,
-        apiKey,
-        metadata
+          updated_at = NOW()`,
+        [
+          channelId, wsId, verified.connectionId || channelId, displayName,
+          idx === 0 && customLabel?.trim() ? customLabel.trim() : null,
+          username, verified.avatarUrl, encryptChannelToken(apiKey), metadata
+        ]
       );
 
-      logActivity('instagram', 'channel_connect', 'success', `Connected Instagram ${username} (${displayName}) via Uplika`);
+      await logActivity('instagram', 'channel_connect', 'success', `Connected Instagram ${username} via Uplika`, wsId);
       connected.push({ channelId, username, displayName, connectionId: verified.connectionId });
     }
 
@@ -365,26 +306,24 @@ router.post('/connect-uplika', async (req, res) => {
   }
 });
 
-// Connect a Telegram Bot (+ optionally register an initial Channel/Group destination)
 router.post('/connect-telegram', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { botToken, channelId: targetChannel, customLabel, destLabel } = req.body;
-    if (!botToken || !botToken.trim()) {
-      return res.status(400).json({ success: false, error: 'Telegram Bot Token is required' });
-    }
+    if (!botToken || !botToken.trim()) return res.status(400).json({ success: false, error: 'Telegram Bot Token is required' });
 
     const cleanToken = botToken.trim();
     const bot = await verifyTelegramBot(cleanToken);
-    const channelRecordId = `tg_bot_${bot.botId}`;
+    const baseBotId = `tg_bot_${bot.botId}`;
+    const channelRecordId = wsId === '00000000-0000-4000-8000-000000000001' ? baseBotId : `${baseBotId}_${wsId.slice(0, 8)}`;
     const label = (customLabel || '').trim() || null;
     const displayName = label || `${bot.firstName} (@${bot.username})`;
     const username = `@${bot.username}`;
     const cleanTarget = (targetChannel || '').trim();
     const targetChat = cleanTarget || bot.botId;
 
-    const existingRow = db.prepare('SELECT metadata FROM channels WHERE id = ?').get(channelRecordId);
-    let prevMeta = {};
-    try { prevMeta = JSON.parse(existingRow?.metadata || '{}'); } catch {}
+    const existingRow = await queryOne('SELECT metadata FROM channels WHERE id = $1 AND workspace_id = $2', [channelRecordId, wsId]);
+    const prevMeta = parseJsonField(existingRow?.metadata, {});
 
     const metadata = JSON.stringify({
       ...prevMeta,
@@ -394,6 +333,7 @@ router.post('/connect-telegram', async (req, res) => {
       targetChatId: cleanTarget || prevMeta.targetChatId || '',
       aiConfig: prevMeta.aiConfig || {
         autoReplyEnabled: true,
+        autoWelcomeMenu: true,
         provider: 'auto',
         style: 'conversational',
         personality: `Helpful Telegram assistant for ${bot.firstName}.`
@@ -401,11 +341,11 @@ router.post('/connect-telegram', async (req, res) => {
       connectedAt: prevMeta.connectedAt || new Date().toISOString()
     });
 
-    db.prepare(`
-      INSERT INTO channels (
-        id, platform, platform_id, display_name, custom_label, username, avatar_url,
+    await execute(
+      `INSERT INTO channels (
+        id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url,
         access_token, metadata, status, updated_at
-      ) VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
+      ) VALUES ($1, $2, 'telegram', $3, $4, $5, $6, $7, $8, $9::jsonb, 'active', NOW())
       ON CONFLICT(id) DO UPDATE SET
         platform_id = COALESCE(NULLIF(excluded.platform_id, ''), channels.platform_id),
         display_name = COALESCE(NULLIF(excluded.custom_label, ''), NULLIF(channels.custom_label, ''), excluded.display_name),
@@ -414,21 +354,16 @@ router.post('/connect-telegram', async (req, res) => {
         access_token = excluded.access_token,
         metadata = excluded.metadata,
         status = 'active',
-        updated_at = CURRENT_TIMESTAMP
-    `).run(
-      channelRecordId,
-      targetChat,
-      displayName,
-      label,
-      username,
-      'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=120&auto=format&fit=crop&q=80',
-      cleanToken,
-      metadata
+        updated_at = NOW()`,
+      [
+        channelRecordId, wsId, targetChat, displayName, label, username,
+        'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=120&auto=format&fit=crop&q=80',
+        encryptChannelToken(cleanToken), metadata
+      ]
     );
 
-    // Seed global defaults ONLY if empty (do not overwrite sibling bots!)
-    if (!getSetting('TELEGRAM_BOT_TOKEN')) setSetting('TELEGRAM_BOT_TOKEN', cleanToken);
-    if (!getSetting('TELEGRAM_BOT_USERNAME')) setSetting('TELEGRAM_BOT_USERNAME', bot.username);
+    if (!(await getSetting('TELEGRAM_BOT_TOKEN', wsId))) await setSetting('TELEGRAM_BOT_TOKEN', cleanToken, wsId);
+    if (!(await getSetting('TELEGRAM_BOT_USERNAME', wsId))) await setSetting('TELEGRAM_BOT_USERNAME', bot.username, wsId);
 
     let registeredDest = null;
     if (cleanTarget) {
@@ -440,45 +375,30 @@ router.post('/connect-telegram', async (req, res) => {
       }
       const dLabel = (destLabel || '').trim() || verifiedDest.title || cleanTarget;
       const dChatId = verifiedDest.chatId || cleanTarget;
-      db.prepare(`
-        INSERT INTO telegram_destinations (label, chat_id, dest_type, bot_channel_id, title, username, can_post, member_status, status, last_error)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(bot_channel_id, chat_id) DO UPDATE SET
-          label = excluded.label,
-          title = excluded.title,
-          username = excluded.username,
-          can_post = excluded.can_post,
-          member_status = excluded.member_status,
-          status = excluded.status,
-          last_error = excluded.last_error,
-          updated_at = CURRENT_TIMESTAMP
-      `).run(
-        dLabel,
-        dChatId,
-        verifiedDest.type || 'channel',
-        channelRecordId,
-        verifiedDest.title || dLabel,
-        verifiedDest.username || null,
-        verifiedDest.canPost ? 1 : 0,
-        verifiedDest.memberStatus || 'unknown',
-        verifiedDest.error ? 'error' : 'active',
-        verifiedDest.error || null
+      registeredDest = await queryOne(
+        `INSERT INTO telegram_destinations (workspace_id, label, chat_id, dest_type, bot_channel_id, title, username, can_post, member_status, status, last_error)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT(workspace_id, bot_channel_id, chat_id) DO UPDATE SET
+           label = excluded.label, title = excluded.title, username = excluded.username,
+           can_post = excluded.can_post, member_status = excluded.member_status,
+           status = excluded.status, last_error = excluded.last_error, updated_at = NOW()
+         RETURNING *`,
+        [
+          wsId, dLabel, dChatId, verifiedDest.type || 'channel', channelRecordId,
+          verifiedDest.title || dLabel, verifiedDest.username || null,
+          verifiedDest.canPost ? 1 : 0, verifiedDest.memberStatus || 'unknown',
+          verifiedDest.error ? 'error' : 'active', verifiedDest.error || null
+        ]
       );
-      registeredDest = db.prepare('SELECT * FROM telegram_destinations WHERE bot_channel_id = ? AND chat_id = ?').get(channelRecordId, dChatId);
     }
 
-    const botRow = db.prepare('SELECT * FROM channels WHERE id = ?').get(channelRecordId);
-    startBotPolling(botRow);
+    if (enableHttpPoller()) {
+      const botRow = decryptChannelRow(await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [channelRecordId, wsId]));
+      startBotPolling(botRow);
+    }
 
-    logActivity('telegram', 'channel_connect', 'success', `Connected Telegram Bot @${bot.username} (${displayName})`);
-    res.json({
-      success: true,
-      channelId: channelRecordId,
-      username,
-      displayName,
-      bot,
-      destination: registeredDest
-    });
+    await logActivity('telegram', 'channel_connect', 'success', `Connected Telegram Bot @${bot.username} (${displayName})`, wsId);
+    res.json({ success: true, channelId: channelRecordId, username, displayName, bot, destination: registeredDest });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

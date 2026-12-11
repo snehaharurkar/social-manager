@@ -2,159 +2,302 @@ const dns = require('node:dns');
 try { dns.setDefaultResultOrder('ipv4first'); } catch {}
 
 const express = require('express');
-const cors = require('cors');
 const path = require('node:path');
 const fs = require('node:fs');
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
-const { startScheduler } = require('./services/scheduler');
-const { startTelegramPolling } = require('./services/telegram');
+const {
+  strictCorsMiddleware,
+  securityHeadersMiddleware,
+  createRateLimiter,
+  safeErrorMessage
+} = require('./middleware/security');
+const {
+  attachAuthContext,
+  enforceApiAuthPolicy
+} = require('./middleware/auth');
+const { requestLoggerMiddleware, logger } = require('./services/logger');
+const { initializeSchemas } = require('./bootstrap/schemas');
+const { dbHealthCheck, getPool, closePool } = require('./config/postgres');
+const { startBoss, stopBoss } = require('./jobs/boss');
+const { storageHealthCheck } = require('./services/mediaStorage');
+const { isHttpPollerEnabled, startTelegramPolling, stopTelegramPolling } = require('./services/telegram');
 
-const authRoutes = require('./routes/auth');
-const channelsRoutes = require('./routes/channels');
-const rulesRoutes = require('./routes/rules');
-const postsRoutes = require('./routes/posts');
-const commentsRoutes = require('./routes/comments');
-const settingsRoutes = require('./routes/settings');
-const uploadRoutes = require('./routes/upload');
-const whatsappRoutes = require('./routes/whatsapp');
-const instagramLeadsRoutes = require('./routes/instagram_leads');
-const telegramRoutes = require('./routes/telegram');
-const callingRoutes = require('./routes/calling');
-const crmRoutes = require('./routes/crm');
-const brandRoutes = require('./routes/brand');
-const analyticsRoutes = require('./routes/analytics');
-const automationsRoutes = require('./routes/automations');
-const copilotRoutes = require('./routes/copilot');
-const notificationsRoutes = require('./routes/notifications');
-const emailRoutes = require('./routes/email');
+const SINGLETON_POLLER_ADVISORY_LOCK_KEY = 7712301;
 
-const app = express();
-app.set('trust proxy', 1);
-const PORT = process.env.PORT || 5000;
+function createApp() {
+  const authRoutes = require('./routes/auth');
+  const channelsRoutes = require('./routes/channels');
+  const rulesRoutes = require('./routes/rules');
+  const postsRoutes = require('./routes/posts');
+  const commentsRoutes = require('./routes/comments');
+  const settingsRoutes = require('./routes/settings');
+  const uploadRoutes = require('./routes/upload');
+  const whatsappRoutes = require('./routes/whatsapp');
+  const instagramLeadsRoutes = require('./routes/instagram_leads');
+  const telegramRoutes = require('./routes/telegram');
+  const callingRoutes = require('./routes/calling');
+  const crmRoutes = require('./routes/crm');
+  const brandRoutes = require('./routes/brand');
+  const analyticsRoutes = require('./routes/analytics');
+  const automationsRoutes = require('./routes/automations');
+  const copilotRoutes = require('./routes/copilot');
+  const notificationsRoutes = require('./routes/notifications');
+  const emailRoutes = require('./routes/email');
+  const toolsRoutes = require('./routes/tools');
+  const missionsRoutes = require('./routes/missions');
+  const commentEngagementRoutes = require('./routes/commentEngagement');
+  const knowledgeRoutes = require('./routes/knowledge');
 
-// Middleware
-const allowedOrigins = [
-  'http://localhost:5000', 
-  'http://127.0.0.1:5000', 
-  'http://localhost:3000', 
-  'http://127.0.0.1:3000',
-  'https://kaleidoscopic-granita-e8cc8a.netlify.app'
-];
+  const app = express();
+  app.set('trust proxy', 1);
 
-app.use(cors({
-  origin: (origin, callback) => {
-    if (
-      !origin || 
-      allowedOrigins.includes(origin) || 
-      origin.startsWith('http://localhost:') || 
-      origin.endsWith('.netlify.app') ||
-      (process.env.ALLOWED_ORIGINS && process.env.ALLOWED_ORIGINS.split(',').includes(origin))
-    ) {
-      callback(null, true);
-    } else {
-      callback(null, false);
+  // Strict CORS allowlist + Defense-in-depth Security Headers + Structured Request Logs
+  app.use(requestLoggerMiddleware);
+  app.use(strictCorsMiddleware);
+  app.use(securityHeadersMiddleware);
+
+  // Bounded body parsers with rawBody preserved for HMAC webhook verification
+  app.use(express.json({
+    limit: '2mb',
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
     }
-  },
-  credentials: true
-}));
+  }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Defense-in-depth Security Headers
-app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  next();
-});
-
-app.use(express.json({
-  verify: (req, res, buf) => {
-    req.rawBody = buf;
-  }
-}));
-app.use(express.urlencoded({ extended: true }));
-
-// API Routes
-app.use('/api/auth', authRoutes);
-app.use('/api/channels', channelsRoutes);
-app.use('/api/rules', rulesRoutes);
-app.use('/api/posts', postsRoutes);
-app.use('/api/comments', commentsRoutes);
-app.use('/api/settings', settingsRoutes);
-app.use('/api/upload', uploadRoutes);
-app.use('/api/whatsapp', whatsappRoutes);
-app.use('/api/instagram', instagramLeadsRoutes);
-app.use('/api/telegram', telegramRoutes);
-app.use('/api/calling', callingRoutes);
-app.use('/api/crm', crmRoutes);
-app.use('/api/brand', brandRoutes);
-app.use('/api/analytics', analyticsRoutes);
-app.use('/api/automations', automationsRoutes);
-app.use('/api/copilot', copilotRoutes);
-app.use('/api/notifications', notificationsRoutes);
-app.use('/api/email', emailRoutes);
-
-// Global JSON & Express Error Handler
-app.use((err, req, res, next) => {
-  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-    return res.status(400).json({ error: 'Malformed JSON payload' });
-  }
-  console.error('[ServerError]', err.message);
-  res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
-});
-
-// Process-level crash prevention
-process.on('uncaughtException', (err) => {
-  console.error('[FATAL] Process Uncaught Exception prevented:', err.message);
-});
-process.on('unhandledRejection', (reason) => {
-  console.error('[WARN] Process Unhandled Rejection caught:', reason);
-});
-
-// Serve uploaded media
-const uploadsDir = path.join(__dirname, '../uploads');
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
-}
-app.use('/uploads', express.static(uploadsDir));
-
-// Healthcheck
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
-
-// Fallback for API routes that do not match: ALWAYS return JSON 404, never index.html!
-app.all('/api/*', (req, res) => {
-  res.status(404).json({ 
-    success: false, 
-    error: `API endpoint not found: ${req.method} ${req.originalUrl}` 
+  // Tiered rate limiters
+  const webhookLimiter = createRateLimiter({
+    name: 'webhooks',
+    windowMs: 60_000,
+    maxRequests: () => Number(process.env.RATE_LIMIT_WEBHOOK_MAX || 240)
   });
-});
+  const uploadLimiter = createRateLimiter({
+    name: 'uploads',
+    windowMs: 60_000,
+    maxRequests: () => Number(process.env.RATE_LIMIT_UPLOAD_MAX || 40)
+  });
+  const aiLimiter = createRateLimiter({
+    name: 'ai_endpoints',
+    windowMs: 60_000,
+    maxRequests: () => Number(process.env.RATE_LIMIT_AI_MAX || 60)
+  });
+  const apiLimiter = createRateLimiter({
+    name: 'api_general',
+    windowMs: 60_000,
+    maxRequests: () => Number(process.env.RATE_LIMIT_API_MAX || 300),
+    keyFn: (req) => req.user?.id || req.ip || 'anon'
+  });
 
-// Serve Vite frontend in production if built
-const clientDist = path.join(__dirname, '..', 'client', 'dist');
-if (fs.existsSync(clientDist)) {
-  app.use(express.static(clientDist));
-  app.use((req, res) => {
-    res.sendFile(path.join(clientDist, 'index.html'));
+  // Attach user context & apply general API security policies
+  app.use('/api', attachAuthContext);
+  app.use('/api', (req, res, next) => {
+    // Dedicated webhook/upload/AI limiters govern those routes independently
+    if (/^\/(whatsapp|instagram|telegram|calling)\/webhook|^\/email\/webhooks/i.test(req.path)) {
+      return next();
+    }
+    return apiLimiter(req, res, next);
+  });
+  app.use(
+    ['/api/whatsapp/webhook', '/api/instagram/webhook', '/api/telegram/webhook', '/api/calling/webhook', '/api/email/webhooks'],
+    webhookLimiter
+  );
+  app.use(['/api/upload', '/api/knowledge/documents'], uploadLimiter);
+  app.use(['/api/copilot', '/api/email/ai', '/api/whatsapp/ai'], aiLimiter);
+  app.use('/api', enforceApiAuthPolicy);
+
+  // Healthcheck (PostgreSQL, storage driver, process status)
+  app.get('/api/health', async (req, res) => {
+    try {
+      const [dbHealth, storageHealth] = await Promise.all([
+        dbHealthCheck(),
+        storageHealthCheck()
+      ]);
+      const ok = Boolean(dbHealth.ok);
+      res.status(ok ? 200 : 503).json({
+        status: ok ? 'ok' : 'degraded',
+        timestamp: new Date().toISOString(),
+        uptimeSeconds: Math.round(process.uptime()),
+        database: dbHealth,
+        storage: storageHealth
+      });
+    } catch (err) {
+      res.status(503).json({
+        status: 'error',
+        timestamp: new Date().toISOString(),
+        error: safeErrorMessage(err)
+      });
+    }
+  });
+
+  // API Routes
+  app.use('/api/auth', authRoutes);
+  app.use('/api/channels', channelsRoutes);
+  app.use('/api/rules', rulesRoutes);
+  app.use('/api/posts', postsRoutes);
+  app.use('/api/comments', commentsRoutes);
+  app.use('/api/settings', settingsRoutes);
+  app.use('/api/upload', uploadRoutes);
+  app.use('/api/whatsapp', whatsappRoutes);
+  app.use('/api/instagram', instagramLeadsRoutes);
+  app.use('/api/telegram', telegramRoutes);
+  app.use('/api/calling', callingRoutes);
+  app.use('/api/crm', crmRoutes);
+  app.use('/api/brand', brandRoutes);
+  app.use('/api/analytics', analyticsRoutes);
+  app.use('/api/automations', automationsRoutes);
+  app.use('/api/copilot', copilotRoutes);
+  app.use('/api/notifications', notificationsRoutes);
+  app.use('/api/email', emailRoutes);
+  app.use('/api/tools', toolsRoutes);
+  app.use('/api/missions', missionsRoutes);
+  app.use('/api/comment-engagement', commentEngagementRoutes);
+  app.use('/api/knowledge', knowledgeRoutes);
+
+  // Global JSON & Express Error Handler (sanitized against accidental secret leakage)
+  app.use((err, req, res, next) => {
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+      return res.status(400).json({ success: false, error: 'Malformed JSON payload' });
+    }
+    const cleanMsg = safeErrorMessage(err);
+    console.error('[ServerError]', cleanMsg);
+    res.status(err.status || 500).json({ success: false, error: cleanMsg });
+  });
+
+  // Block public unauthenticated static /uploads access (assets must flow via authenticated /api/upload/assets/:id)
+  app.use('/uploads', (req, res) => {
+    res.status(401).json({
+      success: false,
+      error: 'Direct unauthenticated /uploads access is disabled. Use authenticated /api/upload/assets/:id.'
+    });
+  });
+
+  // Fallback for API routes that do not match: ALWAYS return JSON 404, never index.html!
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+    });
+  });
+
+  // Serve Vite frontend in production if built
+  const clientDist = path.join(__dirname, '..', 'client', 'dist');
+  if (fs.existsSync(clientDist)) {
+    app.use(express.static(clientDist));
+    app.use((req, res) => {
+      res.sendFile(path.join(clientDist, 'index.html'));
+    });
+  }
+
+  return app;
+}
+
+async function startServer() {
+  process.on('uncaughtException', (err) => {
+    logger.error('uncaught_exception', { error: safeErrorMessage(err) });
+  });
+  process.on('unhandledRejection', (reason) => {
+    logger.warn('unhandled_rejection', {
+      error: safeErrorMessage(reason instanceof Error ? reason : new Error(String(reason)))
+    });
+  });
+
+  await initializeSchemas();
+
+  try {
+    await startBoss({ supervise: false, schedule: false });
+  } catch (err) {
+    logger.warn('pgboss_producer_init_deferred', { error: safeErrorMessage(err) });
+  }
+
+  const embeddedWorkerEnabled = String(process.env.RUN_EMBEDDED_WORKER || '').toLowerCase() === 'true';
+  const httpPollerEnabled = isHttpPollerEnabled();
+  logger.info('telegram_poller_startup_check', {
+    httpPollerEnabled,
+    embeddedWorkerEnabled,
+    enableHttpPollerEnv: process.env.ENABLE_HTTP_POLLER ?? null,
+    disableWorkerPollersEnv: process.env.DISABLE_WORKER_POLLERS ?? null
+  });
+
+  let standalonePollerLockClient = null;
+  if (embeddedWorkerEnabled) {
+    const { startWorker } = require('./worker');
+    await startWorker();
+  } else if (httpPollerEnabled) {
+    try {
+      const client = await getPool().connect();
+      const lockRes = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [SINGLETON_POLLER_ADVISORY_LOCK_KEY]);
+      if (lockRes.rows[0]?.locked) {
+        standalonePollerLockClient = client;
+        global.__telegramPollerOwner = true;
+        await startTelegramPolling();
+      } else {
+        client.release();
+        logger.info('telegram_poller_skipped', {
+          reason: 'singleton_lock_held_elsewhere',
+          lockKey: SINGLETON_POLLER_ADVISORY_LOCK_KEY
+        });
+        console.log('[Telegram Poller] Skipped in HTTP server because singleton worker already holds poller lock.');
+      }
+    } catch (err) {
+      logger.warn('telegram_poller_startup_failed', { error: safeErrorMessage(err) });
+      console.warn(`[Telegram Poller] Startup failed: ${safeErrorMessage(err)}`);
+    }
+  } else {
+    console.log('[Telegram Poller] Disabled by environment configuration.');
+  }
+
+  const app = createApp();
+  const PORT = process.env.PORT || 5000;
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    logger.info('server_listening', {
+      port: PORT,
+      embeddedWorker: embeddedWorkerEnabled,
+      httpPollerEnabled
+    });
+    console.log(`\n=================================================`);
+    console.log(`🚀 Social Manager Server running at http://localhost:${PORT}`);
+    console.log(`📡 API Endpoints available at http://localhost:${PORT}/api`);
+    console.log(`=================================================\n`);
+  });
+
+  const gracefulShutdown = async (signal) => {
+    logger.info('server_shutting_down', { signal });
+    global.__telegramPollerOwner = false;
+    try { stopTelegramPolling(); } catch {}
+    if (standalonePollerLockClient) {
+      try {
+        await standalonePollerLockClient.query('SELECT pg_advisory_unlock($1)', [SINGLETON_POLLER_ADVISORY_LOCK_KEY]);
+      } catch {}
+      try { standalonePollerLockClient.release(); } catch {}
+      standalonePollerLockClient = null;
+    }
+    server.close(async () => {
+      try { await stopBoss(); } catch {}
+      try { await closePool(); } catch {}
+      process.exit(0);
+    });
+  };
+
+  if (require.main === module) {
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  }
+
+  return server;
+}
+
+if (require.main === module) {
+  startServer().catch(async (err) => {
+    logger.error('server_fatal_start', { error: safeErrorMessage(err) });
+    try { await closePool(); } catch {}
+    process.exit(1);
   });
 }
 
-const { ensureExtendedSchema } = require('./services/schemaUpgrades');
-ensureExtendedSchema();
-const { ensureEmailSchema } = require('./services/emailSchema');
-ensureEmailSchema();
-const { ensureWhatsAppSchema } = require('./services/whatsappSchema');
-ensureWhatsAppSchema();
-
-// Start background workers
-startScheduler();
-startTelegramPolling().catch(console.error);
-
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n=================================================`);
-  console.log(`🚀 Social Manager Server running at http://localhost:${PORT}`);
-  console.log(`📡 API Endpoints available at http://localhost:${PORT}/api`);
-  console.log(`=================================================\n`);
-});
+module.exports = {
+  createApp,
+  initializeSchemas,
+  startServer
+};

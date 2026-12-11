@@ -4,7 +4,6 @@ import {
   CalendarPlus, 
   Menu, 
   Bot, 
-  UserPlus, 
   Bell, 
   CheckCircle2, 
   AlertCircle,
@@ -18,10 +17,12 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { AppNotification } from '../types';
+import type { BackendHealthState } from '../api';
 
 interface HeaderProps {
   title: string;
   subtitle: string;
+  backendHealth?: BackendHealthState | 'checking';
   onOpenNewRule?: () => void;
   onOpenNewPost?: () => void;
   onOpenAddLead?: () => void;
@@ -34,6 +35,7 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   title,
   subtitle,
+  backendHealth,
   onOpenNewRule,
   onOpenNewPost,
   onOpenAddLead,
@@ -181,8 +183,57 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
+  const renderConnectionPill = () => {
+    if (!backendHealth) return null;
+
+    const config =
+      backendHealth === 'connected'
+        ? {
+            role: 'status' as const,
+            label: 'Connected',
+            title: 'Backend Connected',
+            pillClass: 'bg-emerald-50/90 text-emerald-700 border-emerald-200/80',
+            dotClass: 'bg-emerald-500'
+          }
+        : backendHealth === 'degraded'
+          ? {
+              role: 'status' as const,
+              label: 'Degraded',
+              title: 'Backend is connected, but its health check is degraded.',
+              pillClass: 'bg-amber-50 text-amber-800 border-amber-200',
+              dotClass: 'bg-amber-500'
+            }
+          : backendHealth === 'disconnected'
+            ? {
+                role: 'alert' as const,
+                label: 'Offline',
+                title: 'Backend server is not connected.',
+                pillClass: 'bg-rose-50 text-rose-700 border-rose-200',
+                dotClass: 'bg-rose-500'
+              }
+            : {
+                role: 'status' as const,
+                label: 'Checking',
+                title: 'Checking backend connection…',
+                pillClass: 'bg-slate-100 text-slate-600 border-slate-200',
+                dotClass: 'bg-slate-400 animate-pulse'
+              };
+
+    return (
+      <span
+        role={config.role}
+        aria-live="polite"
+        title={config.title}
+        className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border shrink-0 transition-colors ${config.pillClass}`}
+      >
+        <span className={`w-1.5 h-1.5 rounded-full ${config.dotClass}`} />
+        <span>{config.label}</span>
+      </span>
+    );
+  };
+
   return (
-    <header className="h-16 bg-white border-b border-slate-200/80 px-4 md:px-8 flex items-center justify-between shrink-0 relative z-30">
+    <header className="h-16 bg-white/95 backdrop-blur-sm border-b border-slate-200/80 px-4 md:px-8 flex items-center justify-between gap-3 shrink-0 relative z-30">
       <div className="flex items-center gap-3 min-w-0">
         {onToggleMobileMenu && (
           <button
@@ -194,17 +245,20 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         )}
         <div className="min-w-0">
-          <h2 className="text-sm md:text-base font-bold text-slate-800 tracking-tight truncate">{title}</h2>
-          <p className="text-[11px] text-slate-500 truncate hidden sm:block">{subtitle}</p>
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-base md:text-[17px] font-semibold text-slate-900 tracking-tight truncate">{title}</h2>
+            {renderConnectionPill()}
+          </div>
+          <p className="text-xs text-slate-500 truncate hidden sm:block mt-0.5">{subtitle}</p>
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         {/* Sync Now */}
         <button
           onClick={handleSync}
           disabled={syncing}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition shadow-xs disabled:opacity-50"
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 rounded-xl transition shadow-2xs disabled:opacity-50"
           title="Sync all connected accounts and comments"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin text-indigo-600' : 'text-slate-400'}`} />
@@ -290,7 +344,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <div className="p-8 text-center text-slate-400">
                     <Bell className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                     <p className="text-xs font-medium text-slate-500">No notifications in this view</p>
-                    <p className="text-[10px] text-slate-400 mt-0.5">Events like post publishing and call alerts will appear here</p>
+                    <p className="text-[10px] text-slate-400 mt-0.5">Events like post publishing and comment automation will appear here</p>
                   </div>
                 ) : (
                   filteredNotifications.map(notif => (
@@ -361,17 +415,6 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <Bot className="w-3.5 h-3.5 text-indigo-600" />
             <span className="hidden sm:inline">Ask Copilot</span>
-          </button>
-        )}
-
-        {/* Add Lead Shortcut */}
-        {onOpenAddLead && (
-          <button
-            onClick={onOpenAddLead}
-            className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition shadow-xs"
-          >
-            <UserPlus className="w-3.5 h-3.5 text-emerald-600" />
-            <span>+ Lead</span>
           </button>
         )}
 

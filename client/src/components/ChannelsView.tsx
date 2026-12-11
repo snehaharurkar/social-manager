@@ -1311,7 +1311,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   <strong>Using Meta Graph API?</strong> Connect multiple IG Business/Creator Pages via Facebook OAuth instead.
                 </div>
                 <a
-                  href={`${getApiBase()}/auth/instagram`}
+                  href={api.getInstagramConnectHref()}
                   className="px-3 py-1.5 bg-white border border-indigo-200 text-indigo-700 rounded-lg text-[11px] font-semibold hover:bg-indigo-50 shrink-0 flex items-center gap-1"
                 >
                   Meta OAuth <ExternalLink className="w-3 h-3" />
@@ -1579,7 +1579,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 Check Settings First
               </button>
               <a
-                href={`${getApiBase()}/auth/youtube`}
+                href={api.getYouTubeConnectHref()}
                 className="px-5 py-2 text-xs font-semibold text-white rounded-xl shadow-xs flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700"
               >
                 <span>Authorize & Connect</span>

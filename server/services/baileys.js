@@ -4,7 +4,7 @@ const qrcode = require('qrcode');
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 
-const sessions = new Map(); // accountId -> { sock, qrCode, status, user, sessionDir }
+const sessions = new Map();
 let onIncomingMessageCallback = null;
 
 const legacySessionDir = path.join(__dirname, '../../whatsapp_session');
@@ -35,7 +35,7 @@ function getOrCreateSession(accountId = 'wa_default') {
       accountId: key,
       sock: null,
       qrCode: null,
-      status: 'disconnected', // 'disconnected' | 'connecting' | 'scan_qr' | 'connected'
+      status: 'disconnected',
       user: null,
       sessionDir: getSessionDir(key)
     });
@@ -102,7 +102,6 @@ async function startWhatsAppWeb(accountId = 'wa_default') {
         session.status = 'scan_qr';
         try {
           session.qrCode = await qrcode.toDataURL(qr, { scale: 6, margin: 2 });
-          console.log(`[WhatsApp Web:${accountId}] New QR Code generated`);
         } catch (err) {
           console.error(`[WhatsApp QR Error:${accountId}]:`, err);
         }
@@ -136,17 +135,18 @@ async function startWhatsAppWeb(accountId = 'wa_default') {
           phone
         };
         try {
-          const { db } = require('../db');
-          db.prepare(`
-            UPDATE whatsapp_accounts
-            SET phone_number = COALESCE(NULLIF(phone_number, ''), ?),
-                business_name = COALESCE(NULLIF(business_name, ''), ?),
-                status = 'active',
-                last_error = NULL,
-                last_tested_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-          `).run(phone, sock.user?.name || 'Connected Device', accountId);
+          const { execute } = require('../config/postgres');
+          await execute(
+            `UPDATE whatsapp_accounts
+             SET phone_number = COALESCE(NULLIF(phone_number, ''), $1),
+                 business_name = COALESCE(NULLIF(business_name, ''), $2),
+                 status = 'active',
+                 last_error = NULL,
+                 last_tested_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $3`,
+            [phone, sock.user?.name || 'Connected Device', accountId]
+          );
         } catch {}
         console.log(`[WhatsApp Web:${accountId}] Connected! Phone: +${phone}`);
       }
@@ -175,7 +175,7 @@ async function startWhatsAppWeb(accountId = 'wa_default') {
           '';
 
         let messageType = 'text';
-        let text =
+        const text =
           msg.message.conversation ||
           msg.message.extendedTextMessage?.text ||
           msg.message.imageMessage?.caption ||
@@ -225,7 +225,6 @@ async function sendBaileysMessage(accountIdOrPhone, phoneOrText, maybeText, medi
   let phone = accountIdOrPhone;
   let text = phoneOrText;
 
-  // Support both (phone, text) legacy signature and (accountId, phone, text, mediaOpts)
   if (maybeText !== undefined) {
     accountId = accountIdOrPhone || 'wa_default';
     phone = phoneOrText;

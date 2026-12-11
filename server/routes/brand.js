@@ -1,112 +1,101 @@
 const express = require('express');
 const router = express.Router();
-const { db, getSetting, setSetting, logActivity } = require('../db');
+const { query, queryOne, execute, getSetting, setSetting, logActivity } = require('../db');
 
-// 1. GET /api/brand/knowledge - Fetch all knowledge base entries and brand voice config
-router.get('/knowledge', (req, res) => {
+router.get('/knowledge', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { category = 'all' } = req.query;
-    let query = 'SELECT * FROM brand_knowledge';
-    const params = [];
-
-    if (category !== 'all') {
-      query += ' WHERE category = ?';
-      params.push(category);
-    }
-    query += ' ORDER BY id DESC';
-
-    const items = db.prepare(query).all(...params);
+    const items = category !== 'all'
+      ? await query('SELECT * FROM brand_knowledge WHERE workspace_id = $1 AND category = $2 ORDER BY id DESC', [wsId, category])
+      : await query('SELECT * FROM brand_knowledge WHERE workspace_id = $1 ORDER BY id DESC', [wsId]);
 
     const brandVoice = {
-      brandName: getSetting('BRAND_NAME') || 'Sneharmony',
-      brandDescription: getSetting('BRAND_DESCRIPTION') || 'Acoustic guitar learning academy, lifestyle covers, and creator music brand founded by Sneha.',
-      brandTone: getSetting('BRAND_TONE') || 'warm, encouraging, cheerful, patient, and artistic',
-      restrictedTopics: getSetting('BRAND_RESTRICTED_TOPICS') || 'politics, explicit content, unverified medical claims, financial guarantees',
-      humanEscalationName: getSetting('BRAND_ESCALATION_NAME') || 'Sneha (Support Manager)',
-      humanEscalationPhone: getSetting('BRAND_ESCALATION_PHONE') || '+91 98765 43210',
-      humanEscalationEmail: getSetting('BRAND_ESCALATION_EMAIL') || 'support@sneharmony.com'
+      brandName: (await getSetting('BRAND_NAME', wsId)) || 'SocialManager',
+      brandDescription: (await getSetting('BRAND_DESCRIPTION', wsId)) || '',
+      brandTone: (await getSetting('BRAND_TONE', wsId)) || 'warm, helpful, professional',
+      restrictedTopics: (await getSetting('BRAND_RESTRICTED_TOPICS', wsId)) || '',
+      humanEscalationName: (await getSetting('BRAND_ESCALATION_NAME', wsId)) || 'Support Manager',
+      humanEscalationPhone: (await getSetting('BRAND_ESCALATION_PHONE', wsId)) || '',
+      humanEscalationEmail: (await getSetting('BRAND_ESCALATION_EMAIL', wsId)) || ''
     };
 
-    res.json({
-      success: true,
-      items,
-      brandVoice
-    });
+    res.json({ success: true, items, brandVoice });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 2. POST /api/brand/knowledge - Add new knowledge base item
-router.post('/knowledge', (req, res) => {
+router.post('/knowledge', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const { title, category = 'faq', content, tags = '' } = req.body;
     if (!title || !content) {
       return res.status(400).json({ success: false, error: 'Title and content are required' });
     }
 
-    const stmt = db.prepare(`
-      INSERT INTO brand_knowledge (title, category, content, tags)
-      VALUES (?, ?, ?, ?)
-    `);
-    const result = stmt.run(title.trim(), category.trim(), content.trim(), tags ? tags.trim() : '');
-
-    const newItem = db.prepare('SELECT * FROM brand_knowledge WHERE id = ?').get(result.lastInsertRowid);
-    logActivity('brand', 'knowledge_created', 'success', `Created knowledge entry: "${title}"`);
-
+    const newItem = await queryOne(
+      `INSERT INTO brand_knowledge (workspace_id, title, category, content, tags)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
+      [wsId, title.trim(), category.trim(), content.trim(), tags ? tags.trim() : '']
+    );
+    await logActivity('brand', 'knowledge_created', 'success', `Created knowledge entry: "${title}"`, wsId);
     res.json({ success: true, item: newItem });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3. PUT /api/brand/knowledge/:id - Update knowledge item
-router.put('/knowledge/:id', (req, res) => {
+router.put('/knowledge/:id', async (req, res) => {
   try {
-    const { id } = req.params;
+    const wsId = req.user.workspaceId;
+    const id = Number(req.params.id);
     const { title, category, content, tags, is_active } = req.body;
 
-    db.prepare(`
-      UPDATE brand_knowledge
-      SET title = COALESCE(?, title),
-          category = COALESCE(?, category),
-          content = COALESCE(?, content),
-          tags = COALESCE(?, tags),
-          is_active = COALESCE(?, is_active),
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(title, category, content, tags, is_active !== undefined ? Number(is_active) : undefined, Number(id));
-
-    const updated = db.prepare('SELECT * FROM brand_knowledge WHERE id = ?').get(Number(id));
+    const updated = await queryOne(
+      `UPDATE brand_knowledge
+       SET title = COALESCE($1, title),
+           category = COALESCE($2, category),
+           content = COALESCE($3, content),
+           tags = COALESCE($4, tags),
+           is_active = COALESCE($5, is_active),
+           updated_at = NOW()
+       WHERE id = $6 AND workspace_id = $7
+       RETURNING *`,
+      [title ?? null, category ?? null, content ?? null, tags ?? null, is_active !== undefined ? Number(is_active) : null, id, wsId]
+    );
+    if (!updated) return res.status(404).json({ success: false, error: 'Knowledge entry not found' });
     res.json({ success: true, item: updated });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 4. DELETE /api/brand/knowledge/:id - Delete knowledge item
-router.delete('/knowledge/:id', (req, res) => {
+router.delete('/knowledge/:id', async (req, res) => {
   try {
-    const { id } = req.params;
-    db.prepare('DELETE FROM brand_knowledge WHERE id = ?').run(Number(id));
-    logActivity('brand', 'knowledge_deleted', 'success', `Deleted knowledge entry ID ${id}`);
+    const wsId = req.user.workspaceId;
+    const id = Number(req.params.id);
+    const info = await execute('DELETE FROM brand_knowledge WHERE id = $1 AND workspace_id = $2', [id, wsId]);
+    if (info.rowCount === 0) return res.status(404).json({ success: false, error: 'Knowledge entry not found' });
+    await logActivity('brand', 'knowledge_deleted', 'success', `Deleted knowledge entry ID ${id}`, wsId);
     res.json({ success: true, message: 'Knowledge entry deleted' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 5. GET /api/brand/voice - Fetch global brand voice config
-router.get('/voice', (req, res) => {
+router.get('/voice', async (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
     const brandVoice = {
-      brandName: getSetting('BRAND_NAME') || 'Sneharmony',
-      brandDescription: getSetting('BRAND_DESCRIPTION') || 'Acoustic guitar learning academy, lifestyle covers, and creator music brand founded by Sneha.',
-      brandTone: getSetting('BRAND_TONE') || 'warm, encouraging, cheerful, patient, and artistic',
-      restrictedTopics: getSetting('BRAND_RESTRICTED_TOPICS') || 'politics, explicit content, unverified medical claims, financial guarantees',
-      humanEscalationName: getSetting('BRAND_ESCALATION_NAME') || 'Sneha (Support Manager)',
-      humanEscalationPhone: getSetting('BRAND_ESCALATION_PHONE') || '+91 98765 43210',
-      humanEscalationEmail: getSetting('BRAND_ESCALATION_EMAIL') || 'support@sneharmony.com'
+      brandName: (await getSetting('BRAND_NAME', wsId)) || 'SocialManager',
+      brandDescription: (await getSetting('BRAND_DESCRIPTION', wsId)) || '',
+      brandTone: (await getSetting('BRAND_TONE', wsId)) || 'warm, helpful, professional',
+      restrictedTopics: (await getSetting('BRAND_RESTRICTED_TOPICS', wsId)) || '',
+      humanEscalationName: (await getSetting('BRAND_ESCALATION_NAME', wsId)) || 'Support Manager',
+      humanEscalationPhone: (await getSetting('BRAND_ESCALATION_PHONE', wsId)) || '',
+      humanEscalationEmail: (await getSetting('BRAND_ESCALATION_EMAIL', wsId)) || ''
     };
     res.json({ success: true, brandVoice });
   } catch (err) {
@@ -114,28 +103,18 @@ router.get('/voice', (req, res) => {
   }
 });
 
-// 6. POST /api/brand/voice - Update global brand voice config
-router.post('/voice', (req, res) => {
+router.post('/voice', async (req, res) => {
   try {
-    const {
-      brandName,
-      brandDescription,
-      brandTone,
-      restrictedTopics,
-      humanEscalationName,
-      humanEscalationPhone,
-      humanEscalationEmail
-    } = req.body;
-
-    if (brandName) setSetting('BRAND_NAME', brandName.trim());
-    if (brandDescription) setSetting('BRAND_DESCRIPTION', brandDescription.trim());
-    if (brandTone) setSetting('BRAND_TONE', brandTone.trim());
-    if (restrictedTopics !== undefined) setSetting('BRAND_RESTRICTED_TOPICS', restrictedTopics.trim());
-    if (humanEscalationName) setSetting('BRAND_ESCALATION_NAME', humanEscalationName.trim());
-    if (humanEscalationPhone) setSetting('BRAND_ESCALATION_PHONE', humanEscalationPhone.trim());
-    if (humanEscalationEmail) setSetting('BRAND_ESCALATION_EMAIL', humanEscalationEmail.trim());
-
-    logActivity('brand', 'voice_updated', 'success', 'Updated global brand voice configuration');
+    const wsId = req.user.workspaceId;
+    const { brandName, brandDescription, brandTone, restrictedTopics, humanEscalationName, humanEscalationPhone, humanEscalationEmail } = req.body;
+    if (brandName) await setSetting('BRAND_NAME', brandName.trim(), wsId);
+    if (brandDescription) await setSetting('BRAND_DESCRIPTION', brandDescription.trim(), wsId);
+    if (brandTone) await setSetting('BRAND_TONE', brandTone.trim(), wsId);
+    if (restrictedTopics !== undefined) await setSetting('BRAND_RESTRICTED_TOPICS', restrictedTopics.trim(), wsId);
+    if (humanEscalationName) await setSetting('BRAND_ESCALATION_NAME', humanEscalationName.trim(), wsId);
+    if (humanEscalationPhone) await setSetting('BRAND_ESCALATION_PHONE', humanEscalationPhone.trim(), wsId);
+    if (humanEscalationEmail) await setSetting('BRAND_ESCALATION_EMAIL', humanEscalationEmail.trim(), wsId);
+    await logActivity('brand', 'voice_updated', 'success', 'Updated global brand voice configuration', wsId);
     res.json({ success: true, message: 'Brand voice settings saved' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

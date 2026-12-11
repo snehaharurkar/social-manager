@@ -1,14 +1,35 @@
 const express = require('express');
 const router = express.Router();
-const fs = require('fs');
-const path = require('path');
-const { Database, db, getSetting, setSetting, getAllSettings, logActivity } = require('../db');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  query, queryOne, execute, getSetting, setSetting, getAllSettings, logActivity,
+  dbHealthCheck, encryptChannelToken, decryptChannelRow
+} = require('../db');
+const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/cryptoVault');
 const { verifyTelegramBot, verifyTelegramChannel } = require('../services/telegram');
 const { getUplikaInstagramAccount } = require('../services/uplika');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
 const baileys = require('../services/baileys');
 const providerManager = require('../services/calling/providerManager');
-const { resolveBackendOrigin, resolveGmailRedirectUri } = require('../services/emailProviders');
+const {
+  resolveBackendOrigin,
+  resolveGmailRedirectUri,
+  resolveYouTubeRedirectUri,
+  resolveInstagramRedirectUri,
+  resolveOutlookRedirectUri
+} = require('../services/emailProviders');
+const { getQueueHealth } = require('../jobs/boss');
+const { storageHealthCheck } = require('../services/mediaStorage');
+const { assertSafeTargetUrl, safeFetch } = require('../services/ssrfGuard');
+const { resolveSafeContainedPath } = require('../services/pathSecurity');
+const {
+  getAvailableAiProviders,
+  checkAiProviderHealth,
+  getWorkspaceAiBudget,
+  updateWorkspaceAiBudget,
+  getWorkspaceAiUsageSummary
+} = require('../services/ai');
 
 const dataDir = path.join(__dirname, '..', '..', 'data');
 const backupsDir = path.join(dataDir, 'backups');
@@ -16,10 +37,20 @@ if (!fs.existsSync(backupsDir)) {
   fs.mkdirSync(backupsDir, { recursive: true });
 }
 
-// Get all settings (masked)
-router.get('/', (req, res) => {
+function getWorkspaceBackupsDir(workspaceId) {
+  const safeWsId = String(workspaceId || '').replace(/[^a-zA-Z0-9-]/g, '');
+  if (!safeWsId) throw new Error('Invalid workspace identifier.');
+  const dir = path.join(backupsDir, safeWsId);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+router.get('/', async (req, res) => {
   try {
-    const raw = getAllSettings();
+    const wsId = req.user.workspaceId;
+    const raw = await getAllSettings(wsId);
     const safe = {
       GOOGLE_CLIENT_ID: raw.GOOGLE_CLIENT_ID || '',
       GOOGLE_CLIENT_SECRET: raw.GOOGLE_CLIENT_SECRET ? '••••••••••••••••' : '',
@@ -27,64 +58,97 @@ router.get('/', (req, res) => {
       META_APP_SECRET: raw.META_APP_SECRET ? '••••••••••••••••' : '',
       GEMINI_API_KEY: raw.GEMINI_API_KEY ? '••••••••••••••••' : '',
       OPENAI_API_KEY: raw.OPENAI_API_KEY ? '••••••••••••••••' : '',
+      ANTHROPIC_API_KEY: raw.ANTHROPIC_API_KEY ? '••••••••••••••••' : '',
+      GROQ_API_KEY: raw.GROQ_API_KEY ? '••••••••••••••••' : '',
+      CUSTOM_AI_API_KEY: raw.CUSTOM_AI_API_KEY ? '••••••••••••••••' : '',
+      LOCAL_AI_API_KEY: raw.LOCAL_AI_API_KEY ? '••••••••••••••••' : '',
       UPLIKA_API_KEY: raw.UPLIKA_API_KEY ? '••••••••••••••••' : '',
       UPLIKA_MCP_URL: raw.UPLIKA_MCP_URL || 'https://api.uplika.com/mcp',
+      AI_PROVIDER: raw.AI_PROVIDER || 'auto',
       AI_BASE_URL: raw.AI_BASE_URL || 'https://api.openai.com/v1',
       AI_MODEL: raw.AI_MODEL || 'gpt-4o-mini',
-      CLIENT_APP_URL: raw.CLIENT_APP_URL || 'http://localhost:3000'
+      GEMINI_MODEL: raw.GEMINI_MODEL || 'gemini-2.5-flash',
+      ANTHROPIC_MODEL: raw.ANTHROPIC_MODEL || 'claude-3-5-haiku-latest',
+      GROQ_BASE_URL: raw.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
+      GROQ_MODEL: raw.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      CUSTOM_AI_BASE_URL: raw.CUSTOM_AI_BASE_URL || '',
+      CUSTOM_AI_MODEL: raw.CUSTOM_AI_MODEL || '',
+      LOCAL_AI_BASE_URL: raw.LOCAL_AI_BASE_URL || '',
+      LOCAL_AI_MODEL: raw.LOCAL_AI_MODEL || 'llama3.1',
+      AI_FALLBACK_ORDER: raw.AI_FALLBACK_ORDER || '',
+      AI_DAILY_BUDGET_USD: raw.AI_DAILY_BUDGET_USD || '10',
+      AI_MONTHLY_BUDGET_USD: raw.AI_MONTHLY_BUDGET_USD || '200',
+      CLIENT_APP_URL: raw.CLIENT_APP_URL || 'http://localhost:3000',
+      TRUSTED_INTERNAL_HOSTS: raw.TRUSTED_INTERNAL_HOSTS || ''
     };
-
     res.json({ success: true, settings: safe });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Update settings
-router.post('/', (req, res) => {
-  try {
-    const updates = req.body || {};
+const SSRF_PROTECTED_URL_KEYS = new Set([
+  'AI_BASE_URL',
+  'GROQ_BASE_URL',
+  'CUSTOM_AI_BASE_URL',
+  'LOCAL_AI_BASE_URL',
+  'OMNIDIMENSION_BASE_URL',
+  'UPLIKA_MCP_URL'
+]);
 
+router.post('/', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const updates = req.body || {};
+    if (updates.TRUSTED_INTERNAL_HOSTS !== undefined && updates.TRUSTED_INTERNAL_HOSTS !== null && !isMaskedPlaceholder(updates.TRUSTED_INTERNAL_HOSTS)) {
+      await setSetting('TRUSTED_INTERNAL_HOSTS', String(updates.TRUSTED_INTERNAL_HOSTS).trim(), wsId);
+    }
+    const budgetPatch = {};
     for (const [key, val] of Object.entries(updates)) {
+      if (key === 'TRUSTED_INTERNAL_HOSTS') continue;
+      if (PROTECTED_SYSTEM_SETTINGS.has(key)) continue;
       if (val !== undefined && val !== null) {
-        // Skip if value is masked placeholder
-        if (typeof val === 'string' && val.includes('••••')) {
-          continue;
+        if (isMaskedPlaceholder(val)) continue;
+        const trimmed = String(val).trim();
+        if (SSRF_PROTECTED_URL_KEYS.has(key) && trimmed) {
+          await assertSafeTargetUrl(trimmed, { workspaceId: wsId });
         }
-        setSetting(key, String(val).trim());
+        await setSetting(key, trimmed, wsId);
+        if (key === 'AI_PROVIDER') budgetPatch.defaultProvider = trimmed || 'auto';
+        if (key === 'AI_DAILY_BUDGET_USD' && trimmed !== '') budgetPatch.dailyLimitUsd = Number(trimmed);
+        if (key === 'AI_MONTHLY_BUDGET_USD' && trimmed !== '') budgetPatch.monthlyLimitUsd = Number(trimmed);
+        if (key === 'AI_FALLBACK_ORDER' && trimmed !== '') {
+          budgetPatch.fallbackOrder = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+        }
       }
     }
-
+    if (Object.keys(budgetPatch).length > 0) {
+      await updateWorkspaceAiBudget(wsId, budgetPatch);
+    }
     res.json({ success: true, message: 'Settings saved successfully' });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const status = /ssrf blocked/i.test(err.message) ? 400 : 500;
+    res.status(status).json({ success: false, error: err.message });
   }
 });
 
-// Dashboard stats endpoint
-router.get('/stats', (req, res) => {
+router.get('/stats', async (req, res) => {
   try {
-    const activeChannels = db.prepare("SELECT count(*) as count FROM channels WHERE status = 'active'").get().count;
-    const activeRules = db.prepare("SELECT count(*) as count FROM rules WHERE is_active = 1").get().count;
-    const totalReplies = db.prepare("SELECT count(*) as count FROM comments WHERE replied = 1").get().count;
-    const pendingScheduled = db.prepare("SELECT count(*) as count FROM scheduled_posts WHERE status = 'pending'").get().count;
-    const totalComments = db.prepare("SELECT count(*) as count FROM comments").get().count;
+    const wsId = req.user.workspaceId;
+    const activeChannels = (await queryOne("SELECT COUNT(*)::int AS count FROM channels WHERE workspace_id = $1 AND status = 'active'", [wsId]))?.count || 0;
+    const activeRules = (await queryOne('SELECT COUNT(*)::int AS count FROM rules WHERE workspace_id = $1 AND is_active = 1', [wsId]))?.count || 0;
+    const totalReplies = (await queryOne('SELECT COUNT(*)::int AS count FROM comments WHERE workspace_id = $1 AND replied = 1', [wsId]))?.count || 0;
+    const pendingScheduled = (await queryOne("SELECT COUNT(*)::int AS count FROM scheduled_posts WHERE workspace_id = $1 AND status = 'pending'", [wsId]))?.count || 0;
+    const totalComments = (await queryOne('SELECT COUNT(*)::int AS count FROM comments WHERE workspace_id = $1', [wsId]))?.count || 0;
 
-    const recentLogs = db.prepare(`
-      SELECT * FROM activity_logs 
-      ORDER BY created_at DESC 
-      LIMIT 15
-    `).all();
+    const recentLogs = await query(
+      'SELECT * FROM activity_logs WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 15',
+      [wsId]
+    );
 
     res.json({
       success: true,
-      stats: {
-        activeChannels,
-        activeRules,
-        totalReplies,
-        pendingScheduled,
-        totalComments
-      },
+      stats: { activeChannels, activeRules, totalReplies, pendingScheduled, totalComments },
       recentLogs
     });
   } catch (err) {
@@ -92,108 +156,125 @@ router.get('/stats', (req, res) => {
   }
 });
 
-// 1. Create a Snapshot Backup
-router.post('/backup', (req, res) => {
+// Operational infrastructure monitoring endpoint (PostgreSQL + pg-boss queues + worker heartbeats + storage)
+router.get('/infra-health', async (req, res) => {
   try {
-    const dbPath = path.join(dataDir, 'app.db');
-    if (!fs.existsSync(dbPath)) {
-      return res.status(404).json({ success: false, error: 'Source database file not found' });
-    }
-
-    // Flush WAL to main DB file before taking copy
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFileName = `backup-${timestamp}.db`;
-    const targetPath = path.join(backupsDir, backupFileName);
-
-    fs.copyFileSync(dbPath, targetPath);
-    const stats = fs.statSync(targetPath);
-
-    logActivity('system', 'backup_created', 'success', `Created snapshot backup ${backupFileName} (${(stats.size / 1024).toFixed(1)} KB)`);
-
+    const [dbHealth, queueHealth, storageHealth] = await Promise.all([
+      dbHealthCheck(),
+      getQueueHealth(),
+      storageHealthCheck()
+    ]);
     res.json({
       success: true,
-      backupFile: backupFileName,
-      size: stats.size,
-      path: targetPath,
-      timestamp: new Date().toISOString()
+      database: dbHealth,
+      queues: queueHealth,
+      storage: storageHealth,
+      uptimeSeconds: Math.round(process.uptime())
     });
   } catch (err) {
-    console.error('Error creating database backup:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 2. List all existing backups
+// Create workspace-scoped PostgreSQL snapshot JSON export (excludes raw encrypted secrets)
+router.post('/backup', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const wsBackupsDir = getWorkspaceBackupsDir(wsId);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupFileName = `pg-workspace-backup-${wsId.slice(0, 8)}-${timestamp}.json`;
+    const targetPath = resolveSafeContainedPath(backupFileName, wsBackupsDir, { mustExist: false });
+
+    const snapshot = {
+      version: 'pg-v1',
+      workspaceId: wsId,
+      exportedAt: new Date().toISOString(),
+      tables: {
+        channelsCount: (await queryOne('SELECT COUNT(*)::int AS c FROM channels WHERE workspace_id = $1', [wsId]))?.c || 0,
+        rules: await query('SELECT * FROM rules WHERE workspace_id = $1', [wsId]),
+        scheduled_posts: await query('SELECT * FROM scheduled_posts WHERE workspace_id = $1', [wsId]),
+        calling_campaigns: await query('SELECT * FROM calling_campaigns WHERE workspace_id = $1', [wsId]),
+        brand_knowledge: await query('SELECT * FROM brand_knowledge WHERE workspace_id = $1', [wsId])
+      }
+    };
+
+    fs.writeFileSync(targetPath, JSON.stringify(snapshot, null, 2), 'utf8');
+    const stats = fs.statSync(targetPath);
+
+    await logActivity('system', 'backup_created', 'success', `Created PostgreSQL snapshot export ${backupFileName} (${(stats.size / 1024).toFixed(1)} KB)`, wsId);
+    res.json({ success: true, backupFile: backupFileName, size: stats.size, timestamp: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.get('/backups', (req, res) => {
   try {
-    const files = fs.readdirSync(backupsDir)
-      .filter(f => f.endsWith('.db'))
+    const wsBackupsDir = getWorkspaceBackupsDir(req.user.workspaceId);
+    const files = fs.readdirSync(wsBackupsDir)
+      .filter(f => f.endsWith('.json') || f.endsWith('.db'))
       .map(name => {
-        const full = path.join(backupsDir, name);
-        const st = fs.statSync(full);
-        return {
-          filename: name,
-          size: st.size,
-          createdAt: st.mtime
-        };
+        const st = fs.statSync(resolveSafeContainedPath(name, wsBackupsDir, { mustExist: true }));
+        return { filename: name, size: st.size, createdAt: st.mtime };
       })
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-
     res.json({ success: true, backups: files });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3. Verify Backup Integrity
 router.post('/backup/verify', (req, res) => {
   try {
+    const wsId = req.user.workspaceId;
+    const wsBackupsDir = getWorkspaceBackupsDir(wsId);
     const { filename } = req.body;
-    if (!filename) {
-      return res.status(400).json({ success: false, error: 'Backup filename is required' });
+    if (!filename) return res.status(400).json({ success: false, error: 'Backup filename is required' });
+
+    const targetPath = resolveSafeContainedPath(filename, wsBackupsDir, { mustExist: true });
+    const cleanName = path.basename(targetPath);
+
+    if (cleanName.endsWith('.json')) {
+      const parsed = JSON.parse(fs.readFileSync(targetPath, 'utf8'));
+      if (parsed.workspaceId && parsed.workspaceId !== wsId) {
+        return res.status(403).json({ success: false, error: 'Backup file belongs to a different workspace.' });
+      }
+      const keys = Object.keys(parsed.tables || {});
+      return res.json({ success: true, filename: cleanName, integrity: 'ok', tableCount: keys.length, tables: keys });
     }
-
-    const cleanName = path.basename(filename);
-    const targetPath = path.join(backupsDir, cleanName);
-
-    if (!fs.existsSync(targetPath)) {
-      return res.status(404).json({ success: false, error: 'Backup file does not exist' });
-    }
-
-    const testDb = new Database(targetPath);
-    const integrity = testDb.prepare('PRAGMA integrity_check;').all();
-    const tables = testDb.prepare("SELECT name FROM sqlite_master WHERE type='table';").all().map(t => t.name);
-    testDb.close();
-
-    const isOk = integrity.length === 1 && integrity[0].integrity_check === 'ok';
-
-    res.json({
-      success: true,
-      filename: cleanName,
-      integrity: isOk ? 'ok' : 'corrupted',
-      tableCount: tables.length,
-      tables
-    });
+    const stat = fs.statSync(targetPath);
+    res.json({ success: true, filename: cleanName, integrity: stat.size > 0 ? 'ok' : 'corrupted', tableCount: 0, tables: [] });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const status = /does not exist/i.test(err.message) ? 404 : /access denied|invalid/i.test(err.message) ? 403 : 500;
+    res.status(status).json({ success: false, error: err.message });
   }
 });
 
-// 4. Dynamic Integration Callback / Redirect / Webhook URLs
-router.get('/integration-urls', (req, res) => {
+router.get('/integration-urls', async (req, res) => {
   try {
-    const baseOrigin = resolveBackendOrigin(req);
-
+    const wsId = req.user?.workspaceId || null;
+    const [
+      baseOrigin,
+      youtubeRedirectUri,
+      instagramRedirectUri,
+      gmailRedirectUri,
+      outlookRedirectUri
+    ] = await Promise.all([
+      resolveBackendOrigin(req, wsId),
+      resolveYouTubeRedirectUri(req, wsId),
+      resolveInstagramRedirectUri(req, wsId),
+      resolveGmailRedirectUri(req, wsId),
+      resolveOutlookRedirectUri(req, wsId)
+    ]);
     res.json({
       success: true,
       baseOrigin,
-      youtubeRedirectUri: `${baseOrigin}/api/auth/youtube/callback`,
-      instagramRedirectUri: `${baseOrigin}/api/auth/instagram/callback`,
-      gmailRedirectUri: resolveGmailRedirectUri(req),
-      outlookRedirectUri: `${baseOrigin}/api/auth/outlook/callback`,
+      youtubeRedirectUri,
+      instagramRedirectUri,
+      gmailRedirectUri,
+      outlookRedirectUri,
       instagramWebhookUrl: `${baseOrigin}/api/instagram/webhook`,
+      metaCommentWebhookUrl: `${baseOrigin}/api/comment-engagement/webhook/meta`,
       whatsappWebhookUrl: `${baseOrigin}/api/whatsapp/webhook`,
       vapiWebhookUrl: `${baseOrigin}/api/calling/webhook/vapi`,
       retellWebhookUrl: `${baseOrigin}/api/calling/webhook/retell`,
@@ -204,218 +285,140 @@ router.get('/integration-urls', (req, res) => {
   }
 });
 
-// 5. Real Live Integration Connection Tester (Never fakes success)
 router.post('/test-integration', async (req, res) => {
+  const wsId = req.user.workspaceId;
   const { integration } = req.body || {};
   const id = String(integration || '').toLowerCase().trim();
 
   try {
     switch (id) {
       case 'backend': {
-        const row = db.prepare('SELECT 1 as ok').get();
+        const health = await dbHealthCheck();
         return res.json({
-          success: Boolean(row?.ok),
-          message: `Backend SQLite & Express API reachable (${Math.round(process.uptime())}s uptime).`
+          success: Boolean(health.ok),
+          message: `Backend PostgreSQL & Express API reachable (${health.latencyMs}ms DB latency, ${Math.round(process.uptime())}s uptime).`
         });
       }
 
       case 'youtube': {
-        const clientId = getSetting('GOOGLE_CLIENT_ID');
-        const clientSecret = getSetting('GOOGLE_CLIENT_SECRET');
+        const clientId = await getSetting('GOOGLE_CLIENT_ID', wsId);
+        const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET', wsId);
         if (!clientId || !clientSecret) {
-          return res.json({
-            success: false,
-            message: 'Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in Settings.'
-          });
+          return res.json({ success: false, message: 'Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in Settings.' });
         }
-        const ytChannel = db.prepare("SELECT * FROM channels WHERE platform = 'youtube' ORDER BY updated_at DESC LIMIT 1").get();
+        const ytChannel = decryptChannelRow(
+          await queryOne("SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'youtube' ORDER BY updated_at DESC LIMIT 1", [wsId])
+        );
         if (!ytChannel) {
-          return res.json({
-            success: false,
-            message: 'Google OAuth Client ID & Secret are saved, but no YouTube channel has completed OAuth yet. Go to Connected Accounts -> Connect YouTube.'
-          });
+          return res.json({ success: false, message: 'Google OAuth configured, but no YouTube channel connected yet.' });
         }
-
         let accessToken = ytChannel.access_token;
-        if (ytChannel.refresh_token && ytChannel.token_expires_at && Date.now() > ytChannel.token_expires_at - 60000) {
+        if (ytChannel.refresh_token && ytChannel.token_expires_at && Date.now() > Number(ytChannel.token_expires_at) - 60000) {
           const refreshed = await refreshYouTubeAccessToken(ytChannel.refresh_token);
           accessToken = refreshed.accessToken;
-          db.prepare('UPDATE channels SET access_token = ?, token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-            .run(refreshed.accessToken, refreshed.expiresAt, ytChannel.id);
+          await execute(
+            'UPDATE channels SET access_token = $1, token_expires_at = $2, updated_at = NOW() WHERE id = $3 AND workspace_id = $4',
+            [encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, ytChannel.id, wsId]
+          );
         }
-
         const ytRes = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
           headers: { Authorization: `Bearer ${accessToken}` }
         });
         const ytJson = await ytRes.json().catch(() => ({}));
         if (!ytRes.ok) {
-          return res.json({
-            success: false,
-            message: `YouTube API returned HTTP ${ytRes.status}: ${ytJson.error?.message || 'OAuth token invalid or expired. Please reconnect YouTube.'}`
-          });
+          return res.json({ success: false, message: `YouTube API returned HTTP ${ytRes.status}: ${ytJson.error?.message || 'OAuth token invalid'}` });
         }
         const title = ytJson.items?.[0]?.snippet?.title || ytChannel.display_name;
-        return res.json({
-          success: true,
-          message: `Verified live connection to YouTube channel "${title}".`
-        });
+        return res.json({ success: true, message: `Verified live connection to YouTube channel "${title}".` });
       }
 
       case 'instagram_meta': {
-        const appId = getSetting('META_APP_ID');
-        const appSecret = getSetting('META_APP_SECRET');
-        if (!appId || !appSecret) {
-          return res.json({
-            success: false,
-            message: 'Missing META_APP_ID or META_APP_SECRET in Settings.'
-          });
-        }
+        const appId = await getSetting('META_APP_ID', wsId);
+        const appSecret = await getSetting('META_APP_SECRET', wsId);
+        if (!appId || !appSecret) return res.json({ success: false, message: 'Missing META_APP_ID or META_APP_SECRET in Settings.' });
         const tokenRes = await fetch(
           `https://graph.facebook.com/v21.0/oauth/access_token?` +
-            new URLSearchParams({
-              client_id: appId,
-              client_secret: appSecret,
-              grant_type: 'client_credentials'
-            })
+            new URLSearchParams({ client_id: appId, client_secret: appSecret, grant_type: 'client_credentials' })
         );
         const tokenJson = await tokenRes.json().catch(() => ({}));
         if (!tokenRes.ok || !tokenJson.access_token) {
-          return res.json({
-            success: false,
-            message: `Meta Graph API rejected credentials (${tokenRes.status}): ${tokenJson.error?.message || 'Invalid App ID or App Secret'}`
-          });
+          return res.json({ success: false, message: `Meta Graph API rejected credentials (${tokenRes.status}).` });
         }
-        return res.json({
-          success: true,
-          message: 'Meta App ID & App Secret verified against Meta Graph API (v21.0).'
-        });
+        return res.json({ success: true, message: 'Meta App ID & App Secret verified against Meta Graph API (v21.0).' });
       }
 
       case 'instagram_uplika': {
-        const apiKey = getSetting('UPLIKA_API_KEY');
-        if (!apiKey) {
-          return res.json({
-            success: false,
-            message: 'Missing UPLIKA_API_KEY. Paste your Uplika API key in Settings or Connected Accounts.'
-          });
-        }
+        const apiKey = await getSetting('UPLIKA_API_KEY', wsId);
+        if (!apiKey) return res.json({ success: false, message: 'Missing UPLIKA_API_KEY.' });
         const account = await getUplikaInstagramAccount(apiKey);
-        return res.json({
-          success: true,
-          message: `Verified Uplika connection for @${account.handle} (${account.displayName}).`
-        });
+        return res.json({ success: true, message: `Verified Uplika connection for @${account.handle} (${account.displayName}).` });
       }
 
       case 'telegram': {
-        const botToken = getSetting('TELEGRAM_BOT_TOKEN');
-        if (!botToken) {
-          return res.json({
-            success: false,
-            message: 'Missing TELEGRAM_BOT_TOKEN. Add your @BotFather token first.'
-          });
-        }
+        const botToken = await getSetting('TELEGRAM_BOT_TOKEN', wsId);
+        if (!botToken) return res.json({ success: false, message: 'Missing TELEGRAM_BOT_TOKEN.' });
         const bot = await verifyTelegramBot(botToken);
-        const channelId = getSetting('TELEGRAM_CHANNEL_ID');
+        const channelId = await getSetting('TELEGRAM_CHANNEL_ID', wsId);
         if (channelId) {
           const ch = await verifyTelegramChannel(channelId, botToken);
-          return res.json({
-            success: true,
-            message: `Bot @${bot.username} verified & connected to "${ch.title || channelId}" (${ch.canPost ? 'Can Post' : ch.status}).`
-          });
+          return res.json({ success: true, message: `Bot @${bot.username} verified & connected to "${ch.title || channelId}".` });
         }
-        return res.json({
-          success: true,
-          message: `Bot @${bot.username} verified via Telegram getMe. Add a Target Channel ID to verify posting rights.`
-        });
+        return res.json({ success: true, message: `Bot @${bot.username} verified via Telegram getMe.` });
       }
 
       case 'whatsapp': {
         const waWeb = baileys.getStatus();
-        const phoneId = getSetting('WHATSAPP_PHONE_NUMBER_ID');
-        const accessToken = getSetting('WHATSAPP_ACCESS_TOKEN');
-
+        const phoneId = await getSetting('WHATSAPP_PHONE_NUMBER_ID', wsId);
+        const accessToken = await getSetting('WHATSAPP_ACCESS_TOKEN', wsId);
         if (phoneId && accessToken) {
           const waRes = await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(phoneId)}?fields=display_phone_number,verified_name`, {
             headers: { Authorization: `Bearer ${accessToken}` }
           });
           const waJson = await waRes.json().catch(() => ({}));
           if (waRes.ok) {
-            return res.json({
-              success: true,
-              message: `WhatsApp Cloud API verified: ${waJson.verified_name || 'Business'} (${waJson.display_phone_number || phoneId}).`
-            });
+            return res.json({ success: true, message: `WhatsApp Cloud API verified: ${waJson.verified_name || 'Business'}.` });
           }
           if (waWeb.status === 'connected') {
-            return res.json({
-              success: true,
-              message: `WhatsApp Web QR active (${waWeb.user?.id || 'Linked'}), though Cloud API returned HTTP ${waRes.status}: ${waJson.error?.message || 'Check token'}.`
-            });
+            return res.json({ success: true, message: `WhatsApp Web QR active (${waWeb.user?.id || 'Linked'}).` });
           }
-          return res.json({
-            success: false,
-            message: `WhatsApp Cloud API error (${waRes.status}): ${waJson.error?.message || 'Invalid Phone Number ID or Access Token'}`
-          });
+          return res.json({ success: false, message: `WhatsApp Cloud API error (${waRes.status}): ${waJson.error?.message || 'Check token'}` });
         }
-
         if (waWeb.status === 'connected') {
-          return res.json({
-            success: true,
-            message: `WhatsApp Web session connected (${waWeb.user?.name || waWeb.user?.id || 'Active'}).`
-          });
+          return res.json({ success: true, message: `WhatsApp Web session connected (${waWeb.user?.name || waWeb.user?.id || 'Active'}).` });
         }
-
-        return res.json({
-          success: false,
-          message: 'WhatsApp is not connected yet. Either pair via QR Code in WhatsApp -> Connect, or enter Cloud API Phone Number ID & Token.'
-        });
+        return res.json({ success: false, message: 'WhatsApp is not connected yet.' });
       }
 
       case 'gemini': {
-        const geminiKey = getSetting('GEMINI_API_KEY');
-        if (!geminiKey) {
-          return res.json({
-            success: false,
-            message: 'Missing GEMINI_API_KEY in Settings.'
-          });
-        }
+        const geminiKey = await getSetting('GEMINI_API_KEY', wsId);
+        if (!geminiKey) return res.json({ success: false, message: 'Missing GEMINI_API_KEY in Settings.' });
         const gRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`);
         const gJson = await gRes.json().catch(() => ({}));
-        if (!gRes.ok) {
-          return res.json({
-            success: false,
-            message: `Gemini API rejected key (${gRes.status}): ${gJson.error?.message || 'Invalid API key'}`
-          });
-        }
-        const count = Array.isArray(gJson.models) ? gJson.models.length : 0;
-        return res.json({
-          success: true,
-          message: `Verified Google Gemini API key (${count} models accessible).`
-        });
+        if (!gRes.ok) return res.json({ success: false, message: `Gemini API rejected key (${gRes.status}).` });
+        return res.json({ success: true, message: `Verified Google Gemini API key (${Array.isArray(gJson.models) ? gJson.models.length : 0} models).` });
       }
 
       case 'openai': {
-        const openAiKey = getSetting('OPENAI_API_KEY');
-        const baseUrl = (getSetting('AI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '');
-        if (!openAiKey) {
-          return res.json({
-            success: false,
-            message: 'Missing OPENAI_API_KEY in Settings.'
-          });
-        }
-        const oRes = await fetch(`${baseUrl}/models`, {
-          headers: { Authorization: `Bearer ${openAiKey}` }
-        });
+        const openAiKey = await getSetting('OPENAI_API_KEY', wsId);
+        const baseUrl = ((await getSetting('AI_BASE_URL', wsId)) || 'https://api.openai.com/v1').replace(/\/+$/, '');
+        if (!openAiKey) return res.json({ success: false, message: 'Missing OPENAI_API_KEY in Settings.' });
+        const oRes = await safeFetch(`${baseUrl}/models`, { headers: { Authorization: `Bearer ${openAiKey}` } }, { workspaceId: wsId });
         const oJson = await oRes.json().catch(() => ({}));
-        if (!oRes.ok) {
-          return res.json({
-            success: false,
-            message: `AI endpoint (${baseUrl}) returned HTTP ${oRes.status}: ${oJson.error?.message || 'Authentication failed'}`
-          });
-        }
-        const count = Array.isArray(oJson.data) ? oJson.data.length : 0;
+        if (!oRes.ok) return res.json({ success: false, message: `AI endpoint returned HTTP ${oRes.status}.` });
+        return res.json({ success: true, message: `Verified OpenAI/Groq endpoint (${Array.isArray(oJson.data) ? oJson.data.length : 0} models).` });
+      }
+
+      case 'anthropic':
+      case 'groq':
+      case 'openai_compatible':
+      case 'local': {
+        const probes = await checkAiProviderHealth(wsId, { provider: id });
+        const probe = probes[0];
         return res.json({
-          success: true,
-          message: `Verified OpenAI/Groq endpoint at ${baseUrl} (${count} models available).`
+          success: Boolean(probe?.ok),
+          message: probe?.ok
+            ? `Verified ${id} provider (${probe.latencyMs}ms).`
+            : `${id} health check failed: ${probe?.error || 'Unconfigured'}`
         });
       }
 
@@ -431,6 +434,39 @@ router.post('/test-integration', async (req, res) => {
     }
   } catch (err) {
     return res.json({ success: false, message: `Connection test failed: ${err.message}` });
+  }
+});
+
+router.get('/ai-runtime', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const [providers, budget, usage, healthRows] = await Promise.all([
+      getAvailableAiProviders(wsId),
+      getWorkspaceAiBudget(wsId),
+      getWorkspaceAiUsageSummary(wsId),
+      query('SELECT provider, status, last_checked_at, last_success_at, consecutive_failures, avg_latency_ms, last_error FROM ai_provider_health WHERE workspace_id = $1', [wsId])
+    ]);
+    res.json({ success: true, providers, budget, usage, health: healthRows });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.put('/ai-budget', async (req, res) => {
+  try {
+    const budget = await updateWorkspaceAiBudget(req.user.workspaceId, req.body || {});
+    res.json({ success: true, budget });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/ai-health', async (req, res) => {
+  try {
+    const results = await checkAiProviderHealth(req.user.workspaceId, { provider: req.body?.provider || null });
+    res.json({ success: true, results });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

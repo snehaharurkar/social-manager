@@ -5,13 +5,11 @@ import {
   Zap, 
   MessageSquare, 
   Clock, 
-  Users, 
-  PhoneCall, 
-  AlertCircle, 
+  Users,
+  PhoneCall,
   RefreshCw,
   BarChart3,
   Calendar,
-  CheckCircle2,
   ExternalLink,
   Film,
   Layers,
@@ -24,7 +22,8 @@ import type {
   YouTubeAnalyticsData,
   InstagramAnalyticsData,
   TelegramAnalyticsData,
-  UnifiedAnalyticsData
+  UnifiedAnalyticsData,
+  ScheduledPost
 } from '../types';
 import { api } from '../api';
 
@@ -42,17 +41,19 @@ export const AnalyticsView: React.FC = () => {
   const [instagramData, setInstagramData] = useState<InstagramAnalyticsData | null>(null);
   const [telegramData, setTelegramData] = useState<TelegramAnalyticsData | null>(null);
   const [unifiedData, setUnifiedData] = useState<UnifiedAnalyticsData | null>(null);
+  const [posts, setPosts] = useState<ScheduledPost[]>([]);
 
   const fetchCurrentData = async () => {
     setLoading(true);
     try {
-      const [ovData, tsData, ytData, igData, tgData, unData] = await Promise.all([
+      const [ovData, tsData, ytData, igData, tgData, unData, postsData] = await Promise.all([
         api.getAnalyticsOverview(dateRange, customStart, customEnd).catch(() => null),
         api.getAnalyticsTimeseries(dateRange).catch(() => []),
         api.getYouTubeAnalytics(dateRange, customStart, customEnd).catch(() => null),
         api.getInstagramAnalytics(dateRange, customStart, customEnd).catch(() => null),
         api.getTelegramAnalytics(dateRange, customStart, customEnd).catch(() => null),
-        api.getUnifiedAnalytics(dateRange, customStart, customEnd).catch(() => null)
+        api.getUnifiedAnalytics(dateRange, customStart, customEnd).catch(() => null),
+        api.getPosts().catch(() => [])
       ]);
       setOverview(ovData);
       setTimeseries(tsData);
@@ -60,6 +61,7 @@ export const AnalyticsView: React.FC = () => {
       setInstagramData(igData);
       setTelegramData(tgData);
       setUnifiedData(unData);
+      setPosts(Array.isArray(postsData) ? postsData : []);
     } finally {
       setLoading(false);
     }
@@ -75,6 +77,32 @@ export const AnalyticsView: React.FC = () => {
       fetchCurrentData();
     }
   };
+
+  const youtubeTotalViews = (youtubeData?.channels || []).reduce((acc, ch) => {
+    const parsed = typeof ch.totalViews === 'number' ? ch.totalViews : parseInt(String(ch.totalViews).replace(/[^\d]/g, ''), 10);
+    return acc + (Number.isFinite(parsed) ? parsed : 0);
+  }, 0);
+
+  const totalSocialMessages = (overview?.igMessages || 0) + (overview?.tgMessages || 0) + (overview?.waMessages || 0);
+  const totalEngagementActions = (overview?.repliedComments || 0) + totalSocialMessages;
+
+  const filteredPosts = posts.filter((post) => {
+    if (post.is_draft === 1) return false;
+    const rawDate = post.published_at || post.scheduled_at;
+    if (!rawDate) return true;
+    const ts = new Date(rawDate).getTime();
+    if (Number.isNaN(ts)) return true;
+
+    if (dateRange === 'custom' && customStart && customEnd) {
+      const startTs = new Date(customStart).getTime();
+      const endTs = new Date(customEnd).getTime() + 86400000 - 1;
+      return ts >= startTs && ts <= endTs;
+    }
+
+    const days = dateRange === '7d' ? 7 : dateRange === '90d' ? 90 : 30;
+    const cutoff = Date.now() - days * 86400000;
+    return ts >= cutoff;
+  });
 
   return (
     <div className="p-6 md:p-8 space-y-6 max-w-7xl mx-auto">
@@ -256,16 +284,121 @@ export const AnalyticsView: React.FC = () => {
 
             <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 mb-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Voice AI Calls</span>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Voice AI &amp; Messaging</span>
                 <div className="w-7 h-7 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center">
                   <PhoneCall className="w-4 h-4" />
                 </div>
               </div>
-              <div className="text-2xl font-bold text-slate-800">{overview?.completedCalls || 0}</div>
+              <div className="text-2xl font-bold text-slate-800">{overview?.completedCalls || 0} calls</div>
               <p className="text-[11px] text-slate-500 mt-1">
-                {overview?.callDurationMinutes || 0} total minutes logged
+                {overview?.callDurationMinutes || 0} min · {totalSocialMessages} DMs/TG/WA msgs
               </p>
             </div>
+          </div>
+
+          {/* Standard Social Metrics Availability Grid */}
+          <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-800">Combined Social Metrics Coverage</h3>
+              <span className="text-[11px] text-slate-500">Live API &amp; database values only</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Views (YouTube)</span>
+                <span className="text-lg font-bold text-slate-900 mt-0.5 block">
+                  {youtubeData?.channels?.length ? youtubeTotalViews.toLocaleString() : 'Unavailable'}
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  {youtubeData?.channels?.length ? 'Channel total views' : 'Connect YouTube'}
+                </span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Reach</span>
+                <span className="text-sm font-semibold text-slate-500 mt-1 block">Unavailable</span>
+                <span className="text-[10px] text-slate-400">Not exposed via API</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Likes</span>
+                <span className="text-sm font-semibold text-slate-500 mt-1 block">Unavailable</span>
+                <span className="text-[10px] text-slate-400">Not exposed via API</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Comments</span>
+                <span className="text-lg font-bold text-slate-900 mt-0.5 block">{overview?.totalComments || 0}</span>
+                <span className="text-[10px] text-slate-500">{overview?.repliedComments || 0} replied</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Shares</span>
+                <span className="text-sm font-semibold text-slate-500 mt-1 block">Unavailable</span>
+                <span className="text-[10px] text-slate-400">Not exposed via API</span>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Engagement</span>
+                <span className="text-lg font-bold text-indigo-700 mt-0.5 block">{totalEngagementActions}</span>
+                <span className="text-[10px] text-slate-500">Replies &amp; DMs sent/rcvd</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Post Performance Breakdown */}
+          <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-800">Post Performance ({dateRange.toUpperCase()})</h3>
+                <p className="text-xs text-slate-500">Delivery outcomes for posts in the selected date window</p>
+              </div>
+              <span className="text-xs font-mono text-slate-500">{filteredPosts.length} posts</span>
+            </div>
+            {filteredPosts.length === 0 ? (
+              <p className="text-xs text-slate-400">No published, scheduled, or failed posts found in this date range.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 text-slate-600 font-semibold uppercase text-[10px] tracking-wider">
+                    <tr>
+                      <th className="px-3 py-2">Post</th>
+                      <th className="px-3 py-2">Platform</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2">Date</th>
+                      <th className="px-3 py-2">Link</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredPosts.slice(0, 12).map(post => (
+                      <tr key={post.id} className="hover:bg-slate-50/60">
+                        <td className="px-3 py-2 font-semibold text-slate-800 max-w-xs truncate">
+                          {post.title || post.content || 'Untitled Post'}
+                        </td>
+                        <td className="px-3 py-2 capitalize">{post.platform}</td>
+                        <td className="px-3 py-2">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            post.status === 'published'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : post.status === 'failed'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800'
+                          }`}>
+                            {post.status}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-slate-500">
+                          {new Date(post.published_at || post.scheduled_at).toLocaleDateString()}
+                        </td>
+                        <td className="px-3 py-2">
+                          {post.published_url ? (
+                            <a href={post.published_url} target="_blank" rel="noreferrer" className="text-indigo-600 hover:underline inline-flex items-center gap-1">
+                              Open <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ) : (
+                            <span className="text-slate-400">N/A</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* Activity Trends Visualization */}
@@ -424,9 +557,9 @@ export const AnalyticsView: React.FC = () => {
             </div>
 
             <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Leads Captured</span>
-              <div className="text-2xl font-bold text-slate-800 mt-1">{instagramData?.metrics.leadsCaptured || 0}</div>
-              <p className="text-[11px] text-emerald-600 font-semibold mt-1">From automated DM triggers</p>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Outbound Replies</span>
+              <div className="text-2xl font-bold text-slate-800 mt-1">{instagramData?.metrics.outboundDMs || 0}</div>
+              <p className="text-[11px] text-emerald-600 font-semibold mt-1">Automated &amp; manual DMs sent</p>
             </div>
 
             <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs">
@@ -491,9 +624,9 @@ export const AnalyticsView: React.FC = () => {
             </div>
 
             <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Leads Captured</span>
-              <div className="text-2xl font-bold text-slate-800 mt-1">{telegramData?.metrics.leadsCaptured || 0}</div>
-              <p className="text-[11px] text-emerald-600 font-semibold mt-1">Stored in CRM Pipeline</p>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Bot Replies Sent</span>
+              <div className="text-2xl font-bold text-slate-800 mt-1">{telegramData?.metrics.outboundMessages || 0}</div>
+              <p className="text-[11px] text-emerald-600 font-semibold mt-1">Delivered to Telegram chats</p>
             </div>
 
             <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs">
@@ -542,7 +675,7 @@ export const AnalyticsView: React.FC = () => {
       {activeTab === 'unified' && (
         <div className="space-y-6">
           {/* Summary Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs flex items-center justify-between">
               <div>
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Total Content Published</span>
@@ -553,6 +686,19 @@ export const AnalyticsView: React.FC = () => {
               </div>
               <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">
                 <Clock className="w-6 h-6" />
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs flex items-center justify-between">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Social Engagement Events</span>
+                <div className="text-3xl font-bold text-emerald-700 mt-1">
+                  {totalEngagementActions}
+                </div>
+                <p className="text-xs text-slate-500 mt-1">Comment replies &amp; social DMs across channels</p>
+              </div>
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
+                <MessageSquare className="w-6 h-6" />
               </div>
             </div>
 
@@ -590,7 +736,7 @@ export const AnalyticsView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {unifiedData?.comparisonTable.map((row, i) => (
+                  {(unifiedData?.comparisonTable || []).map((row, i) => (
                     <tr key={i} className="hover:bg-slate-50/60">
                       <td className="px-3 py-3 font-bold text-slate-900">{row.platform}</td>
                       <td className="px-3 py-3 font-semibold text-slate-800">{row.publishedCount}</td>

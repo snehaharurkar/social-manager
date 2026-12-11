@@ -1,5 +1,6 @@
 const fs = require('fs');
-const { db, logActivity } = require('../db');
+const { queryOne, logActivity } = require('../db');
+const { getCurrentWorkspaceId } = require('./requestContext');
 const { formatPhoneNumber, isNumberSuppressed } = require('./vapi');
 const { readSpreadsheetMatrix } = require('./spreadsheet');
 
@@ -92,9 +93,10 @@ async function inspectSpreadsheet(filePath, customMapping = null) {
 
   const dataRows = rawMatrix.slice(headerIndex + 1);
 
-  dataRows.forEach((rawR, rowIdx) => {
+  for (let rowIdx = 0; rowIdx < dataRows.length; rowIdx++) {
+    const rawR = dataRows[rowIdx];
     if (!Array.isArray(rawR) || !rawR.some(c => String(c || '').trim() !== '')) {
-      return;
+      continue;
     }
 
     const getVal = (colName) => {
@@ -114,7 +116,7 @@ async function inspectSpreadsheet(filePath, customMapping = null) {
 
     // Skip entirely empty row
     if (!rawName && !rawPhone && !rawEmail && !rawInterest) {
-      return;
+      continue;
     }
 
     // Preserve all custom unmapped columns in customFields JSON
@@ -150,7 +152,7 @@ async function inspectSpreadsheet(filePath, customMapping = null) {
 
     // Check Do Not Contact table
     if (isCallable) {
-      const dnd = isNumberSuppressed(cleanPhone);
+      const dnd = await isNumberSuppressed(cleanPhone);
       if (dnd) {
         isCallable = false;
         exclusionReason = `DND suppressed: ${dnd.reason || 'On Do Not Contact list'}`;
@@ -187,7 +189,7 @@ async function inspectSpreadsheet(filePath, customMapping = null) {
       is_callable: isCallable,
       exclusion_reason: exclusionReason
     });
-  });
+  }
 
   return {
     sheetName,
@@ -210,63 +212,68 @@ async function inspectSpreadsheet(filePath, customMapping = null) {
 /**
  * Save validated leads into the database and attach to a new or existing campaign.
  */
-function importLeadsToCampaign({ campaignTitle, fileName, leads, customScript, delaySeconds = 8, assistantId = null, provider = 'vapi' }) {
-  // Create Campaign
-  const stmt = db.prepare(`
-    INSERT INTO calling_campaigns (
-      title, file_name, total_leads, completed_calls, status, call_script, delay_seconds, assistant_id, provider
-    ) VALUES (?, ?, ?, 0, 'idle', ?, ?, ?, ?)
-  `);
-
-  const result = stmt.run(
-    campaignTitle || `Calling Campaign - ${new Date().toLocaleDateString()}`,
-    fileName || 'imported_leads.xlsx',
-    leads.length,
-    customScript || null,
-    Number(delaySeconds) || 8,
-    assistantId || null,
-    provider || 'vapi'
-  );
-
-  const campaignId = Number(result.lastInsertRowid);
-
-  // Insert leads
-  const insertLead = db.prepare(`
-    INSERT INTO calling_leads (
-      campaign_id, name, phone_number, email, company, interest, lead_source, notes, 
-      custom_fields, call_status, do_not_contact, last_call_outcome, provider
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+async function importLeadsToCampaign({ campaignTitle, fileName, leads, customScript, delaySeconds = 8, assistantId = null, provider = 'vapi', workspaceId = null }) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const { withTransaction } = require('../config/postgres');
 
   let callableCount = 0;
   let excludedCount = 0;
 
-  for (const lead of leads) {
-    const resolvedPhone = lead.phone_number || lead.phone || '';
-    const isCallable = lead.is_callable !== false && Boolean(resolvedPhone) && !String(resolvedPhone).startsWith('Invalid');
-    const initialStatus = isCallable ? 'pending' : (lead.exclusion_reason?.includes('DND') ? 'dnc' : 'failed');
-    const isDnd = initialStatus === 'dnc' ? 1 : 0;
-
-    if (isCallable) callableCount++; else excludedCount++;
-
-    insertLead.run(
-      campaignId,
-      lead.name || 'Unnamed Contact',
-      resolvedPhone,
-      lead.email || null,
-      lead.company || null,
-      lead.interest || null,
-      lead.lead_source || 'spreadsheet',
-      lead.notes || null,
-      lead.custom_fields ? JSON.stringify(lead.custom_fields) : null,
-      initialStatus,
-      isDnd,
-      !isCallable ? lead.exclusion_reason : null,
-      provider || 'vapi'
+  const campaignId = await withTransaction(async (tx) => {
+    const campRow = await tx.queryOne(
+      `INSERT INTO calling_campaigns (
+        workspace_id, title, file_name, total_leads, completed_calls, status, call_script, delay_seconds, assistant_id, provider
+      ) VALUES ($1, $2, $3, $4, 0, 'idle', $5, $6, $7, $8)
+      RETURNING id`,
+      [
+        wsId,
+        campaignTitle || `Calling Campaign - ${new Date().toLocaleDateString()}`,
+        fileName || 'imported_leads.xlsx',
+        leads.length,
+        customScript || null,
+        Number(delaySeconds) || 8,
+        assistantId || null,
+        provider || 'vapi'
+      ]
     );
-  }
+    const id = Number(campRow.id);
 
-  logActivity('calling', 'campaign_imported', 'success', `Imported ${leads.length} leads into Campaign #${campaignId} (${callableCount} callable, ${excludedCount} excluded).`);
+    for (const lead of leads) {
+      const resolvedPhone = lead.phone_number || lead.phone || '';
+      const isCallable = lead.is_callable !== false && Boolean(resolvedPhone) && !String(resolvedPhone).startsWith('Invalid');
+      const initialStatus = isCallable ? 'pending' : (lead.exclusion_reason?.includes('DND') ? 'dnc' : 'failed');
+      const isDnd = initialStatus === 'dnc' ? 1 : 0;
+
+      if (isCallable) callableCount++; else excludedCount++;
+
+      await tx.execute(
+        `INSERT INTO calling_leads (
+          workspace_id, campaign_id, name, phone_number, email, company, interest, lead_source, notes,
+          custom_fields, call_status, do_not_contact, last_call_outcome, provider
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14)`,
+        [
+          wsId,
+          id,
+          lead.name || 'Unnamed Contact',
+          resolvedPhone,
+          lead.email || null,
+          lead.company || null,
+          lead.interest || null,
+          lead.lead_source || 'spreadsheet',
+          lead.notes || null,
+          JSON.stringify(lead.custom_fields || {}),
+          initialStatus,
+          isDnd,
+          !isCallable ? lead.exclusion_reason : null,
+          provider || 'vapi'
+        ]
+      );
+    }
+
+    return id;
+  });
+
+  await logActivity('calling', 'campaign_imported', 'success', `Imported ${leads.length} leads into Campaign #${campaignId} (${callableCount} callable, ${excludedCount} excluded).`, wsId);
 
   return {
     campaignId,
