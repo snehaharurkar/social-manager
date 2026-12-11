@@ -1403,3 +1403,187 @@ export interface CommentAutomationTestResult {
   };
   guards?: Record<string, any>;
 }
+
+export interface CommandCentreAnalytics {
+  success: boolean;
+  range: '7d' | '30d' | '90d';
+  granularity: 'daily' | 'weekly' | 'monthly';
+  platform: 'all' | 'youtube' | 'instagram' | 'telegram';
+  kpis: {
+    connectedAccounts: {
+      total: number;
+      active: number;
+      needsReauth: number;
+      byPlatform: Record<string, number>;
+    };
+    postsPublished: {
+      value: number;
+      previous: number;
+      changePct: number | null;
+    };
+    postsScheduled: {
+      value: number;
+      nextScheduledAt: string | null;
+    };
+    failedTasks: {
+      value: number;
+      previous: number;
+      changePct: number | null;
+    };
+    engagement: {
+      available: boolean;
+      totalInteractions: number;
+      previousInteractions: number;
+      changePct: number | null;
+      youtubeChannelViews: number | null;
+      commentsCount: number;
+      repliedCommentsCount: number;
+      messagesCount: number;
+      likesAvailable: boolean;
+      sharesAvailable: boolean;
+      viewsAvailable: boolean;
+    };
+  };
+  publishingPerformance: Array<{
+    bucket: string;
+    label: string;
+    total: number;
+    published: number;
+    failed: number;
+    pending: number;
+    youtube: number;
+    instagram: number;
+    telegram: number;
+  }>;
+  platformDistribution: Array<{
+    platform: string;
+    label: string;
+    postsCount: number;
+    publishedCount: number;
+    channelsCount: number;
+    pct: number;
+  }>;
+  engagementOverview: {
+    series: Array<{
+      bucket: string;
+      label: string;
+      comments: number;
+      replies: number;
+      messages: number;
+      views: number | null;
+      likes: number | null;
+      shares: number | null;
+    }>;
+    availability: Record<
+      'views' | 'likes' | 'comments' | 'shares' | 'messages',
+      { available: boolean; total: number | null; note: string }
+    >;
+  };
+  publishingHealth: {
+    published: number;
+    failed: number;
+    pending: number;
+    total: number;
+  };
+  weeklyActivity: Array<{
+    dayIndex: number;
+    day: string;
+    published: number;
+    scheduled: number;
+    failed: number;
+    total: number;
+  }>;
+  aiCommandCentre: {
+    activeAgents: Array<{
+      id: string;
+      name: string;
+      status: string;
+      activeCount: number;
+      metricLabel: string;
+      route: string;
+    }>;
+    automationStats: {
+      total: number;
+      success: number;
+      failed: number;
+      successRate: number | null;
+    };
+    recentExecutions: Array<{
+      id: number;
+      rule_name: string | null;
+      platform: string;
+      trigger_type: string;
+      status: string;
+      action_taken: string | null;
+      error_details: string | null;
+      execution_time_ms: number;
+      created_at: string;
+    }>;
+    recentCommentReplies: Array<{
+      id: string;
+      platform: string;
+      author_name: string;
+      text: string;
+      reply_text: string | null;
+      published_at: string | null;
+      created_at: string;
+    }>;
+    knowledgeSummary: {
+      total: number;
+      ready: number;
+      processing: number;
+      failed: number;
+      recentSources: Array<{
+        id: string;
+        source_name: string;
+        source_type: string;
+        ingestion_status: string;
+        updated_at: string;
+      }>;
+    };
+    latestErrors: Array<{
+      id: string;
+      source: string;
+      platform: string;
+      title: string;
+      message: string;
+      timestamp: string;
+      route: string;
+    }>;
+  };
+  platformComparison: Array<{
+    platform: string;
+    label: string;
+    connectedAccounts: number;
+    accountNames: string[];
+    publishedPosts: number;
+    failedPosts: number;
+    pendingPosts: number;
+    engagementMetricLabel: string;
+    engagementValue: number | null;
+    commentsCount: number;
+    messagesCount: number;
+    leadsCount: number;
+    recentPost: {
+      id: number;
+      title: string | null;
+      content: string;
+      published_at: string | null;
+      scheduled_at: string;
+      published_url: string | null;
+    } | null;
+    availabilityNote: string | null;
+  }>;
+  recentTimeline: Array<{
+    id: string;
+    kind: 'post_published' | 'post_failed' | 'post_scheduled' | 'automation' | 'ai_reply';
+    postId?: number;
+    platform: string;
+    accountName: string;
+    title: string;
+    detail: string;
+    status: string;
+    publishedUrl?: string | null;
+    timestamp: string;
+  }>;
+}

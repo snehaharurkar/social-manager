@@ -30,6 +30,11 @@ interface ContentPublishingViewProps {
   onRefresh: () => void;
   showCreateModal?: boolean;
   onCloseCreateModal?: () => void;
+  initialFilter?: {
+    tab?: 'all' | 'scheduled' | 'published' | 'failed' | 'drafts';
+    platform?: string;
+    nonce?: number;
+  } | null;
 }
 
 export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
@@ -37,12 +42,19 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
   channels,
   onRefresh,
   showCreateModal = false,
-  onCloseCreateModal
+  onCloseCreateModal,
+  initialFilter
 }) => {
   // Navigation Tabs: all | scheduled | published | failed | drafts
-  const [activeTab, setActiveTab] = useState<'all' | 'scheduled' | 'published' | 'failed' | 'drafts'>('all');
-  const [platformFilter, setPlatformFilter] = useState('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'scheduled' | 'published' | 'failed' | 'drafts'>(initialFilter?.tab || 'all');
+  const [platformFilter, setPlatformFilter] = useState(initialFilter?.platform || 'all');
   const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    if (!initialFilter) return;
+    if (initialFilter.tab) setActiveTab(initialFilter.tab);
+    if (initialFilter.platform) setPlatformFilter(initialFilter.platform);
+  }, [initialFilter?.nonce]);
 
   // Post Creator / Editor Modal State
   const [createModalOpen, setCreateModalOpen] = useState(showCreateModal);

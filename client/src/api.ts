@@ -1662,6 +1662,20 @@ export const api = {
     return await safeJson(res, 'Failed to fetch platform metrics');
   },
 
+  async getCommandCentreAnalytics(params?: {
+    range?: '7d' | '30d' | '90d';
+    granularity?: 'daily' | 'weekly' | 'monthly';
+    platform?: 'all' | 'youtube' | 'instagram' | 'telegram';
+  }): Promise<import('./types').CommandCentreAnalytics> {
+    const q = new URLSearchParams();
+    if (params?.range) q.set('range', params.range);
+    if (params?.granularity) q.set('granularity', params.granularity);
+    if (params?.platform) q.set('platform', params.platform);
+    const qs = q.toString();
+    const res = await fetch(`${getApiBase()}/analytics/command-centre${qs ? `?${qs}` : ''}`);
+    return await safeJson(res, 'Failed to fetch command centre analytics');
+  },
+
   // Automations & Simulation Sandbox
   async getAutomationExecutions(status?: string): Promise<AutomationExecution[]> {
     const url = status && status !== 'all' ? `${getApiBase()}/automations/executions?status=${status}` : `${getApiBase()}/automations/executions`;

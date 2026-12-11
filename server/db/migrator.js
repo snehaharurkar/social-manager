@@ -99,3 +99,23 @@ module.exports = {
   runMigrations,
   listMigrationFiles
 };
+
+if (require.main === module) {
+  if (process.env.SOCIALMANAGER_SKIP_ENV_FILE !== 'true') {
+    require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') });
+  }
+  const { closePool } = require('../config/postgres');
+  runMigrations()
+    .then(async (result) => {
+      console.log(JSON.stringify({ success: true, ...result }));
+      await closePool();
+      process.exit(0);
+    })
+    .catch(async (err) => {
+      console.error('[Migrator] Failed to apply database migrations:', err?.message || err);
+      try {
+        await closePool();
+      } catch {}
+      process.exit(1);
+    });
+}

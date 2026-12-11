@@ -53,6 +53,11 @@ export const App: React.FC = () => {
   // Modals
   const [showCreateRuleModal, setShowCreateRuleModal] = useState(false);
   const [showCreatePostModal, setShowCreatePostModal] = useState(false);
+  const [publishingFilterIntent, setPublishingFilterIntent] = useState<{
+    tab?: 'all' | 'scheduled' | 'published' | 'failed' | 'drafts';
+    platform?: string;
+    nonce: number;
+  } | null>(null);
 
   // Toast / Notification banner from OAuth redirect
   const [notification, setNotification] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -182,7 +187,17 @@ export const App: React.FC = () => {
 
   const unrepliedCount = comments.filter(c => c.replied === 0).length;
 
-  const navigateToTab = (tab: string) => {
+  const navigateToTab = (
+    tab: string,
+    options?: { publishingTab?: 'all' | 'scheduled' | 'published' | 'failed' | 'drafts'; platform?: string }
+  ) => {
+    if (options?.publishingTab || options?.platform) {
+      setPublishingFilterIntent({
+        tab: options.publishingTab || 'all',
+        platform: options.platform || 'all',
+        nonce: Date.now()
+      });
+    }
     switch (tab) {
       case 'content-studio':
         setCurrentTab('content-publishing');
@@ -199,7 +214,7 @@ export const App: React.FC = () => {
   const getHeaderMeta = () => {
     switch (currentTab) {
       case 'overview':
-        return { title: 'Overview', subtitle: 'Connected accounts, publishing queue, and live operations summary' };
+        return { title: 'Overview', subtitle: 'Publishing queue, platform performance, and AI operations summary' };
       case 'content-publishing':
       case 'content-studio':
         return { title: 'Content & Publishing', subtitle: 'Upload finished media, customize captions, publish now, or schedule posts' };
@@ -263,6 +278,7 @@ export const App: React.FC = () => {
         <Header
           title={headerMeta.title}
           subtitle={headerMeta.subtitle}
+          backendHealth={backendHealth}
           onOpenNewRule={() => {
             if (currentTab === 'automations') {
               setShowCreateRuleModal(true);
@@ -280,35 +296,6 @@ export const App: React.FC = () => {
           onToggleMobileMenu={() => setMobileMenuOpen(prev => !prev)}
           onNavigate={navigateToTab}
         />
-
-        <div
-          role={backendHealth === 'disconnected' ? 'alert' : 'status'}
-          aria-live="polite"
-          className={`px-6 py-2 text-xs font-semibold flex items-center gap-2 border-b ${
-            backendHealth === 'connected'
-              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-              : backendHealth === 'degraded'
-                ? 'bg-amber-50 text-amber-800 border-amber-200'
-                : backendHealth === 'disconnected'
-                  ? 'bg-rose-50 text-rose-800 border-rose-200'
-                  : 'bg-slate-50 text-slate-600 border-slate-200'
-          }`}
-        >
-          {backendHealth === 'connected' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-          ) : backendHealth === 'disconnected' ? (
-            <AlertCircle className="w-4 h-4 text-rose-600" />
-          ) : null}
-          <span>
-            {backendHealth === 'connected'
-              ? 'Backend Connected'
-              : backendHealth === 'degraded'
-                ? 'Backend is connected, but its health check is degraded.'
-                : backendHealth === 'disconnected'
-                  ? 'Backend server is not connected.'
-                  : 'Checking backend connection…'}
-          </span>
-        </div>
 
         {/* Global Notification Banner */}
         {notification && (
@@ -363,6 +350,7 @@ export const App: React.FC = () => {
                   onRefresh={refreshAllData}
                   showCreateModal={showCreatePostModal}
                   onCloseCreateModal={() => setShowCreatePostModal(false)}
+                  initialFilter={publishingFilterIntent}
                 />
               )}
 

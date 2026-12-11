@@ -8,14 +8,15 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-socialmanager_dev_pass}
       POSTGRES_DB: ${POSTGRES_DB:-socialmanager}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - socialmanager_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-socialmanager} -d ${POSTGRES_DB:-socialmanager}"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-socialmanager} -d $${POSTGRES_DB:-socialmanager}"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 12
+      start_period: 10s
 
 volumes:
   socialmanager_pgdata:
