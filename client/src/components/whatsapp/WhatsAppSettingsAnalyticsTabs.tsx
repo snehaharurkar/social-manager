@@ -10,7 +10,6 @@ import {
   Loader2,
   MessageSquare,
   Plus,
-  QrCode,
   Radio,
   RefreshCw,
   Save,
@@ -89,8 +88,8 @@ export const WhatsAppOverviewTab: React.FC<OverviewProps> = ({
                       {a.status}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 font-mono">{a.phone_number ? `+${a.phone_number}` : a.phone_number_id || 'QR Link'}</p>
-                  <p className="text-[10px] text-slate-400">Mode: {a.connection_type === 'cloud_api' ? 'Official Meta Cloud API' : 'WhatsApp Web QR'}</p>
+                  <p className="text-[11px] text-slate-600 font-mono">{a.phone_number ? `+${a.phone_number}` : a.phone_number_id || 'Pending Phone ID'}</p>
+                  <p className="text-[10px] text-slate-400">Mode: Official Meta Cloud API</p>
                 </div>
               ))}
             </div>
@@ -217,20 +216,6 @@ export const WhatsAppSettingsTab: React.FC<{
   const [templates, setTemplates] = useState<any[]>([]);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
-  const [acctForm, setAcctForm] = useState({
-    account_name: '',
-    business_name: '',
-    phone_number: '',
-    connection_type: 'cloud_api' as 'cloud_api' | 'baileys_qr',
-    phone_number_id: '',
-    waba_id: '',
-    access_token: '',
-    app_secret: '',
-    verify_token: 'social_manager_wa_token',
-    is_default: false
-  });
-  const [savingAcct, setSavingAcct] = useState(false);
-
   const activeAcct = accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null;
   const [msgPolicy, setMsgPolicy] = useState<Record<string, any>>(activeAcct?.messagingSettings || {});
   const [ecomCfg, setEcomCfg] = useState<Record<string, any>>(activeAcct?.ecommerceConfig || {});
@@ -269,30 +254,8 @@ export const WhatsAppSettingsTab: React.FC<{
   const origin = apiBase.startsWith('http') ? apiBase.replace(/\/api\/?$/, '') : window.location.origin;
   const webhookUrl = `${origin}/api/whatsapp/webhook`;
 
-  const handleAddAccount = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingAcct(true);
-    try {
-      await api.saveWhatsAppAccount(acctForm);
-      setAcctForm({
-        account_name: '',
-        business_name: '',
-        phone_number: '',
-        connection_type: 'cloud_api',
-        phone_number_id: '',
-        waba_id: '',
-        access_token: '',
-        app_secret: '',
-        verify_token: 'social_manager_wa_token',
-        is_default: false
-      });
-      await onReloadAccounts();
-      onNotify('ok', 'WhatsApp Business account added cleanly without overwriting existing numbers.');
-    } catch (err: any) {
-      onNotify('err', err.message);
-    } finally {
-      setSavingAcct(false);
-    }
+  const openCentralWhatsAppSettings = () => {
+    window.dispatchEvent(new CustomEvent('sm:navigate-tab', { detail: { tab: 'settings' } }));
   };
 
   return (
@@ -358,26 +321,24 @@ export const WhatsAppSettingsTab: React.FC<{
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {a.business_name ? `${a.business_name} · ` : ''}
-                      {a.phone_number ? `+${a.phone_number}` : (a.phone_number_id || 'Unlinked')} · Mode: {a.connection_type === 'cloud_api' ? 'Meta Cloud API' : 'WhatsApp Web QR'}
+                      {a.phone_number ? `+${a.phone_number}` : (a.phone_number_id || 'Unlinked')} · Mode: Official Meta Cloud API
                     </p>
                   </div>
 
                   <div className="flex flex-wrap gap-1.5">
-                    {a.connection_type === 'baileys_qr' && (
-                      <button
-                        type="button"
-                        onClick={() => api.startWhatsAppAccountQr(a.id).then(onReloadAccounts).catch((e) => onNotify('err', e.message))}
-                        className="px-2.5 py-1.5 bg-emerald-600 text-white rounded-lg text-[11px] font-semibold flex items-center gap-1"
-                      >
-                        <QrCode className="w-3.5 h-3.5" /> {a.liveWebStatus === 'connected' ? 'Linked' : 'Pair QR'}
-                      </button>
-                    )}
                     <button
                       type="button"
-                      onClick={() => api.testWhatsAppAccount(a.id).then(() => { onNotify('ok', `Tested ${a.account_name} successfully!`); return onReloadAccounts(); }).catch((e) => { onNotify('err', e.message); onReloadAccounts(); })}
+                      onClick={() => api.testWhatsAppAccount(a.id).then((r) => { onNotify('ok', `Tested ${r?.details?.verified_name || a.account_name} successfully!`); return onReloadAccounts(); }).catch((e) => { onNotify('err', e.message); onReloadAccounts(); })}
                       className="px-2.5 py-1.5 border border-slate-200 rounded-lg text-[11px] font-semibold"
                     >
                       Test
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => api.verifyWhatsAppWebhook(a.id).then((r) => { onNotify('ok', r?.message || `Webhook verified for ${a.account_name}`); return onReloadAccounts(); }).catch((e) => { onNotify('err', e.message); onReloadAccounts(); })}
+                      className="px-2.5 py-1.5 border border-slate-200 rounded-lg text-[11px] font-semibold"
+                    >
+                      Verify Webhook
                     </button>
                     {!a.is_default && (
                       <button
@@ -405,50 +366,32 @@ export const WhatsAppSettingsTab: React.FC<{
                 {a.last_error && (
                   <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5">{a.last_error}</p>
                 )}
-
-                {a.connection_type === 'baileys_qr' && a.liveQr && (
-                  <div className="p-4 bg-slate-50 rounded-xl text-center space-y-2">
-                    <img src={a.liveQr} alt="WhatsApp QR Code" className="w-44 h-44 mx-auto border rounded-xl bg-white p-2" />
-                    <p className="text-[11px] text-slate-600">Open WhatsApp → Linked Devices → Link a Device → Scan QR</p>
-                  </div>
-                )}
               </div>
             ))}
           </div>
 
-          <form onSubmit={handleAddAccount} className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 space-y-3 text-xs h-fit">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5"><Plus className="w-4 h-4 text-emerald-600" /> Add WhatsApp Business Account</h3>
-            <div>
-              <label className="text-[11px] font-semibold text-slate-600">Custom Account Label *</label>
-              <input required value={acctForm.account_name} onChange={(e) => setAcctForm({ ...acctForm, account_name: e.target.value })} placeholder="e.g. Sales Desk India" className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl" />
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 space-y-4 text-xs h-fit">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" /> Centralized Meta Cloud API Settings
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              WhatsApp Business Meta App ID, App Secret, WABA ID, Phone Number ID, Permanent Access Token, and Webhook verification are managed centrally under{' '}
+              <span className="font-semibold text-slate-800">Settings → Integrations → WhatsApp Business</span>.
+            </p>
+            <div className="p-3 bg-emerald-50/70 border border-emerald-200/80 rounded-xl space-y-1 text-[11px] text-emerald-900">
+              <p className="font-semibold">Official Meta Business Cloud API Only</p>
+              <p className="text-emerald-800">
+                Supports multiple business numbers with workspace-isolated encrypted credentials and instant synchronization with Connected Accounts.
+              </p>
             </div>
-            <div>
-              <label className="text-[11px] font-semibold text-slate-600">Connection Method</label>
-              <select value={acctForm.connection_type} onChange={(e) => setAcctForm({ ...acctForm, connection_type: e.target.value as any })} className="w-full mt-1 px-3 py-2 border border-slate-200 rounded-xl">
-                <option value="cloud_api">Official Meta WhatsApp Cloud API</option>
-                <option value="baileys_qr">Multi-Device QR Pairing (WhatsApp Web)</option>
-              </select>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <input value={acctForm.business_name} onChange={(e) => setAcctForm({ ...acctForm, business_name: e.target.value })} placeholder="Business Name" className="px-3 py-2 border border-slate-200 rounded-xl" />
-              <input value={acctForm.phone_number} onChange={(e) => setAcctForm({ ...acctForm, phone_number: e.target.value })} placeholder="Phone (9198...)" className="px-3 py-2 border border-slate-200 rounded-xl font-mono" />
-            </div>
-            {acctForm.connection_type === 'cloud_api' && (
-              <>
-                <input required value={acctForm.phone_number_id} onChange={(e) => setAcctForm({ ...acctForm, phone_number_id: e.target.value })} placeholder="Meta Phone Number ID *" className="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono" />
-                <input value={acctForm.waba_id} onChange={(e) => setAcctForm({ ...acctForm, waba_id: e.target.value })} placeholder="WhatsApp Business Account ID (WABA ID)" className="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono" />
-                <input type="password" value={acctForm.access_token} onChange={(e) => setAcctForm({ ...acctForm, access_token: e.target.value })} placeholder="Cloud API System User Access Token" className="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono" />
-                <input type="password" value={acctForm.app_secret} onChange={(e) => setAcctForm({ ...acctForm, app_secret: e.target.value })} placeholder="Meta App Secret (for webhook HMAC)" className="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono" />
-                <input value={acctForm.verify_token} onChange={(e) => setAcctForm({ ...acctForm, verify_token: e.target.value })} placeholder="Webhook Verify Token" className="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono" />
-              </>
-            )}
-            <label className="flex items-center gap-2 text-[11px] text-slate-600">
-              <input type="checkbox" checked={acctForm.is_default} onChange={(e) => setAcctForm({ ...acctForm, is_default: e.target.checked })} /> Set as Default Outbound Account
-            </label>
-            <button type="submit" disabled={savingAcct} className="w-full py-2.5 bg-emerald-600 text-white rounded-xl font-bold flex items-center justify-center gap-1.5">
-              {savingAcct ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} Connect Account
+            <button
+              type="button"
+              onClick={openCentralWhatsAppSettings}
+              className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" /> Configure / Add Business Number in Main Settings
             </button>
-          </form>
+          </div>
         </div>
       )}
 

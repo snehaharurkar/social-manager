@@ -30,7 +30,7 @@ describe('PostgreSQL Foundation & Transactions', () => {
     expect(ws.slug).toBe('default');
 
     const roles = await query('SELECT name FROM roles ORDER BY name');
-    expect(roles.map((r) => r.name)).toEqual(['admin', 'operator', 'viewer']);
+    expect(roles.map((r) => r.name)).toEqual(['admin', 'member', 'operator', 'owner', 'viewer']);
 
     const tableRows = await query(
       `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`
@@ -38,6 +38,7 @@ describe('PostgreSQL Foundation & Transactions', () => {
     const names = new Set(tableRows.map((r) => r.tablename));
     for (const reqTable of [
       'workspaces', 'workspace_members', 'roles', 'api_keys',
+      'email_verification_tokens', 'password_reset_tokens', 'auth_audit_logs',
       'channels', 'scheduled_posts', 'calling_campaigns', 'calling_leads',
       'email_accounts', 'whatsapp_accounts', 'webhook_outbox_events', 'media_assets'
     ]) {
@@ -82,7 +83,7 @@ describe('PostgreSQL Foundation & Transactions', () => {
     expect(results).toHaveLength(12);
     results.forEach((r, idx) => {
       expect(r.val).toBe(idx);
-      expect(r.role_count).toBe(3);
+      expect(r.role_count).toBe(5);
     });
 
     const health = await dbHealthCheck();

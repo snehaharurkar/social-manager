@@ -21,12 +21,15 @@ import {
   ShieldCheck,
   Send,
   Play,
-  Radio
+  Radio,
+  Mail,
+  RotateCcw
 } from 'lucide-react';
-import type { Channel, TelegramDestination } from '../types';
+import type { Channel, TelegramDestination, EmailAccount, GmailOAuthConfig, WhatsAppAccount } from '../types';
 import { api, getApiBase } from '../api';
 import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
 import type { IntegrationGuideId } from '../data/integrationGuides';
+import { getAccountDisplayName, getAccountStatusInfo, getProviderDisplayName } from './email/emailUiUtils';
 
 interface ChannelsViewProps {
   channels: Channel[];
@@ -40,7 +43,9 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   onNavigate
 }) => {
   // Connection Modals State
-  const [connectingPlatform, setConnectingPlatform] = useState<'youtube' | null>(null);
+  const [connectingPlatform, setConnectingPlatform] = useState<'youtube' | 'gmail' | null>(null);
+  const [emailAccounts, setEmailAccounts] = useState<EmailAccount[]>([]);
+  const [gmailConfig, setGmailConfig] = useState<GmailOAuthConfig | null>(null);
   const [uplikaModalOpen, setUplikaModalOpen] = useState(false);
   const [uplikaKey, setUplikaKey] = useState('');
   const [uplikaUsername, setUplikaUsername] = useState('');
@@ -65,11 +70,21 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   const [testingAccountId, setTestingAccountId] = useState<string | null>(null);
   const [accountToast, setAccountToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // WhatsApp State
-  const [waStatus, setWaStatus] = useState<any>(null);
-  const [waSettings, setWaSettings] = useState<any>(null);
-  const [loadingWa, setLoadingWa] = useState(false);
-  const [editWaModalOpen, setEditWaModalOpen] = useState(false);
+  // WhatsApp Business State (Official Meta Cloud API)
+  const [waAccounts, setWaAccounts] = useState<WhatsAppAccount[]>([]);
+  const [editingWaAccount, setEditingWaAccount] = useState<WhatsAppAccount | null>(null);
+  const [waCredForm, setWaCredForm] = useState({
+    business_name: '',
+    account_name: '',
+    phone_number: '',
+    phone_number_id: '',
+    waba_id: '',
+    meta_app_id: '',
+    app_secret: '',
+    access_token: '',
+    webhook_verify_token: '',
+  });
+  const [testingWaId, setTestingWaId] = useState<string | null>(null);
   const [savingWa, setSavingWa] = useState(false);
 
   // Syncing
@@ -94,7 +109,19 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   useEffect(() => {
     fetchWhatsAppInfo();
     fetchTelegramDestinations();
-  }, []);
+    fetchEmailAccountsInfo();
+  }, [channels]);
+
+  const fetchEmailAccountsInfo = async () => {
+    try {
+      const [accountsList, gmailCfg] = await Promise.all([
+        api.getEmailAccounts().catch(() => []),
+        api.getGmailOAuthConfig().catch(() => null)
+      ]);
+      setEmailAccounts(Array.isArray(accountsList) ? accountsList : []);
+      setGmailConfig(gmailCfg);
+    } catch {}
+  };
 
   const showAccountToast = (type: 'ok' | 'err', text: string) => {
     setAccountToast({ type, text });
@@ -110,14 +137,10 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
   const fetchWhatsAppInfo = async () => {
     try {
-      const [status, settingsRes] = await Promise.all([
-        api.getWhatsAppWebStatus().catch(() => null),
-        api.getWhatsAppSettings().catch(() => null)
-      ]);
-      setWaStatus(status);
-      setWaSettings(settingsRes?.settings || null);
-    } catch (e) {
-      // Non-blocking
+      const res = await api.getWhatsAppAccounts();
+      setWaAccounts(Array.isArray(res?.accounts) ? res.accounts : []);
+    } catch {
+      setWaAccounts([]);
     }
   };
 
@@ -186,18 +209,81 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     }
   };
 
-  const handleSaveWhatsAppSettings = async (e: React.FormEvent) => {
+  const handleOpenEditWaAccount = (acc: WhatsAppAccount) => {
+    setEditingWaAccount(acc);
+    setWaCredForm({
+      business_name: acc.business_name || '',
+      account_name: acc.account_name || '',
+      phone_number: acc.phone_number || '',
+      phone_number_id: acc.phone_number_id || '',
+      waba_id: acc.waba_id || '',
+      meta_app_id: acc.meta_app_id || '',
+      app_secret: '',
+      access_token: '',
+      webhook_verify_token: '',
+    });
+  };
+
+  const handleSaveWaReconnect = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editingWaAccount) return;
     setSavingWa(true);
     try {
-      await api.saveWhatsAppSettings(waSettings);
-      setEditWaModalOpen(false);
-      fetchWhatsAppInfo();
+      const payload: Record<string, any> = {
+        business_name: waCredForm.business_name,
+        account_name: waCredForm.account_name,
+        phone_number: waCredForm.phone_number,
+        phone_number_id: waCredForm.phone_number_id,
+        waba_id: waCredForm.waba_id,
+        meta_app_id: waCredForm.meta_app_id,
+      };
+      if (waCredForm.app_secret.trim()) payload.app_secret = waCredForm.app_secret.trim();
+      if (waCredForm.access_token.trim()) payload.access_token = waCredForm.access_token.trim();
+      if (waCredForm.webhook_verify_token.trim()) payload.webhook_verify_token = waCredForm.webhook_verify_token.trim();
+
+      const res = await api.reconnectWhatsAppAccount(editingWaAccount.id, payload);
+      setEditingWaAccount(null);
+      await fetchWhatsAppInfo();
       onRefresh();
+      showAccountToast(
+        res?.success ? 'ok' : 'err',
+        res?.success
+          ? `Reconnected ${res.account?.phone_number || res.account?.phone_number_id || 'WhatsApp number'} cleanly.`
+          : `Credentials updated; connection check reported: ${res?.error || 'verify credentials'}`
+      );
     } catch (err: any) {
-      alert(`Failed to save WhatsApp settings: ${err.message}`);
+      showAccountToast('err', err.message || 'Failed to update WhatsApp credentials');
     } finally {
       setSavingWa(false);
+    }
+  };
+
+  const handleTestWaAccount = async (acc: WhatsAppAccount) => {
+    setTestingWaId(acc.id);
+    try {
+      const res = await api.testWhatsAppAccount(acc.id);
+      await fetchWhatsAppInfo();
+      showAccountToast(
+        'ok',
+        `WhatsApp check passed (${res?.details?.verified_name || res?.account?.business_name || acc.phone_number || 'Active'}).`
+      );
+    } catch (err: any) {
+      await fetchWhatsAppInfo();
+      showAccountToast('err', err.message || 'Failed to test WhatsApp account');
+    } finally {
+      setTestingWaId(null);
+    }
+  };
+
+  const handleDisconnectWaAccount = async (acc: WhatsAppAccount) => {
+    if (!confirm(`Disconnect WhatsApp Business number "${acc.business_name || acc.phone_number || acc.account_name}"?`)) return;
+    try {
+      await api.deleteWhatsAppAccount(acc.id);
+      await fetchWhatsAppInfo();
+      onRefresh();
+      showAccountToast('ok', `Disconnected ${acc.phone_number || acc.account_name}.`);
+    } catch (err: any) {
+      showAccountToast('err', err.message || 'Failed to disconnect WhatsApp number');
     }
   };
 
@@ -346,11 +432,40 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     }
   };
 
+  const handleTestGmailAccount = async (acc: EmailAccount) => {
+    setTestingAccountId(acc.id);
+    try {
+      const res = await api.testEmailAccount(acc.id);
+      showAccountToast('ok', res.message || `Verified ${acc.email_address}`);
+      await fetchEmailAccountsInfo();
+    } catch (err: any) {
+      showAccountToast('err', `${acc.email_address}: ${err.message}`);
+      await fetchEmailAccountsInfo();
+    } finally {
+      setTestingAccountId(null);
+    }
+  };
+
+  const handleDisconnectGmailAccount = async (acc: EmailAccount) => {
+    if (!confirm(`Are you sure you want to disconnect Gmail account "${acc.email_address}"? YouTube and other accounts will remain unaffected.`)) {
+      return;
+    }
+    try {
+      await api.deleteEmailAccount(acc.id);
+      showAccountToast('ok', `Disconnected ${acc.email_address}.`);
+      await fetchEmailAccountsInfo();
+    } catch (err: any) {
+      showAccountToast('err', `Error disconnecting ${acc.email_address}: ${err.message}`);
+    }
+  };
+
   const ytChannels = channels.filter(c => c.platform === 'youtube');
   const igChannels = channels.filter(c => c.platform === 'instagram');
   const tgChannels = channels.filter(c => c.platform === 'telegram');
+  const gmailAccounts = emailAccounts.filter(a => a.provider === 'gmail_oauth');
+  const gmailOAuthConfigured = gmailConfig?.status === 'configured';
 
-  const isWhatsAppConnected = waStatus?.connected || !!waSettings?.WHATSAPP_PHONE_NUMBER_ID;
+  const isWhatsAppConnected = waAccounts.length > 0;
 
   return (
     <div className="p-6 md:p-8 space-y-8 max-w-7xl mx-auto">
@@ -359,7 +474,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         <div>
           <h2 className="text-xl font-bold text-slate-800 tracking-tight">Connected Accounts</h2>
           <p className="text-xs text-slate-500 mt-1">
-            Manage your connected YouTube channels, Instagram profiles, Telegram bots, and WhatsApp accounts.
+            Manage your connected YouTube channels, Instagram profiles, Telegram bots, Gmail mailboxes, and WhatsApp accounts.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -395,6 +510,22 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             <Plus className="w-3.5 h-3.5" />
             <span>Add Telegram Bot</span>
           </button>
+
+          <button
+            onClick={() => setConnectingPlatform('gmail')}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all shadow-xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Gmail</span>
+          </button>
+
+          <button
+            onClick={() => onNavigate('settings')}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-all shadow-xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add WhatsApp</span>
+          </button>
         </div>
       </div>
 
@@ -415,7 +546,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       )}
 
       {/* Empty State */}
-      {channels.length === 0 && !isWhatsAppConnected && (
+      {channels.length === 0 && !isWhatsAppConnected && gmailAccounts.length === 0 && (
         <div className="bg-white border border-dashed border-slate-300 rounded-2xl p-12 text-center max-w-2xl mx-auto space-y-4">
           <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto">
             <Tv2 className="w-6 h-6" />
@@ -446,6 +577,13 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             >
               <Bot className="w-3.5 h-3.5" />
               <span>Connect Telegram</span>
+            </button>
+            <button
+              onClick={() => setConnectingPlatform('gmail')}
+              className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs flex items-center gap-1.5"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>Connect Gmail</span>
             </button>
           </div>
         </div>
@@ -883,95 +1021,305 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         </div>
       )}
 
-      {/* Section 4: WhatsApp Integration */}
-      <div className="space-y-4">
-        <div className="flex items-center justify-between">
+      {/* Section 4: WhatsApp Business Accounts (Official Meta Cloud API) */}
+      <div className="space-y-4" data-testid="connected-whatsapp-section">
+        <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-            <h3 className="font-bold text-slate-800 text-sm tracking-tight">WhatsApp Integration</h3>
+            <h3 className="font-bold text-slate-800 text-sm tracking-tight">
+              WhatsApp Business ({waAccounts.length})
+            </h3>
             <HowToConnectButton onClick={() => setActiveGuideId('whatsapp')} />
           </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition"
+          >
+            <Plus className="w-3 h-3" />
+            <span>{waAccounts.length > 0 ? 'Add Another Number in Settings' : 'Configure WhatsApp in Settings'}</span>
+          </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          <div className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col justify-between hover:border-slate-300 transition-all">
-            <div>
-              <div className="flex items-start justify-between gap-3 mb-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center border border-emerald-100 shadow-2xs">
-                    <MessageCircle className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h4 className="font-bold text-slate-900 text-sm">
-                      {waStatus?.user?.name || waSettings?.WHATSAPP_HUMAN_HELP_NAME || 'WhatsApp Business'}
-                    </h4>
-                    <p className="text-xs text-emerald-600 font-mono font-medium">
-                      {waStatus?.user?.id ? `+${waStatus.user.id.split('@')[0]}` : (waSettings?.WHATSAPP_PHONE_NUMBER_ID ? 'Cloud API Configured' : 'Ready to Connect')}
-                    </p>
-                  </div>
-                </div>
-
-                <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
-                  isWhatsAppConnected 
-                    ? 'text-emerald-700 bg-emerald-50 border-emerald-200/60' 
-                    : 'text-slate-600 bg-slate-50 border-slate-200'
-                }`}>
-                  <span className={`w-1.5 h-1.5 rounded-full ${isWhatsAppConnected ? 'bg-emerald-500' : 'bg-slate-400'}`}></span>
-                  {isWhatsAppConnected ? 'Active' : 'Standby'}
-                </span>
+        {waAccounts.length === 0 ? (
+          <div className="bg-white border border-dashed border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center border border-emerald-100 shrink-0">
+                <MessageCircle className="w-5 h-5" />
               </div>
-
-              <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-slate-500">Auto-Reply:</span>
-                  <span className={`font-semibold ${waSettings?.WHATSAPP_AUTO_REPLY_ENABLED === '1' ? 'text-emerald-700' : 'text-slate-500'}`}>
-                    {waSettings?.WHATSAPP_AUTO_REPLY_ENABLED === '1' ? 'Enabled' : 'Disabled'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-slate-500">Escalation Agent:</span>
-                  <span className="font-medium text-slate-800">
-                    {waSettings?.WHATSAPP_HUMAN_HELP_NAME || 'Not assigned'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-slate-500">Capabilities:</span>
-                  <span className="text-emerald-700 font-medium">Inbound AI Responses, Lead Sync, Broadcasts</span>
-                </div>
+              <div>
+                <h4 className="font-bold text-slate-900 text-sm">No WhatsApp Business numbers connected yet</h4>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Configure Meta Cloud API credentials in Settings → Integrations → WhatsApp Business to connect one or more numbers.
+                </p>
               </div>
             </div>
-
-            <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs">
-              <span className="text-[11px] text-slate-400">
-                {isWhatsAppConnected ? 'Multi-device ready' : 'Configure credentials'}
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setEditWaModalOpen(true)}
-                  className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
-                  title="Edit WhatsApp Settings"
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs shrink-0"
+            >
+              Open Settings
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {waAccounts.map((acc) => {
+              const isActive = acc.status === 'active';
+              const isError = acc.status === 'error';
+              const badgeClass = isActive
+                ? 'text-emerald-700 bg-emerald-50 border-emerald-200/60'
+                : isError
+                  ? 'text-rose-700 bg-rose-50 border-rose-200'
+                  : 'text-amber-700 bg-amber-50 border-amber-200';
+              const lastCheck = acc.connection_health?.checkedAt || acc.last_connected_at || acc.updated_at;
+              return (
+                <div
+                  key={acc.id}
+                  data-testid={`connected-whatsapp-card-${acc.id}`}
+                  className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col justify-between hover:border-slate-300 transition-all"
                 >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span className="text-[11px] font-semibold">Edit</span>
-                </button>
-                {waStatus?.connected && (
-                  <button
-                    onClick={async () => {
-                      if (confirm('Disconnect WhatsApp Web session?')) {
-                        await api.disconnectWhatsAppWeb();
-                        fetchWhatsAppInfo();
-                      }
-                    }}
-                    className="flex items-center gap-1 text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span className="text-[11px] font-medium">Disconnect</span>
-                  </button>
-                )}
-              </div>
-            </div>
+                  <div>
+                    <div className="flex items-start justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center border border-emerald-100 shadow-2xs shrink-0">
+                          <MessageCircle className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h4 className="font-bold text-slate-900 text-sm truncate">
+                            {acc.business_name || acc.account_name || 'WhatsApp Business'}
+                          </h4>
+                          <p className="text-xs text-emerald-700 font-mono font-medium truncate">
+                            {acc.phone_number || acc.phone_number_id || 'Pending Phone Number'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 capitalize ${badgeClass}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${isActive ? 'bg-emerald-500' : isError ? 'bg-rose-500' : 'bg-amber-500'}`}></span>
+                        {acc.status || 'disconnected'}
+                      </span>
+                    </div>
+
+                    {acc.connection_health?.error && (
+                      <div className="mb-2.5 p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 break-words">
+                        {acc.connection_health.error}
+                      </div>
+                    )}
+
+                    <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">Platform:</span>
+                        <span className="font-semibold text-slate-800">WhatsApp Business</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">WABA ID:</span>
+                        <span className="font-mono text-slate-800 truncate">{acc.waba_id || 'Not set'}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">Account Label:</span>
+                        <span className="font-medium text-slate-800 truncate">{acc.account_name || 'Default'}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">Last Check:</span>
+                        <span className="text-slate-700">
+                          {lastCheck ? new Date(lastCheck).toLocaleDateString() : 'Never tested'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => handleTestWaAccount(acc)}
+                      disabled={testingWaId === acc.id}
+                      className="flex items-center gap-1 text-slate-700 hover:text-emerald-700 px-2 py-1 rounded-lg border border-slate-200 hover:border-emerald-200 hover:bg-emerald-50/50 transition-colors text-[11px] font-semibold"
+                    >
+                      {testingWaId === acc.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                      <span>{testingWaId === acc.id ? 'Testing...' : 'Test'}</span>
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEditWaAccount(acc)}
+                        className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors text-[11px] font-semibold"
+                        title="Update credentials & reconnect"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{isActive ? 'Update / Reconnect' : 'Reconnect'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDisconnectWaAccount(acc)}
+                        className="flex items-center gap-1 text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors text-[11px] font-medium"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Disconnect</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Section 5: Gmail Accounts (Email Integration) */}
+      <div className="space-y-4" data-testid="connected-gmail-section">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
+            <h3 className="font-bold text-slate-800 text-sm tracking-tight">
+              Gmail Accounts ({gmailAccounts.length})
+            </h3>
+            <HowToConnectButton onClick={() => setActiveGuideId('gmail_email')} label="Gmail Setup Guide" />
+          </div>
+          <div className="flex items-center gap-2">
+            {gmailOAuthConfigured ? (
+              <a
+                href={api.getGmailConnectHref()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition"
+              >
+                <Plus className="w-3 h-3" />
+                <span>{gmailAccounts.length > 0 ? 'Connect another Gmail account' : 'Connect Gmail'}</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConnectingPlatform('gmail')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition"
+              >
+                <Plus className="w-3 h-3" /> Configure Gmail in Settings
+              </button>
+            )}
           </div>
         </div>
+
+        {gmailAccounts.length === 0 ? (
+          <div className="bg-white border border-dashed border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center border border-rose-100 shrink-0">
+                <Mail className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="font-bold text-slate-900 text-sm">No Gmail accounts connected yet</h4>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {gmailOAuthConfigured
+                    ? 'Gmail API OAuth is configured in Settings. Authorize one or more Gmail mailboxes to sync and send.'
+                    : 'Configure Gmail API credentials in Settings → Gmail / Google Workspace first, then authorize your Gmail accounts.'}
+                </p>
+              </div>
+            </div>
+            {gmailOAuthConfigured ? (
+              <a
+                href={api.getGmailConnectHref()}
+                className="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-xs inline-flex items-center gap-1.5 shrink-0"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>Connect Gmail</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onNavigate('settings')}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl shrink-0"
+              >
+                Open Settings
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {gmailAccounts.map((acc) => {
+              const statusInfo = getAccountStatusInfo(acc.status);
+              const displayName = getAccountDisplayName(acc);
+              return (
+                <div
+                  key={acc.id}
+                  data-testid={`connected-gmail-card-${acc.id}`}
+                  className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col justify-between hover:border-slate-300 transition-all"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center border border-rose-100 shadow-2xs shrink-0">
+                          <Mail className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h4 className="font-bold text-slate-900 text-sm truncate">{displayName}</h4>
+                          <p className="text-xs text-slate-500 font-mono truncate">{acc.email_address}</p>
+                        </div>
+                      </div>
+                      <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${statusInfo.badgeClass}`}>
+                        {statusInfo.label}
+                      </span>
+                    </div>
+
+                    {acc.last_error && (
+                      <div className="mb-2.5 p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 break-words">
+                        {acc.last_error}
+                      </div>
+                    )}
+
+                    <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-500">Provider:</span>
+                        <span className="font-semibold text-slate-800">{getProviderDisplayName(acc.provider)}</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-500">Email Address:</span>
+                        <span className="font-mono text-slate-700 truncate max-w-[165px]">{acc.email_address}</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-500">Daily Quota:</span>
+                        <span className="font-semibold text-slate-800">{acc.sent_today || 0} / {acc.daily_limit || 500}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => handleTestGmailAccount(acc)}
+                      disabled={testingAccountId === acc.id}
+                      className="flex items-center gap-1 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50"
+                      title="Test Gmail connection"
+                    >
+                      {testingAccountId === acc.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                      <span className="text-[11px] font-semibold">Test</span>
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={api.getGmailConnectHref({ reconnectEmail: acc.email_address, accountId: acc.id })}
+                        className="flex items-center gap-1 text-slate-700 hover:text-indigo-700 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
+                        title="Reconnect Gmail OAuth"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span className="text-[11px] font-semibold">Reconnect</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleDisconnectGmailAccount(acc)}
+                        className="flex items-center gap-1 text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors"
+                        title="Disconnect Gmail account"
+                        aria-label={`Disconnect ${acc.email_address}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span className="text-[11px] font-semibold">Disconnect</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* UNIVERSAL EDIT ACCOUNT MODAL (FOR ALL CONNECTED ACCOUNTS) */}
@@ -1166,8 +1514,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         </div>
       )}
 
-      {/* WHATSAPP SETTINGS MODAL */}
-      {editWaModalOpen && (
+      {/* WHATSAPP CREDENTIALS & RECONNECT MODAL */}
+      {editingWaAccount && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -1175,53 +1523,87 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
                   <MessageCircle className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-slate-800 text-base">WhatsApp Configuration</h3>
+                <h3 className="font-bold text-slate-800 text-base">Update &amp; Reconnect WhatsApp Business</h3>
               </div>
-              <button onClick={() => setEditWaModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
+              <button onClick={() => setEditingWaAccount(null)} className="text-slate-400 hover:text-slate-600 p-1">
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveWhatsAppSettings} className="space-y-3 text-xs">
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">Human Help Name</label>
-                <input
-                  type="text"
-                  value={waSettings?.WHATSAPP_HUMAN_HELP_NAME || ''}
-                  onChange={(e) => setWaSettings({ ...waSettings, WHATSAPP_HUMAN_HELP_NAME: e.target.value })}
-                  placeholder="e.g. Sneha Harurkar"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl"
-                />
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">Human Help Phone</label>
-                <input
-                  type="text"
-                  value={waSettings?.WHATSAPP_HUMAN_HELP_PHONE || ''}
-                  onChange={(e) => setWaSettings({ ...waSettings, WHATSAPP_HUMAN_HELP_PHONE: e.target.value })}
-                  placeholder="e.g. +91 9876543210"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl"
-                />
-              </div>
-
-              <div className="flex items-center justify-between pt-2">
+            <form onSubmit={handleSaveWaReconnect} className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <span className="font-semibold text-slate-800">Auto-Reply Enabled</span>
-                  <p className="text-[10px] text-slate-400">Respond to incoming inquiries via AI rules</p>
+                  <label className="block font-semibold text-slate-700 mb-1">Business Name</label>
+                  <input
+                    type="text"
+                    value={waCredForm.business_name}
+                    onChange={(e) => setWaCredForm({ ...waCredForm, business_name: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl"
+                  />
                 </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Phone Number</label>
+                  <input
+                    type="text"
+                    value={waCredForm.phone_number}
+                    onChange={(e) => setWaCredForm({ ...waCredForm, phone_number: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">WABA ID</label>
+                  <input
+                    type="text"
+                    value={waCredForm.waba_id}
+                    onChange={(e) => setWaCredForm({ ...waCredForm, waba_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Phone Number ID</label>
+                  <input
+                    type="text"
+                    value={waCredForm.phone_number_id}
+                    onChange={(e) => setWaCredForm({ ...waCredForm, phone_number_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Meta App ID</label>
+                  <input
+                    type="text"
+                    value={waCredForm.meta_app_id}
+                    onChange={(e) => setWaCredForm({ ...waCredForm, meta_app_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Meta App Secret</label>
+                  <input
+                    type="password"
+                    value={waCredForm.app_secret}
+                    onChange={(e) => setWaCredForm({ ...waCredForm, app_secret: e.target.value })}
+                    placeholder={editingWaAccount.maskedAppSecret || 'Leave blank to keep stored secret'}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Permanent Access Token</label>
                 <input
-                  type="checkbox"
-                  checked={waSettings?.WHATSAPP_AUTO_REPLY_ENABLED === '1'}
-                  onChange={(e) => setWaSettings({ ...waSettings, WHATSAPP_AUTO_REPLY_ENABLED: e.target.checked ? '1' : '0' })}
-                  className="w-4 h-4 text-emerald-600 rounded"
+                  type="password"
+                  value={waCredForm.access_token}
+                  onChange={(e) => setWaCredForm({ ...waCredForm, access_token: e.target.value })}
+                  placeholder={editingWaAccount.maskedAccessToken || 'Leave blank to keep stored token'}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
                 />
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setEditWaModalOpen(false)}
+                  onClick={() => setEditingWaAccount(null)}
                   className="px-4 py-2 font-semibold text-slate-600 border border-slate-200 rounded-xl"
                 >
                   Cancel
@@ -1231,7 +1613,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   disabled={savingWa}
                   className="px-4 py-2 font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl"
                 >
-                  {savingWa ? 'Saving...' : 'Save Settings'}
+                  {savingWa ? 'Reconnecting...' : 'Save & Reconnect'}
                 </button>
               </div>
             </form>
@@ -1585,6 +1967,77 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 <span>Authorize & Connect</span>
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 4: CONNECT GMAIL */}
+      {connectingPlatform === 'gmail' && (
+        <div className="fixed inset-0 z-50 bg-slate-900/30 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl flex items-center justify-center text-white font-bold text-xs bg-rose-600">
+                  <Mail className="w-4 h-4" />
+                </div>
+                <h3 className="font-bold text-slate-800 text-base">Connect Gmail Account</h3>
+                <HowToConnectButton onClick={() => setActiveGuideId('gmail_email')} />
+              </div>
+              <button
+                onClick={() => setConnectingPlatform(null)}
+                className="text-slate-400 hover:text-slate-600 text-sm font-semibold p-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs text-slate-600 leading-relaxed">
+              <p>
+                Connect one or more Gmail / Google Workspace mailboxes using the Gmail API OAuth configuration saved in Settings.
+              </p>
+
+              <div className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                gmailOAuthConfigured
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                  : 'bg-amber-50/70 border-amber-200 text-amber-900'
+              }`}>
+                <div className="font-semibold flex items-center gap-1.5">
+                  {gmailOAuthConfigured ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                  )}
+                  <span>{gmailOAuthConfigured ? 'Gmail API OAuth Ready' : 'Gmail API Credentials Needed in Settings'}</span>
+                </div>
+                <p className="text-[11px]">
+                  {gmailOAuthConfigured
+                    ? 'Click Authorize & Connect below to add a Gmail mailbox to both Connected Accounts and Email Automation.'
+                    : 'Configure your dedicated Gmail OAuth Client ID and Secret under Settings → Gmail / Google Workspace first.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setConnectingPlatform(null);
+                  onNavigate('settings');
+                }}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 border border-slate-200 rounded-xl"
+              >
+                {gmailOAuthConfigured ? 'Manage in Settings' : 'Configure in Settings'}
+              </button>
+              {gmailOAuthConfigured && (
+                <a
+                  href={api.getGmailConnectHref()}
+                  className="px-5 py-2 text-xs font-semibold text-white rounded-xl shadow-xs flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700"
+                >
+                  <span>Authorize & Connect Gmail</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
             </div>
           </div>
         </div>

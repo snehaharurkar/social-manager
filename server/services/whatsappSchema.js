@@ -101,7 +101,7 @@ async function ensureWhatsAppSchema(workspaceId = null) {
 
       if (legacyPhoneId || legacyToken || legacyKb) {
         const acctId = `wa_${wsId.slice(0, 8)}`;
-        const connType = legacyPhoneId && legacyToken ? 'cloud_api' : 'baileys_qr';
+        const connType = 'cloud_api';
         await execute(
           `INSERT INTO whatsapp_accounts (
             id, workspace_id, account_name, business_name, phone_number, connection_type,

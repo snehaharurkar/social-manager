@@ -1,0 +1,10 @@
+node_modules
+client/node_modules
+client/dist
+.git
+.env
+data
+uploads
+whatsapp_session
+whatsapp_sessions
+*.log

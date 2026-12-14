@@ -4,16 +4,12 @@ import {
   BarChart3,
   Calendar,
   Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Copy,
   Edit2,
   ExternalLink,
   KeyRound,
   Loader2,
-  Lock,
   Mail,
   Play,
   Plus,
@@ -502,6 +498,7 @@ export const EmailSettingsTab: React.FC<{
   onRefresh: () => void;
   onNotify: (type: 'ok' | 'err', msg: string) => void;
   onOpenGuide: (id: IntegrationGuideId) => void;
+  onOpenMainSettings?: () => void;
   initialAction?: string | null;
   onClearInitialAction?: () => void;
 }> = ({
@@ -509,6 +506,7 @@ export const EmailSettingsTab: React.FC<{
   onRefresh,
   onNotify,
   onOpenGuide,
+  onOpenMainSettings,
   initialAction,
   onClearInitialAction
 }) => {
@@ -516,18 +514,9 @@ export const EmailSettingsTab: React.FC<{
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [showSmtpModal, setShowSmtpModal] = useState(false);
 
-  // Gmail & Microsoft OAuth App Setup (Collapsed by default when already configured)
+  // Centralized Gmail OAuth config loaded read-only from Main Settings (/api/email/gmail/config)
   const [gmailConfig, setGmailConfig] = useState<GmailOAuthConfig | null>(null);
-  const [oauthAppSetupOpen, setOauthAppSetupOpen] = useState(false);
-  const [gmailClientId, setGmailClientId] = useState('');
-  const [gmailClientSecret, setGmailClientSecret] = useState('');
-  const [gmailCustomRedirect, setGmailCustomRedirect] = useState('');
-  const [showAdvancedRedirect, setShowAdvancedRedirect] = useState(false);
-  const [savingGmailCfg, setSavingGmailCfg] = useState(false);
-  const [testingGmailCfg, setTestingGmailCfg] = useState(false);
-  const [clearingGmailCfg, setClearingGmailCfg] = useState(false);
   const [copiedRedirect, setCopiedRedirect] = useState(false);
-  const [gmailCfgResult, setGmailCfgResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const [smtpForm, setSmtpForm] = useState({
     email_address: '',
@@ -566,12 +555,6 @@ export const EmailSettingsTab: React.FC<{
       ]);
       if (gmCfg) {
         setGmailConfig(gmCfg);
-        setGmailClientId(gmCfg.clientId || '');
-        setGmailCustomRedirect(gmCfg.customRedirectUri || '');
-        if (gmCfg.customRedirectUri) setShowAdvancedRedirect(true);
-        if (gmCfg.status !== 'configured' && accounts.length === 0) {
-          setOauthAppSetupOpen(true);
-        }
       }
       setSettings(settRes.settings || {});
     } catch {}
@@ -583,75 +566,24 @@ export const EmailSettingsTab: React.FC<{
 
   useEffect(() => {
     if (!initialAction) return;
-    if (initialAction === 'open-gmail-oauth' || initialAction === 'open-outlook-oauth') {
-      setOauthAppSetupOpen(true);
-    } else if (initialAction === 'open-smtp') {
+    if (initialAction === 'open-smtp') {
       setShowSmtpModal(true);
     }
     onClearInitialAction?.();
   }, [initialAction]);
 
+  const navigateToMainSettings = () => {
+    if (onOpenMainSettings) {
+      onOpenMainSettings();
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sm:navigate-tab', { detail: { tab: 'settings' } }));
+    }
+  };
+
   const gmailAccounts = accounts.filter(a => a.provider === 'gmail_oauth');
   const gmailConfigured = gmailConfig?.status === 'configured';
-
-  const handleSaveGmailConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingGmailCfg(true);
-    setGmailCfgResult(null);
-    try {
-      const cfg = await api.saveGmailOAuthConfig({
-        clientId: gmailClientId.trim(),
-        clientSecret: gmailClientSecret.trim() || undefined,
-        customRedirectUri: gmailCustomRedirect.trim()
-      });
-      setGmailConfig(cfg);
-      setGmailClientSecret('');
-      const okMsg = 'Gmail OAuth configuration saved securely on the server.';
-      setGmailCfgResult({ ok: true, msg: okMsg });
-      onNotify('ok', okMsg);
-    } catch (err: any) {
-      setGmailCfgResult({ ok: false, msg: err.message });
-      onNotify('err', err.message);
-    } finally {
-      setSavingGmailCfg(false);
-    }
-  };
-
-  const handleTestGmailConfig = async () => {
-    setTestingGmailCfg(true);
-    setGmailCfgResult(null);
-    try {
-      const res = await api.testGmailOAuthConfig();
-      setGmailCfgResult({ ok: true, msg: res.message });
-      onNotify('ok', res.message);
-    } catch (err: any) {
-      setGmailCfgResult({ ok: false, msg: err.message });
-      onNotify('err', err.message);
-    } finally {
-      setTestingGmailCfg(false);
-    }
-  };
-
-  const requestClearGmailConfig = () => {
-    setConfirmState({
-      title: 'Remove Gmail OAuth app credentials?',
-      description: 'Existing connected Gmail accounts will need new OAuth credentials before they can sync or send again.',
-      confirmLabel: 'Clear Credentials',
-      onConfirm: async () => {
-        setClearingGmailCfg(true);
-        try {
-          const cfg = await api.clearGmailOAuthConfig();
-          setGmailConfig(cfg);
-          setGmailClientId('');
-          setGmailClientSecret('');
-          setGmailCustomRedirect('');
-          onNotify('ok', 'Gmail OAuth credentials cleared.');
-        } finally {
-          setClearingGmailCfg(false);
-        }
-      }
-    });
-  };
 
   const handleCopyRedirectUri = async () => {
     const uri = gmailConfig?.redirectUri;
@@ -751,13 +683,10 @@ export const EmailSettingsTab: React.FC<{
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  setOauthAppSetupOpen(true);
-                  onNotify('err', 'Complete the Google OAuth setup below first, then click Connect Gmail.');
-                }}
-                className="w-full py-2 px-3 rounded-xl bg-rose-100 text-rose-800 border border-rose-200 font-bold flex items-center justify-center gap-1.5"
+                onClick={navigateToMainSettings}
+                className="w-full py-2 px-3 rounded-xl bg-rose-100 hover:bg-rose-200/80 text-rose-800 border border-rose-200 font-bold flex items-center justify-center gap-1.5 transition"
               >
-                <KeyRound className="w-3.5 h-3.5" /> Set up Google OAuth Below
+                <KeyRound className="w-3.5 h-3.5" /> Configure Gmail in Settings
               </button>
             )}
           </div>
@@ -991,145 +920,67 @@ export const EmailSettingsTab: React.FC<{
         </div>
       </div>
 
-      {/* SECTION 2: PROGRESSIVE DISCLOSURE OAUTH APP SETUP (No secrets ever displayed) */}
-      <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setOauthAppSetupOpen(v => !v)}
-          className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition"
-        >
+      {/* SECTION 2: CENTRALIZED GMAIL OAUTH STATUS (CONFIGURED IN MAIN SETTINGS) */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 flex-wrap">
             <KeyRound className="w-4 h-4 text-rose-600" />
-            <span className="text-sm font-bold text-slate-900">Google &amp; Microsoft OAuth App Setup (Admin)</span>
+            <span className="text-sm font-bold text-slate-900">Centralized Gmail API OAuth Configuration</span>
             <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
               gmailConfig?.status === 'configured'
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                 : 'bg-amber-50 text-amber-800 border-amber-200'
             }`}>
-              {gmailConfig?.status === 'configured' ? 'Gmail Ready' : 'Gmail Not Configured'}
+              {gmailConfig?.status === 'configured' ? 'Gmail Ready' : 'Configure in Settings'}
             </span>
           </div>
-          {oauthAppSetupOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
-        </button>
+          <button
+            type="button"
+            onClick={navigateToMainSettings}
+            className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold flex items-center gap-1.5 shrink-0"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>{gmailConfigured ? 'Manage in Main Settings' : 'Configure in Main Settings'}</span>
+          </button>
+        </div>
 
-        {oauthAppSetupOpen && (
-          <form onSubmit={handleSaveGmailConfig} className="px-5 pb-5 pt-2 border-t border-slate-100 space-y-4">
-            <p className="text-slate-500">
-              Follow the Setup Guide to create your Google OAuth 2.0 Web App credentials once. Client secrets and tokens are encrypted on the server and never shown back in the interface.
-            </p>
+        <p className="text-slate-500">
+          Gmail API OAuth Client ID and Client Secret are configured once in{' '}
+          <strong className="text-slate-700">Settings → Integrations → Gmail / Google Workspace</strong>{' '}
+          and shared across Email Automation and Connected Accounts. You can connect multiple Gmail mailboxes above using that centralized configuration.
+        </p>
 
-            {/* Step 1: Copy Redirect URI */}
-            <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-xl space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-indigo-950">Step 1: Add this Redirect URI in Google Cloud Console</span>
-                <button
-                  type="button"
-                  onClick={() => setShowAdvancedRedirect(v => !v)}
-                  className="text-[11px] font-semibold text-indigo-700 hover:underline"
-                >
-                  {showAdvancedRedirect ? 'Hide Custom Override' : 'Custom Proxy Override'}
-                </button>
-              </div>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 px-3 py-2 rounded-lg bg-white border border-indigo-200 font-mono text-[11px] text-slate-800 break-all">
-                  {gmailConfig?.redirectUri || 'Resolving callback URI...'}
+        {gmailConfig && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
+              <span className="text-[10px] font-bold uppercase tracking-wide text-slate-500 block">
+                Active Gmail Client ID
+              </span>
+              <code className="block font-mono text-[11px] text-slate-800 break-all">
+                {gmailConfig.clientId || 'Not configured yet — set in Main Settings'}
+              </code>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl flex items-center justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wide text-slate-500 block">
+                  Gmail OAuth Redirect URI
+                </span>
+                <code className="block font-mono text-[11px] text-slate-800 break-all">
+                  {gmailConfig.redirectUri || 'Resolving callback URI...'}
                 </code>
+              </div>
+              {gmailConfig.redirectUri && (
                 <button
                   type="button"
                   onClick={handleCopyRedirectUri}
-                  className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold flex items-center gap-1.5 shrink-0"
+                  className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-semibold flex items-center gap-1 shrink-0"
                 >
-                  {copiedRedirect ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedRedirect ? 'Copied!' : 'Copy URI'}</span>
+                  {copiedRedirect ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-400" />}
+                  <span>{copiedRedirect ? 'Copied!' : 'Copy'}</span>
                 </button>
-              </div>
-              {showAdvancedRedirect && (
-                <div className="pt-2">
-                  <label className="block font-semibold text-indigo-950 mb-1">Optional Custom Redirect URI Override</label>
-                  <input
-                    type="url"
-                    value={gmailCustomRedirect}
-                    onChange={e => setGmailCustomRedirect(e.target.value)}
-                    placeholder="https://your-production-domain.com/api/auth/gmail/callback"
-                    className="w-full px-3 py-2 rounded-lg border border-indigo-200 bg-white font-mono text-[11px]"
-                  />
-                </div>
               )}
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label className="font-semibold text-slate-700 block mb-1">Google OAuth Client ID</label>
-                <input
-                  type="text"
-                  value={gmailClientId}
-                  onChange={e => setGmailClientId(e.target.value)}
-                  placeholder="xxxxxxxxxxxx-xxxxxxxxxxxxxxxx.apps.googleusercontent.com"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono text-[11px] outline-none focus:border-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="font-semibold text-slate-700 block mb-1 flex items-center gap-1.5">
-                  <Lock className="w-3 h-3 text-slate-500" />
-                  <span>
-                    Google OAuth Client Secret{' '}
-                    {gmailConfig?.hasClientSecret ? '(Saved securely on server — leave blank to keep)' : ''}
-                  </span>
-                </label>
-                <input
-                  type="password"
-                  value={gmailClientSecret}
-                  onChange={e => setGmailClientSecret(e.target.value)}
-                  placeholder={gmailConfig?.hasClientSecret ? 'Enter new secret only to replace' : 'Paste Google Client Secret'}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono text-[11px] outline-none focus:border-indigo-500"
-                />
-              </div>
-            </div>
-
-            {gmailCfgResult && (
-              <div className={`p-3 rounded-xl border flex items-center gap-2 ${
-                gmailCfgResult.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'
-              }`}>
-                {gmailCfgResult.ok ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" /> : <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />}
-                <span>{gmailCfgResult.msg}</span>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-[11px] text-slate-400">
-                {gmailConfig?.updatedAt ? `Last updated: ${new Date(gmailConfig.updatedAt).toLocaleString()}` : 'Encrypted with AES-256-GCM server-side.'}
-              </span>
-              <div className="flex flex-wrap items-center gap-2">
-                {(gmailConfig?.clientId || gmailConfig?.hasClientSecret) && (
-                  <button
-                    type="button"
-                    onClick={requestClearGmailConfig}
-                    disabled={clearingGmailCfg}
-                    className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold"
-                  >
-                    {clearingGmailCfg ? 'Clearing...' : 'Clear Credentials'}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleTestGmailConfig}
-                  disabled={testingGmailCfg || !gmailConfigured}
-                  className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  {testingGmailCfg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />}
-                  Test OAuth Setup
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingGmailCfg}
-                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  {savingGmailCfg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                  Save Google OAuth
-                </button>
-              </div>
-            </div>
-          </form>
+          </div>
         )}
       </div>
 

@@ -18,7 +18,7 @@ async function handleEmailCampaignJob(job) {
 async function handleEmailAutomationJob(job) {
   const { type, runId, eventType, payload, workspaceId } = job.data || {};
   if (type === 'run' && runId) {
-    return await executeAutomationRun(runId);
+    return await executeAutomationRun(runId, workspaceId || null);
   }
   if (type === 'event' && eventType) {
     return await triggerEmailEvent(eventType, payload || {}, workspaceId || null);

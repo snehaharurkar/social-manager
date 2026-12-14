@@ -35,8 +35,8 @@ export const UnifiedInboxView: React.FC<UnifiedInboxViewProps> = ({
   }, [initialChannel]);
 
   useEffect(() => {
-    api.getWhatsAppWebStatus()
-      .then((res) => setWaConnected(res?.status === 'connected' || res?.status === 'ready'))
+    api.getWhatsAppAccounts()
+      .then((res) => setWaConnected((res?.accounts || []).some((a) => a.status === 'active')))
       .catch(() => setWaConnected(null));
   }, []);
 

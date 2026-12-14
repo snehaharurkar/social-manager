@@ -286,7 +286,7 @@ router.get('/leads', async (req, res) => {
         l.*,
         c.title as campaign_title
       FROM calling_leads l
-      LEFT JOIN calling_campaigns c ON l.campaign_id = c.id
+      LEFT JOIN calling_campaigns c ON l.campaign_id = c.id AND c.workspace_id = l.workspace_id
       WHERE l.workspace_id = $1
     `;
 
@@ -745,7 +745,7 @@ router.get('/follow-ups', async (req, res) => {
         c.id as campaign_id,
         c.title as campaign_title
       FROM calling_leads l
-      LEFT JOIN calling_campaigns c ON l.campaign_id = c.id
+      LEFT JOIN calling_campaigns c ON l.campaign_id = c.id AND c.workspace_id = l.workspace_id
       WHERE l.workspace_id = $1
         AND l.follow_up_date IS NOT NULL
         AND l.do_not_contact = 0

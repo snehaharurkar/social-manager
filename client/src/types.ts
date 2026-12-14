@@ -203,22 +203,31 @@ export interface DashboardStats {
 
 export interface WhatsAppAccount {
   id: string;
+  workspace_id?: string;
   account_name: string;
   business_name: string;
   phone_number: string;
-  connection_type: 'cloud_api' | 'baileys_qr';
+  connection_type: 'cloud_api';
+  meta_app_id?: string;
+  embedded_signup_config_id?: string;
   phone_number_id: string;
   waba_id: string;
   verify_token: string;
   hasAccessToken: boolean;
   hasAppSecret: boolean;
+  maskedAccessToken?: string;
+  maskedAppSecret?: string;
+  token_status?: 'valid' | 'invalid' | 'expired' | 'missing' | 'unverified' | 'error' | 'unknown';
+  permissions?: string[];
+  required_permissions?: string[];
+  webhook_subscribed?: boolean;
+  connection_health?: Record<string, any>;
   profile_picture_url?: string | null;
   businessProfile?: Record<string, any>;
   status: string;
-  liveWebStatus?: string | null;
-  liveQr?: string | null;
   last_error?: string | null;
   last_tested_at?: string | null;
+  last_connected_at?: string | null;
   last_webhook_at?: string | null;
   webhook_status?: string;
   is_default: boolean;

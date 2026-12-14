@@ -12,10 +12,14 @@ import {
   Tag,
   Server,
   RefreshCw,
-  AlertCircle
+  AlertCircle,
+  Mail,
+  Save,
+  Loader2,
+  MessageCircle
 } from 'lucide-react';
 import { api, checkBackendHealth, getApiBase } from '../api';
-import type { BrandKnowledgeItem, BrandVoiceSettings } from '../types';
+import type { BrandKnowledgeItem, BrandVoiceSettings, GmailOAuthConfig, WhatsAppAccount } from '../types';
 import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
 import type { IntegrationGuideId } from '../data/integrationGuides';
 
@@ -26,7 +30,44 @@ export const SettingsView: React.FC = () => {
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
-  const [dynamicUrls, setDynamicUrls] = useState<{ youtubeRedirectUri: string; instagramRedirectUri: string } | null>(null);
+  const [dynamicUrls, setDynamicUrls] = useState<{
+    youtubeRedirectUri: string;
+    instagramRedirectUri: string;
+    gmailRedirectUri?: string;
+    whatsappWebhookUrl?: string;
+  } | null>(null);
+
+  // Dedicated Gmail API OAuth State (kept completely separate from YouTube GOOGLE_CLIENT_*)
+  const [gmailConfig, setGmailConfig] = useState<GmailOAuthConfig | null>(null);
+  const [gmailClientId, setGmailClientId] = useState('');
+  const [gmailClientSecret, setGmailClientSecret] = useState('');
+  const [savingGmailCfg, setSavingGmailCfg] = useState(false);
+  const [testingGmailCfg, setTestingGmailCfg] = useState(false);
+  const [clearingGmailCfg, setClearingGmailCfg] = useState(false);
+  const [gmailCfgResult, setGmailCfgResult] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  // Dedicated WhatsApp Business (Meta Cloud API) State
+  const [waAccounts, setWaAccounts] = useState<WhatsAppAccount[]>([]);
+  const [selectedWaAccountId, setSelectedWaAccountId] = useState<string>('new');
+  const [waForm, setWaForm] = useState({
+    account_name: '',
+    business_name: '',
+    phone_number: '',
+    meta_app_id: '',
+    app_secret: '',
+    waba_id: '',
+    phone_number_id: '',
+    access_token: '',
+    verify_token: 'social_manager_wa_token',
+    embedded_signup_config_id: '',
+    is_default: true
+  });
+  const [savingWaCfg, setSavingWaCfg] = useState(false);
+  const [testingWaCfg, setTestingWaCfg] = useState(false);
+  const [verifyingWaWebhook, setVerifyingWaWebhook] = useState(false);
+  const [reconnectingWaCfg, setReconnectingWaCfg] = useState(false);
+  const [disconnectingWaCfg, setDisconnectingWaCfg] = useState(false);
+  const [waCfgResult, setWaCfgResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
   // Settings State (API Keys)
   const [settings, setSettings] = useState<Record<string, string>>({
@@ -70,20 +111,72 @@ export const SettingsView: React.FC = () => {
   });
   const [savingKnowledge, setSavingKnowledge] = useState(false);
 
+  const syncWaFormFromAccount = (acct: WhatsAppAccount | null) => {
+    if (!acct) {
+      setWaForm({
+        account_name: '',
+        business_name: '',
+        phone_number: '',
+        meta_app_id: '',
+        app_secret: '',
+        waba_id: '',
+        phone_number_id: '',
+        access_token: '',
+        verify_token: 'social_manager_wa_token',
+        embedded_signup_config_id: '',
+        is_default: waAccounts.length === 0
+      });
+      return;
+    }
+    setWaForm({
+      account_name: acct.account_name || '',
+      business_name: acct.business_name || '',
+      phone_number: acct.phone_number || '',
+      meta_app_id: acct.meta_app_id || '',
+      app_secret: '',
+      waba_id: acct.waba_id || '',
+      phone_number_id: acct.phone_number_id || '',
+      access_token: '',
+      verify_token: acct.verify_token || 'social_manager_wa_token',
+      embedded_signup_config_id: acct.embedded_signup_config_id || '',
+      is_default: Boolean(acct.is_default)
+    });
+  };
+
   const loadAllSettings = async () => {
     try {
       setLoading(true);
-      const [settingsData, knowledgeRes, urlsRes] = await Promise.all([
+      const [settingsData, knowledgeRes, urlsRes, gmailCfgRes, waRes] = await Promise.all([
         api.getSettings().catch(() => ({})),
         api.getBrandKnowledge().catch(() => ({ items: [], brandVoice: null })),
-        api.getIntegrationUrls().catch(() => null)
+        api.getIntegrationUrls().catch(() => null),
+        api.getGmailOAuthConfig().catch(() => null),
+        api.getWhatsAppAccounts().catch(() => ({ accounts: [] }))
       ]);
 
       setSettings(prev => ({ ...prev, ...settingsData }));
+      if (gmailCfgRes) {
+        setGmailConfig(gmailCfgRes);
+        setGmailClientId(gmailCfgRes.clientId || '');
+      }
+      const fetchedWa = Array.isArray(waRes?.accounts) ? waRes.accounts : [];
+      setWaAccounts(fetchedWa);
+      if (fetchedWa.length > 0) {
+        const target = fetchedWa.find((a: WhatsAppAccount) => a.id === selectedWaAccountId)
+          || fetchedWa.find((a: WhatsAppAccount) => a.is_default)
+          || fetchedWa[0];
+        setSelectedWaAccountId(target.id);
+        syncWaFormFromAccount(target);
+      } else {
+        setSelectedWaAccountId('new');
+        syncWaFormFromAccount(null);
+      }
       if (urlsRes?.youtubeRedirectUri) {
         setDynamicUrls({
           youtubeRedirectUri: urlsRes.youtubeRedirectUri,
-          instagramRedirectUri: urlsRes.instagramRedirectUri
+          instagramRedirectUri: urlsRes.instagramRedirectUri,
+          gmailRedirectUri: urlsRes.gmailRedirectUri,
+          whatsappWebhookUrl: urlsRes.whatsappWebhookUrl
         });
       }
       if (knowledgeRes?.brandVoice) {
@@ -119,6 +212,185 @@ export const SettingsView: React.FC = () => {
       alert(`Error saving settings: ${err.message}`);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveGmailConfig = async () => {
+    setSavingGmailCfg(true);
+    setGmailCfgResult(null);
+    try {
+      const cfg = await api.saveGmailOAuthConfig({
+        clientId: gmailClientId.trim(),
+        clientSecret: gmailClientSecret.trim() || undefined
+      });
+      setGmailConfig(cfg);
+      setGmailClientId(cfg?.clientId || '');
+      setGmailClientSecret('');
+      setGmailCfgResult({
+        ok: true,
+        msg: 'Gmail OAuth configuration saved securely on the server.'
+      });
+    } catch (err: any) {
+      setGmailCfgResult({ ok: false, msg: err.message || 'Failed to save Gmail configuration.' });
+    } finally {
+      setSavingGmailCfg(false);
+    }
+  };
+
+  const handleTestGmailConfig = async () => {
+    setTestingGmailCfg(true);
+    setGmailCfgResult(null);
+    try {
+      const res = await api.testGmailOAuthConfig();
+      setGmailCfgResult({ ok: true, msg: res.message || 'Gmail OAuth configuration verified.' });
+    } catch (err: any) {
+      setGmailCfgResult({ ok: false, msg: err.message || 'Gmail OAuth configuration test failed.' });
+    } finally {
+      setTestingGmailCfg(false);
+    }
+  };
+
+  const handleClearGmailConfig = async () => {
+    if (!confirm('Clear Gmail OAuth Client ID and Secret? Existing connected Gmail mailboxes will need new credentials before syncing again. YouTube credentials will not be affected.')) {
+      return;
+    }
+    setClearingGmailCfg(true);
+    setGmailCfgResult(null);
+    try {
+      const cfg = await api.clearGmailOAuthConfig();
+      setGmailConfig(cfg);
+      setGmailClientId('');
+      setGmailClientSecret('');
+      setGmailCfgResult({ ok: true, msg: 'Gmail OAuth credentials cleared.' });
+    } catch (err: any) {
+      setGmailCfgResult({ ok: false, msg: err.message || 'Failed to clear Gmail configuration.' });
+    } finally {
+      setClearingGmailCfg(false);
+    }
+  };
+
+  const activeWaAccount = waAccounts.find((a) => a.id === selectedWaAccountId) || null;
+
+  const reloadWhatsAppAccounts = async (preferId?: string) => {
+    const res = await api.getWhatsAppAccounts().catch(() => ({ accounts: [] }));
+    const list = Array.isArray(res?.accounts) ? res.accounts : [];
+    setWaAccounts(list);
+    if (preferId) {
+      const matched = list.find((a: WhatsAppAccount) => a.id === preferId) || null;
+      if (matched) {
+        setSelectedWaAccountId(matched.id);
+        syncWaFormFromAccount(matched);
+        return;
+      }
+    }
+    if (list.length > 0) {
+      const first = list.find((a: WhatsAppAccount) => a.is_default) || list[0];
+      setSelectedWaAccountId(first.id);
+      syncWaFormFromAccount(first);
+    } else {
+      setSelectedWaAccountId('new');
+      syncWaFormFromAccount(null);
+    }
+  };
+
+  const handleSaveWhatsAppConfig = async () => {
+    setSavingWaCfg(true);
+    setWaCfgResult(null);
+    try {
+      const payload: Record<string, any> = {
+        ...waForm,
+        connection_type: 'cloud_api',
+        ...(activeWaAccount ? { id: activeWaAccount.id } : {})
+      };
+      if (!payload.access_token?.trim()) delete payload.access_token;
+      if (!payload.app_secret?.trim()) delete payload.app_secret;
+      const saved = await api.saveWhatsAppAccount(payload);
+      await reloadWhatsAppAccounts(saved?.id);
+      setWaCfgResult({
+        ok: true,
+        msg: `Saved WhatsApp Business configuration for "${saved?.account_name || 'Account'}". Run Test Credentials to verify live Meta connectivity.`
+      });
+    } catch (err: any) {
+      setWaCfgResult({ ok: false, msg: err.message || 'Failed to save WhatsApp Business configuration.' });
+    } finally {
+      setSavingWaCfg(false);
+    }
+  };
+
+  const handleTestWhatsAppConfig = async () => {
+    if (!activeWaAccount) return;
+    setTestingWaCfg(true);
+    setWaCfgResult(null);
+    try {
+      const res = await api.testWhatsAppAccount(activeWaAccount.id);
+      await reloadWhatsAppAccounts(activeWaAccount.id);
+      setWaCfgResult({
+        ok: true,
+        msg: `Meta Cloud API verified for ${res.details?.verified_name || res.account?.business_name || res.account?.phone_number_id}!`
+      });
+    } catch (err: any) {
+      await reloadWhatsAppAccounts(activeWaAccount.id);
+      setWaCfgResult({ ok: false, msg: err.message || 'WhatsApp Cloud API credential check failed.' });
+    } finally {
+      setTestingWaCfg(false);
+    }
+  };
+
+  const handleVerifyWhatsAppWebhook = async () => {
+    if (!activeWaAccount) return;
+    setVerifyingWaWebhook(true);
+    setWaCfgResult(null);
+    try {
+      const res = await api.verifyWhatsAppWebhook(activeWaAccount.id, { subscribeOnMeta: false });
+      await reloadWhatsAppAccounts(activeWaAccount.id);
+      setWaCfgResult({ ok: true, msg: res.message || 'WhatsApp webhook verification ready.' });
+    } catch (err: any) {
+      setWaCfgResult({ ok: false, msg: err.message || 'Webhook verification failed.' });
+    } finally {
+      setVerifyingWaWebhook(false);
+    }
+  };
+
+  const handleReconnectWhatsAppConfig = async () => {
+    if (!activeWaAccount) return;
+    setReconnectingWaCfg(true);
+    setWaCfgResult(null);
+    try {
+      const payload: Record<string, any> = {
+        ...waForm,
+        connection_type: 'cloud_api'
+      };
+      if (!payload.access_token?.trim()) delete payload.access_token;
+      if (!payload.app_secret?.trim()) delete payload.app_secret;
+      const res = await api.reconnectWhatsAppAccount(activeWaAccount.id, payload);
+      await reloadWhatsAppAccounts(activeWaAccount.id);
+      setWaCfgResult({
+        ok: true,
+        msg: `Reconnected WhatsApp Business number ${res.account?.phone_number || res.account?.phone_number_id}.`
+      });
+    } catch (err: any) {
+      await reloadWhatsAppAccounts(activeWaAccount.id);
+      setWaCfgResult({ ok: false, msg: err.message || 'Reconnect failed.' });
+    } finally {
+      setReconnectingWaCfg(false);
+    }
+  };
+
+  const handleDisconnectWhatsAppConfig = async () => {
+    if (!activeWaAccount) return;
+    if (!confirm(`Disconnect WhatsApp Business account "${activeWaAccount.account_name}"? YouTube, Gmail, and Telegram integrations will not be affected.`)) {
+      return;
+    }
+    setDisconnectingWaCfg(true);
+    setWaCfgResult(null);
+    try {
+      await api.deleteWhatsAppAccount(activeWaAccount.id);
+      await reloadWhatsAppAccounts();
+      setWaCfgResult({ ok: true, msg: `Disconnected "${activeWaAccount.account_name}".` });
+    } catch (err: any) {
+      setWaCfgResult({ ok: false, msg: err.message || 'Failed to disconnect WhatsApp account.' });
+    } finally {
+      setDisconnectingWaCfg(false);
     }
   };
 
@@ -219,7 +491,10 @@ export const SettingsView: React.FC = () => {
     ? apiBase.replace(/\/api\/?$/, '')
     : window.location.origin;
   const ytRedirectUri = dynamicUrls?.youtubeRedirectUri || `${fallbackOrigin}/api/auth/youtube/callback`;
+  const gmailRedirectUri = gmailConfig?.redirectUri || dynamicUrls?.gmailRedirectUri || `${fallbackOrigin}/api/auth/gmail/callback`;
   const igRedirectUri = dynamicUrls?.instagramRedirectUri || `${fallbackOrigin}/api/auth/instagram/callback`;
+  const whatsappWebhookUrl = dynamicUrls?.whatsappWebhookUrl || `${fallbackOrigin}/api/whatsapp/webhook`;
+  const gmailConfigured = gmailConfig?.status === 'configured';
 
   const filteredKnowledge = knowledgeCategory === 'all' 
     ? knowledgeItems 
@@ -362,7 +637,7 @@ export const SettingsView: React.FC = () => {
                     <h3 className="font-semibold text-slate-900 text-sm">Google Cloud & YouTube Data API</h3>
                     <HowToConnectButton onClick={() => setActiveGuideId('youtube')} />
                   </div>
-                  <p className="text-[11px] text-slate-400">Enables connecting YouTube channels, polling comments, and replying.</p>
+                  <p className="text-[11px] text-slate-400">Enables connecting YouTube channels, polling comments, and replying. Uses YouTube-specific OAuth credentials (separate from Gmail API).</p>
                 </div>
               </div>
               <a
@@ -377,7 +652,7 @@ export const SettingsView: React.FC = () => {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Google Client ID</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">YouTube OAuth Client ID</label>
                 <input
                   type="text"
                   value={settings.GOOGLE_CLIENT_ID || ''}
@@ -387,7 +662,7 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Google Client Secret</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">YouTube OAuth Client Secret</label>
                 <input
                   type="password"
                   value={settings.GOOGLE_CLIENT_SECRET || ''}
@@ -411,6 +686,179 @@ export const SettingsView: React.FC = () => {
                 <Copy className="w-3 h-3 text-slate-400" />
                 {copiedKey === 'yt_uri' ? 'Copied!' : 'Copy URI'}
               </button>
+            </div>
+          </div>
+
+          {/* Section 1B: Gmail / Google Workspace (Gmail API) */}
+          <div
+            data-testid="settings-gmail-card"
+            className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center font-bold text-xs">
+                  <Mail className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h3 className="font-semibold text-slate-900 text-sm">Gmail / Google Workspace</h3>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                        gmailConfig?.status === 'configured'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : gmailConfig?.status === 'partial'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {gmailConfig?.status === 'configured'
+                        ? 'Configured'
+                        : gmailConfig?.status === 'partial'
+                        ? 'Partial Setup'
+                        : 'Not Configured'}
+                    </span>
+                    <HowToConnectButton label="Setup Guide & Video" onClick={() => setActiveGuideId('gmail_email')} />
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Dedicated Gmail API OAuth 2.0 credentials for Email Automation &amp; Connected Accounts (separate from YouTube).
+                  </p>
+                </div>
+              </div>
+              <a
+                href="https://console.cloud.google.com/apis/library/gmail.googleapis.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 flex items-center gap-1"
+              >
+                Enable Gmail API <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="settings-gmail-client-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Google OAuth Client ID (Gmail API)
+                </label>
+                <input
+                  id="settings-gmail-client-id"
+                  type="text"
+                  value={gmailClientId}
+                  onChange={(e) => setGmailClientId(e.target.value)}
+                  placeholder="123456789-xxxx.apps.googleusercontent.com"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-gmail-client-secret" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Google OAuth Client Secret (Gmail API)
+                </label>
+                <input
+                  id="settings-gmail-client-secret"
+                  type="password"
+                  value={gmailClientSecret}
+                  onChange={(e) => setGmailClientSecret(e.target.value)}
+                  placeholder={
+                    gmailConfig?.hasClientSecret
+                      ? 'Saved securely on server — leave blank to keep'
+                      : 'GOCSPX-xxxxxxxxxxxx'
+                  }
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60 text-xs flex items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <span className="text-[11px] font-semibold text-slate-700 block">
+                  Authorized redirect URI for Gmail API Console:
+                </span>
+                <code className="text-slate-600 font-mono text-[11px] select-all break-all">{gmailRedirectUri}</code>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyToClipboard(gmailRedirectUri, 'gmail_uri')}
+                className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg shrink-0 flex items-center gap-1"
+              >
+                <Copy className="w-3 h-3 text-slate-400" />
+                {copiedKey === 'gmail_uri' ? 'Copied!' : 'Copy URI'}
+              </button>
+            </div>
+
+            {gmailCfgResult && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                  gmailCfgResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {gmailCfgResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                )}
+                <span>{gmailCfgResult.msg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveGmailConfig}
+                  disabled={savingGmailCfg}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {savingGmailCfg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>{savingGmailCfg ? 'Saving...' : 'Save Configuration'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTestGmailConfig}
+                  disabled={testingGmailCfg || !gmailConfigured}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {testingGmailCfg ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  )}
+                  <span>Test Gmail OAuth Configuration</span>
+                </button>
+
+                {gmailConfigured ? (
+                  <a
+                    href={api.getGmailConnectHref()}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-xs inline-flex items-center gap-1.5"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span>Connect Gmail / Authorize Account</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    title="Save Gmail OAuth credentials before authorizing a Gmail account"
+                    className="px-4 py-2 text-xs font-semibold text-slate-400 bg-slate-100 border border-slate-200 rounded-xl inline-flex items-center gap-1.5 cursor-not-allowed"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span>Connect Gmail / Authorize Account</span>
+                  </button>
+                )}
+              </div>
+
+              {(gmailConfig?.clientId || gmailConfig?.hasClientSecret) && (
+                <button
+                  type="button"
+                  onClick={handleClearGmailConfig}
+                  disabled={clearingGmailCfg}
+                  className="px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl"
+                >
+                  {clearingGmailCfg ? 'Clearing...' : 'Clear Gmail Credentials'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -529,6 +977,318 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
+          {/* Section 2.6: WhatsApp Business (Official Meta Cloud API) */}
+          <div
+            data-testid="settings-whatsapp-card"
+            className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold text-xs">
+                  <MessageCircle className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h3 className="font-semibold text-slate-900 text-sm">WhatsApp Business (Meta Cloud API)</h3>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                        activeWaAccount?.status === 'active'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : activeWaAccount?.status === 'configured'
+                          ? 'bg-sky-50 text-sky-700 border-sky-200'
+                          : activeWaAccount?.status === 'needs_reauth' || activeWaAccount?.status === 'error'
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {activeWaAccount?.status === 'active'
+                        ? 'Active'
+                        : activeWaAccount?.status === 'configured'
+                        ? 'Configured'
+                        : activeWaAccount?.status === 'needs_reauth'
+                        ? 'Needs Reauth'
+                        : activeWaAccount?.status === 'error'
+                        ? 'Error'
+                        : 'Not Configured'}
+                    </span>
+                    {activeWaAccount && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                        Token: {activeWaAccount.token_status || 'unverified'} · Webhook: {activeWaAccount.webhook_status || 'unverified'}
+                      </span>
+                    )}
+                    <HowToConnectButton label="Setup Guide" onClick={() => setActiveGuideId('whatsapp')} />
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Centralized Official Meta Business Cloud API configuration for two-way WhatsApp messaging, AI support, CRM, and campaigns.
+                  </p>
+                </div>
+              </div>
+              <a
+                href="https://developers.facebook.com/apps"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1"
+              >
+                Meta Developers <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+
+            {/* Multi-Number Account Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200/70 rounded-xl px-3.5 py-2.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <label htmlFor="settings-wa-account-select" className="text-[11px] font-semibold text-slate-700">
+                  Business Number ({waAccounts.length}):
+                </label>
+                <select
+                  id="settings-wa-account-select"
+                  value={selectedWaAccountId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedWaAccountId(val);
+                    setWaCfgResult(null);
+                    const found = waAccounts.find((a) => a.id === val) || null;
+                    syncWaFormFromAccount(found);
+                  }}
+                  className="px-2.5 py-1 text-xs bg-white border border-slate-200 rounded-lg font-medium text-slate-800"
+                >
+                  {waAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.account_name} {a.phone_number ? `(+${a.phone_number})` : a.phone_number_id ? `(${a.phone_number_id})` : ''} [{a.status}]
+                    </option>
+                  ))}
+                  <option value="new">+ Add New WhatsApp Business Number</option>
+                </select>
+              </div>
+              {activeWaAccount?.last_tested_at && (
+                <span className="text-[11px] text-slate-500">
+                  Last checked: {new Date(activeWaAccount.last_tested_at).toLocaleString()}
+                </span>
+              )}
+            </div>
+
+            {activeWaAccount?.last_error && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{activeWaAccount.last_error}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="settings-wa-account-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Business Name / Account Label
+                </label>
+                <input
+                  id="settings-wa-account-name"
+                  type="text"
+                  value={waForm.account_name}
+                  onChange={(e) => setWaForm({ ...waForm, account_name: e.target.value, business_name: e.target.value })}
+                  placeholder="e.g. VirajeTech Admissions Desk"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-phone-number" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Connected Phone Number (with country code)
+                </label>
+                <input
+                  id="settings-wa-phone-number"
+                  type="text"
+                  value={waForm.phone_number}
+                  onChange={(e) => setWaForm({ ...waForm, phone_number: e.target.value })}
+                  placeholder="e.g. +919876543210"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-meta-app-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Meta App ID
+                </label>
+                <input
+                  id="settings-wa-meta-app-id"
+                  type="text"
+                  value={waForm.meta_app_id}
+                  onChange={(e) => setWaForm({ ...waForm, meta_app_id: e.target.value })}
+                  placeholder="e.g. 123456789012345"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-app-secret" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Meta App Secret (for Webhook HMAC verification)
+                </label>
+                <input
+                  id="settings-wa-app-secret"
+                  type="password"
+                  value={waForm.app_secret}
+                  onChange={(e) => setWaForm({ ...waForm, app_secret: e.target.value })}
+                  placeholder={
+                    activeWaAccount?.hasAppSecret
+                      ? 'Saved securely on server — leave blank to keep'
+                      : 'Paste Meta App Secret'
+                  }
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-waba-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                  WhatsApp Business Account ID (WABA ID)
+                </label>
+                <input
+                  id="settings-wa-waba-id"
+                  type="text"
+                  value={waForm.waba_id}
+                  onChange={(e) => setWaForm({ ...waForm, waba_id: e.target.value })}
+                  placeholder="e.g. 102938475610293"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-phone-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Phone Number ID *
+                </label>
+                <input
+                  id="settings-wa-phone-id"
+                  type="text"
+                  value={waForm.phone_number_id}
+                  onChange={(e) => setWaForm({ ...waForm, phone_number_id: e.target.value })}
+                  placeholder="e.g. 109876543210987"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-access-token" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Permanent Access Token (System User) *
+                </label>
+                <input
+                  id="settings-wa-access-token"
+                  type="password"
+                  value={waForm.access_token}
+                  onChange={(e) => setWaForm({ ...waForm, access_token: e.target.value })}
+                  placeholder={
+                    activeWaAccount?.hasAccessToken
+                      ? 'Saved securely on server — leave blank to keep'
+                      : 'EAA...'
+                  }
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-wa-verify-token" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Webhook Verification Token
+                </label>
+                <input
+                  id="settings-wa-verify-token"
+                  type="text"
+                  value={waForm.verify_token}
+                  onChange={(e) => setWaForm({ ...waForm, verify_token: e.target.value })}
+                  placeholder="social_manager_wa_token"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60 text-xs flex items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <span className="text-[11px] font-semibold text-slate-700 block">
+                  Meta Cloud API Webhook Callback URL:
+                </span>
+                <code className="text-slate-600 font-mono text-[11px] select-all break-all">{whatsappWebhookUrl}</code>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyToClipboard(whatsappWebhookUrl, 'wa_webhook')}
+                className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg shrink-0 flex items-center gap-1"
+              >
+                <Copy className="w-3 h-3 text-slate-400" />
+                {copiedKey === 'wa_webhook' ? 'Copied!' : 'Copy URL'}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="font-semibold text-slate-600">Required Permissions:</span>
+              {(activeWaAccount?.permissions?.length ? activeWaAccount.permissions : ['whatsapp_business_messaging', 'whatsapp_business_management', 'business_management']).map((perm) => (
+                <code key={perm} className="px-2 py-0.5 bg-emerald-50/70 border border-emerald-200/70 text-emerald-800 rounded-md font-mono text-[10px]">
+                  {perm}
+                </code>
+              ))}
+            </div>
+
+            {waCfgResult && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                  waCfgResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {waCfgResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                )}
+                <span>{waCfgResult.msg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveWhatsAppConfig}
+                  disabled={savingWaCfg}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {savingWaCfg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>{savingWaCfg ? 'Saving...' : 'Save Configuration'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTestWhatsAppConfig}
+                  disabled={testingWaCfg || !activeWaAccount}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {testingWaCfg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />}
+                  <span>Test Credentials</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleVerifyWhatsAppWebhook}
+                  disabled={verifyingWaWebhook || !activeWaAccount}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {verifyingWaWebhook ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600" />}
+                  <span>Verify Webhook</span>
+                </button>
+
+                {activeWaAccount && (
+                  <button
+                    type="button"
+                    onClick={handleReconnectWhatsAppConfig}
+                    disabled={reconnectingWaCfg}
+                    className="px-4 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {reconnectingWaCfg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    <span>Reconnect</span>
+                  </button>
+                )}
+              </div>
+
+              {activeWaAccount && (
+                <button
+                  type="button"
+                  onClick={handleDisconnectWhatsAppConfig}
+                  disabled={disconnectingWaCfg}
+                  className="px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl"
+                >
+                  {disconnectingWaCfg ? 'Disconnecting...' : 'Disconnect'}
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Section 3: AI Rephrasing Keys (Gemini & OpenAI) */}
           <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -598,6 +1358,7 @@ export const SettingsView: React.FC = () => {
             <div className="flex flex-wrap items-center gap-1.5">
               <HowToConnectButton label="Telegram Bot" onClick={() => setActiveGuideId('telegram')} />
               <HowToConnectButton label="WhatsApp API" onClick={() => setActiveGuideId('whatsapp')} />
+              <HowToConnectButton label="Gmail API" onClick={() => setActiveGuideId('gmail_email')} />
               <HowToConnectButton label="Vapi" onClick={() => setActiveGuideId('vapi')} />
               <HowToConnectButton label="Retell AI" onClick={() => setActiveGuideId('retell')} />
               <HowToConnectButton label="OmniDimension" onClick={() => setActiveGuideId('omnidimension')} />

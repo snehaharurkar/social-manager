@@ -38,8 +38,12 @@ function normalizeEmailSection(tab?: LegacyOrCurrentEmailTab): EmailSectionId {
 const DISMISSED_STORAGE_KEY = 'sm_email_onboarding_dismissed';
 const TEST_SENT_STORAGE_KEY = 'sm_email_onboarding_test_sent';
 
-export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
-  initialTab = 'overview'
+export const EmailView: React.FC<{
+  initialTab?: LegacyOrCurrentEmailTab;
+  onNavigateMainSettings?: () => void;
+}> = ({
+  initialTab = 'overview',
+  onNavigateMainSettings
 }) => {
   const [activeTab, setActiveTab] = useState<EmailSectionId>(() => normalizeEmailSection(initialTab));
   const [pendingAction, setPendingAction] = useState<string | null>(null);
@@ -318,6 +322,7 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
           onRefresh={loadWorkspace}
           onNotify={showNotify}
           onOpenGuide={setGuideId}
+          onOpenMainSettings={onNavigateMainSettings}
           initialAction={pendingAction}
           onClearInitialAction={() => setPendingAction(null)}
         />
@@ -327,7 +332,13 @@ export const EmailView: React.FC<{ initialTab?: LegacyOrCurrentEmailTab }> = ({
         open={connectAccountOpen}
         accounts={accounts}
         onClose={() => setConnectAccountOpen(false)}
-        onOpenGmailOAuthSetup={() => navigateToSection('settings', 'open-gmail-oauth')}
+        onOpenGmailOAuthSetup={() => {
+          if (onNavigateMainSettings) {
+            onNavigateMainSettings();
+          } else {
+            navigateToSection('settings', 'open-gmail-oauth');
+          }
+        }}
         onOpenOutlookSetup={() => navigateToSection('settings', 'open-outlook-oauth')}
         onOpenSmtpModal={() => navigateToSection('settings', 'open-smtp')}
       />

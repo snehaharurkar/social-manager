@@ -19,6 +19,7 @@ const {
   removeEmailSuppression
 } = require('../services/emailContacts');
 const { sendEmailMessage, logEmailAudit } = require('../services/emailService');
+const { getGmailOAuthConfigSummary } = require('../services/emailProviders');
 const { prepareCampaignRecipients, runCampaignDispatch } = require('../services/emailCampaigns');
 const {
   triggerAutomationsByEvent,
@@ -670,7 +671,7 @@ router.get('/campaigns', async (req, res) => {
               (SELECT COUNT(*)::int FROM email_campaign_recipients r
                WHERE r.campaign_id = c.id AND r.workspace_id = c.workspace_id AND r.status = 'suppressed') AS suppressed_count
        FROM email_campaigns c
-       LEFT JOIN email_accounts a ON a.id = c.account_id
+       LEFT JOIN email_accounts a ON a.id = c.account_id AND a.workspace_id = c.workspace_id
        WHERE c.workspace_id = $1
        ORDER BY c.created_at DESC`,
       [wsId]
@@ -759,7 +760,7 @@ router.post('/campaigns', async (req, res) => {
       ).catch(() => {});
     }
 
-    res.json({ success: true, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campId]) });
+    res.json({ success: true, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campId, wsId]) });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -806,7 +807,7 @@ router.put('/campaigns/:id', async (req, res) => {
     if (Array.isArray(explicit_recipients)) {
       await prepareCampaignRecipients(existing.id, explicit_recipients, wsId);
     }
-    res.json({ success: true, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [existing.id]) });
+    res.json({ success: true, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [existing.id, wsId]) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -908,7 +909,7 @@ router.post('/campaigns/:id/send', async (req, res) => {
         await execute("UPDATE email_campaigns SET status = 'draft', scheduled_at = NULL, updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [campId, wsId]);
         throw error;
       }
-      return res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campId]) });
+      return res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campId, wsId]) });
     }
 
     if (process.env.EMAIL_INLINE_DISPATCH === 'true') {
@@ -916,7 +917,7 @@ router.post('/campaigns/:id/send', async (req, res) => {
       return res.json({ success: true, ...result });
     }
 
-    await execute("UPDATE email_campaigns SET status = 'queued', updated_at = NOW() WHERE id = $1", [campId]);
+    await execute("UPDATE email_campaigns SET status = 'queued', updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [campId, wsId]);
     const jobId = await enqueueJob(
       QUEUES.EMAIL_CAMPAIGN,
       { workspaceId: wsId, campaignId: campId, batchSize: 100, onlyFailed: false },
@@ -926,7 +927,7 @@ router.post('/campaigns/:id/send', async (req, res) => {
       success: true,
       queued: true,
       jobId,
-      campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campId])
+      campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campId, wsId])
     });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -949,9 +950,9 @@ router.post('/campaigns/:id/resume', async (req, res) => {
     const camp = await queryOne('SELECT id FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campId, wsId]);
     if (!camp) return res.status(404).json({ success: false, error: 'Campaign not found' });
 
-    await execute("UPDATE email_campaigns SET status = 'queued', updated_at = NOW() WHERE id = $1", [campId]);
+    await execute("UPDATE email_campaigns SET status = 'queued', updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [campId, wsId]);
     const jobId = await enqueueJob(QUEUES.EMAIL_CAMPAIGN, { workspaceId: wsId, campaignId: campId, batchSize: 100, onlyFailed: false });
-    res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campId]) });
+    res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campId, wsId]) });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -965,7 +966,7 @@ router.post('/campaigns/:id/retry-failed', async (req, res) => {
     if (!camp) return res.status(404).json({ success: false, error: 'Campaign not found' });
 
     const jobId = await enqueueJob(QUEUES.EMAIL_CAMPAIGN, { workspaceId: wsId, campaignId: campId, batchSize: 100, onlyFailed: true });
-    res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1', [campId]) });
+    res.json({ success: true, queued: true, jobId, campaign: await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [campId, wsId]) });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -1555,6 +1556,7 @@ router.get('/analytics', async (req, res) => {
 router.get('/settings', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
+    const gmailSummary = await getGmailOAuthConfigSummary(wsId);
     res.json({
       success: true,
       settings: {
@@ -1575,7 +1577,8 @@ router.get('/settings', async (req, res) => {
         MICROSOFT_CLIENT_ID: (await getSetting('MICROSOFT_CLIENT_ID', wsId)) || '',
         MICROSOFT_TENANT_ID: (await getSetting('MICROSOFT_TENANT_ID', wsId)) || 'common',
         hasMicrosoftSecret: Boolean((await getSetting('MICROSOFT_CLIENT_SECRET', wsId)) || process.env.MICROSOFT_CLIENT_SECRET),
-        hasGoogleCredentials: Boolean(((await getSetting('GOOGLE_CLIENT_ID', wsId)) || process.env.GOOGLE_CLIENT_ID) && ((await getSetting('GOOGLE_CLIENT_SECRET', wsId)) || process.env.GOOGLE_CLIENT_SECRET))
+        hasGoogleCredentials: gmailSummary.status === 'configured',
+        hasGmailCredentials: gmailSummary.status === 'configured'
       }
     });
   } catch (err) {

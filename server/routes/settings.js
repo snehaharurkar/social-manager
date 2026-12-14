@@ -10,14 +10,15 @@ const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/
 const { verifyTelegramBot, verifyTelegramChannel } = require('../services/telegram');
 const { getUplikaInstagramAccount } = require('../services/uplika');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
-const baileys = require('../services/baileys');
+const { listWhatsAppAccounts, testWhatsAppAccount } = require('../services/whatsappAccounts');
 const providerManager = require('../services/calling/providerManager');
 const {
   resolveBackendOrigin,
   resolveGmailRedirectUri,
   resolveYouTubeRedirectUri,
   resolveInstagramRedirectUri,
-  resolveOutlookRedirectUri
+  resolveOutlookRedirectUri,
+  testGmailOAuthConfiguration
 } = require('../services/emailProviders');
 const { getQueueHealth } = require('../jobs/boss');
 const { storageHealthCheck } = require('../services/mediaStorage');
@@ -96,6 +97,14 @@ const SSRF_PROTECTED_URL_KEYS = new Set([
   'UPLIKA_MCP_URL'
 ]);
 
+const GMAIL_ONLY_SETTING_KEYS = new Set([
+  'GMAIL_CLIENT_ID',
+  'GMAIL_CLIENT_SECRET',
+  'GMAIL_CLIENT_SECRET_ENC',
+  'GMAIL_REDIRECT_URI',
+  'GMAIL_CONFIG_UPDATED_AT'
+]);
+
 router.post('/', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
@@ -106,7 +115,7 @@ router.post('/', async (req, res) => {
     const budgetPatch = {};
     for (const [key, val] of Object.entries(updates)) {
       if (key === 'TRUSTED_INTERNAL_HOSTS') continue;
-      if (PROTECTED_SYSTEM_SETTINGS.has(key)) continue;
+      if (PROTECTED_SYSTEM_SETTINGS.has(key) || GMAIL_ONLY_SETTING_KEYS.has(key)) continue;
       if (val !== undefined && val !== null) {
         if (isMaskedPlaceholder(val)) continue;
         const trimmed = String(val).trim();
@@ -304,17 +313,17 @@ router.post('/test-integration', async (req, res) => {
         const clientId = await getSetting('GOOGLE_CLIENT_ID', wsId);
         const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET', wsId);
         if (!clientId || !clientSecret) {
-          return res.json({ success: false, message: 'Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in Settings.' });
+          return res.json({ success: false, message: 'Missing YouTube GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in Settings.' });
         }
         const ytChannel = decryptChannelRow(
           await queryOne("SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'youtube' ORDER BY updated_at DESC LIMIT 1", [wsId])
         );
         if (!ytChannel) {
-          return res.json({ success: false, message: 'Google OAuth configured, but no YouTube channel connected yet.' });
+          return res.json({ success: false, message: 'YouTube OAuth configured, but no YouTube channel connected yet.' });
         }
         let accessToken = ytChannel.access_token;
         if (ytChannel.refresh_token && ytChannel.token_expires_at && Date.now() > Number(ytChannel.token_expires_at) - 60000) {
-          const refreshed = await refreshYouTubeAccessToken(ytChannel.refresh_token);
+          const refreshed = await refreshYouTubeAccessToken(ytChannel.refresh_token, wsId);
           accessToken = refreshed.accessToken;
           await execute(
             'UPDATE channels SET access_token = $1, token_expires_at = $2, updated_at = NOW() WHERE id = $3 AND workspace_id = $4',
@@ -330,6 +339,12 @@ router.post('/test-integration', async (req, res) => {
         }
         const title = ytJson.items?.[0]?.snippet?.title || ytChannel.display_name;
         return res.json({ success: true, message: `Verified live connection to YouTube channel "${title}".` });
+      }
+
+      case 'gmail_email': {
+        const redirectUri = await resolveGmailRedirectUri(req, wsId);
+        const result = await testGmailOAuthConfiguration(redirectUri, wsId);
+        return res.json(result);
       }
 
       case 'instagram_meta': {
@@ -367,7 +382,15 @@ router.post('/test-integration', async (req, res) => {
       }
 
       case 'whatsapp': {
-        const waWeb = baileys.getStatus();
+        const accounts = await listWhatsAppAccounts(wsId);
+        if (accounts.length > 0) {
+          const targetAcct = accounts.find((a) => a.is_default) || accounts[0];
+          const tested = await testWhatsAppAccount(targetAcct.id, wsId);
+          return res.json({
+            success: true,
+            message: `WhatsApp Cloud API verified: ${tested.details?.verified_name || targetAcct.business_name || targetAcct.account_name} (${tested.account?.phone_number || targetAcct.phone_number_id}).`
+          });
+        }
         const phoneId = await getSetting('WHATSAPP_PHONE_NUMBER_ID', wsId);
         const accessToken = await getSetting('WHATSAPP_ACCESS_TOKEN', wsId);
         if (phoneId && accessToken) {
@@ -378,15 +401,9 @@ router.post('/test-integration', async (req, res) => {
           if (waRes.ok) {
             return res.json({ success: true, message: `WhatsApp Cloud API verified: ${waJson.verified_name || 'Business'}.` });
           }
-          if (waWeb.status === 'connected') {
-            return res.json({ success: true, message: `WhatsApp Web QR active (${waWeb.user?.id || 'Linked'}).` });
-          }
           return res.json({ success: false, message: `WhatsApp Cloud API error (${waRes.status}): ${waJson.error?.message || 'Check token'}` });
         }
-        if (waWeb.status === 'connected') {
-          return res.json({ success: true, message: `WhatsApp Web session connected (${waWeb.user?.name || waWeb.user?.id || 'Active'}).` });
-        }
-        return res.json({ success: false, message: 'WhatsApp is not connected yet.' });
+        return res.json({ success: false, message: 'No WhatsApp Business Cloud API account configured yet in Settings.' });
       }
 
       case 'gemini': {

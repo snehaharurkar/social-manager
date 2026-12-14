@@ -55,6 +55,24 @@ export const getApiBase = (): string => {
   return '/api';
 };
 
+export function getCsrfTokenFromCookie(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  for (const part of document.cookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === 'sm_csrf') {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
 async function uploadFormDataWithXhr<T = any>(
   url: string,
   formData: FormData,
@@ -69,6 +87,8 @@ async function uploadFormDataWithXhr<T = any>(
       ? localStorage.getItem('sm_auth_token')
       : null;
     if (storedToken) request.setRequestHeader('Authorization', `Bearer ${storedToken}`);
+    const csrfToken = getCsrfTokenFromCookie();
+    if (csrfToken) request.setRequestHeader('X-CSRF-Token', csrfToken);
     request.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
         onProgress?.(Math.min(100, Math.round((event.loaded / event.total) * 100)));
@@ -212,11 +232,18 @@ export function installAuthFetchInterceptor() {
       credentials: init?.credentials || 'include'
     };
 
-    const storedToken = localStorage.getItem('sm_auth_token');
-    if (storedToken) {
+    const method = (nextInit.method || (input instanceof Request ? input.method : 'GET') || 'GET').toUpperCase();
+    const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+    const storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('sm_auth_token') : null;
+    const csrfToken = isMutating ? getCsrfTokenFromCookie() : null;
+
+    if (storedToken || csrfToken) {
       const headers = new Headers(nextInit.headers || (input instanceof Request ? input.headers : undefined));
-      if (!headers.has('Authorization')) {
+      if (storedToken && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${storedToken}`);
+      }
+      if (csrfToken && !headers.has('X-CSRF-Token')) {
+        headers.set('X-CSRF-Token', csrfToken);
       }
       nextInit.headers = headers;
     }
@@ -225,6 +252,11 @@ export function installAuthFetchInterceptor() {
     if (
       response.status === 401 &&
       !urlStr.includes('/auth/login') &&
+      !urlStr.includes('/auth/register') &&
+      !urlStr.includes('/auth/verify-email') &&
+      !urlStr.includes('/auth/resend-verification') &&
+      !urlStr.includes('/auth/forgot-password') &&
+      !urlStr.includes('/auth/reset-password') &&
       !urlStr.includes('/auth/setup') &&
       !urlStr.includes('/auth/session')
     ) {
@@ -461,6 +493,8 @@ export const api = {
         ? localStorage.getItem('sm_auth_token')
         : null;
       if (storedToken) request.setRequestHeader('Authorization', `Bearer ${storedToken}`);
+      const csrfToken = getCsrfTokenFromCookie();
+      if (csrfToken) request.setRequestHeader('X-CSRF-Token', csrfToken);
       request.upload.onprogress = (event) => {
         if (event.lengthComputable && event.total > 0) {
           onProgress?.(Math.round((event.loaded / event.total) * 100));
@@ -1913,6 +1947,8 @@ export const api = {
     baseOrigin: string;
     youtubeRedirectUri: string;
     instagramRedirectUri: string;
+    gmailRedirectUri?: string;
+    outlookRedirectUri?: string;
     instagramWebhookUrl: string;
     whatsappWebhookUrl: string;
     vapiWebhookUrl: string;
@@ -2542,10 +2578,14 @@ export const api = {
   // ============================================================================
   // WHATSAPP AUTOMATION & AI BUSINESS PLATFORM API
   // ============================================================================
-  async getWhatsAppAccounts(): Promise<{ accounts: any[]; aiProviders: any }> {
+  async getWhatsAppAccounts(): Promise<{ accounts: any[]; aiProviders: any; requiredPermissions?: string[] }> {
     const res = await fetch(`${getApiBase()}/whatsapp/accounts`);
     const data = await safeJson(res, 'Failed to fetch WhatsApp accounts');
-    return { accounts: data.accounts || [], aiProviders: data.aiProviders || {} };
+    return {
+      accounts: data.accounts || [],
+      aiProviders: data.aiProviders || {},
+      requiredPermissions: data.requiredPermissions || []
+    };
   },
   async saveWhatsAppAccount(payload: Record<string, any>): Promise<any> {
     const res = await fetch(`${getApiBase()}/whatsapp/accounts`, {
@@ -2568,6 +2608,22 @@ export const api = {
   async testWhatsAppAccount(id: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/test`, { method: 'POST' });
     return await safeJson(res, 'WhatsApp account connection test failed');
+  },
+  async reconnectWhatsAppAccount(id: string, payload: Record<string, any> = {}): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/reconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to reconnect WhatsApp Business account');
+  },
+  async verifyWhatsAppWebhook(id: string, payload: { subscribeOnMeta?: boolean } = {}): Promise<any> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/verify-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to verify WhatsApp webhook');
   },
   async deleteWhatsAppAccount(id: string): Promise<void> {
     const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -2901,34 +2957,220 @@ export const api = {
     return data.analytics;
   },
 
-  // Phase 0 Session & Authentication
-  async getAuthSession(): Promise<{ authenticated: boolean; authRequired: boolean; needsSetup: boolean; user: any }> {
+  // SaaS Authentication, Registration, Recovery, Sessions & Multi-Tenant Workspaces
+  async getAuthSession(): Promise<{
+    authenticated: boolean;
+    authRequired: boolean;
+    needsSetup: boolean;
+    emailDeliveryConfigured?: boolean;
+    user: any;
+    workspaces?: any[];
+  }> {
     const res = await fetch(`${getApiBase()}/auth/session`);
     return await safeJson(res, 'Failed to verify session');
   },
-  async setupAdmin(payload: { username: string; password: string; displayName?: string }): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
+  async setupAdmin(payload: { username: string; password: string; displayName?: string; email?: string }): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
     const res = await fetch(`${getApiBase()}/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
     const data = await safeJson(res, 'Failed to initialize admin');
-    if (data?.token) localStorage.setItem('sm_auth_token', data.token);
+    if (data?.success && typeof localStorage !== 'undefined') localStorage.removeItem('sm_auth_token');
     return data;
   },
-  async login(payload: { username: string; password: string }): Promise<{ success: boolean; token?: string; user?: any; error?: string }> {
+  async register(payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    workspaceName?: string;
+  }): Promise<{
+    success: boolean;
+    requiresVerification?: boolean;
+    emailSent?: boolean;
+    smtpConfigured?: boolean;
+    devLocalMode?: boolean;
+    devVerificationUrl?: string;
+    devTerminalNotice?: boolean;
+    deliveryError?: string | null;
+    message?: string;
+    user?: any;
+    workspace?: any;
+    error?: string;
+  }> {
+    const res = await fetch(`${getApiBase()}/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Registration failed');
+  },
+  async verifyEmail(token: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token })
+    });
+    return await safeJson(res, 'Email verification failed');
+  },
+  async resendVerification(email: string): Promise<{
+    success: boolean;
+    emailSent?: boolean;
+    smtpConfigured?: boolean;
+    devLocalMode?: boolean;
+    devVerificationUrl?: string;
+    devTerminalNotice?: boolean;
+    code?: string;
+    message?: string;
+    error?: string;
+  }> {
+    const res = await fetch(`${getApiBase()}/auth/resend-verification`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    });
+    return await safeJson(res, 'Could not resend verification email');
+  },
+  async login(payload: {
+    email?: string;
+    username?: string;
+    password: string;
+    rememberMe?: boolean;
+  }): Promise<{ success: boolean; token?: string; user?: any; code?: string; error?: string }> {
     const res = await fetch(`${getApiBase()}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
     const data = await safeJson(res, 'Sign in failed');
-    if (data?.token) localStorage.setItem('sm_auth_token', data.token);
+    if (data?.success && typeof localStorage !== 'undefined') localStorage.removeItem('sm_auth_token');
     return data;
   },
   async logout(): Promise<void> {
-    localStorage.removeItem('sm_auth_token');
+    if (typeof localStorage !== 'undefined') localStorage.removeItem('sm_auth_token');
     await fetch(`${getApiBase()}/auth/logout`, { method: 'POST' }).catch(() => {});
+  },
+  async logoutAllSessions(): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/logout-all`, { method: 'POST' });
+    if (typeof localStorage !== 'undefined') localStorage.removeItem('sm_auth_token');
+    return await safeJson(res, 'Failed to sign out all sessions');
+  },
+  async forgotPassword(email: string): Promise<{
+    success: boolean;
+    emailSent?: boolean;
+    smtpConfigured?: boolean;
+    devLocalMode?: boolean;
+    devResetUrl?: string;
+    devTerminalNotice?: boolean;
+    code?: string;
+    message?: string;
+    error?: string;
+  }> {
+    const res = await fetch(`${getApiBase()}/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    });
+    return await safeJson(res, 'Password reset request failed');
+  },
+  async resetPassword(payload: {
+    token: string;
+    password: string;
+    confirmPassword: string;
+  }): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Password reset failed');
+  },
+  async getMe(): Promise<{ success: boolean; user?: any; workspaces?: any[]; emailDelivery?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/me`);
+    return await safeJson(res, 'Failed to load account profile');
+  },
+  async updateProfile(payload: { displayName?: string; timezone?: string }): Promise<{ success: boolean; user?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to update profile');
+  },
+  async changePassword(payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/change-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to update password');
+  },
+  async getSessions(): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/auth/sessions`);
+    const data = await safeJson(res, 'Failed to fetch active sessions');
+    return data.sessions || [];
+  },
+  async revokeSession(sessionId: string): Promise<{ success: boolean; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    return await safeJson(res, 'Failed to revoke session');
+  },
+  async getWorkspaces(): Promise<{ activeWorkspaceId?: string; workspaces: any[] }> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces`);
+    const data = await safeJson(res, 'Failed to load workspaces');
+    return { activeWorkspaceId: data.activeWorkspaceId, workspaces: data.workspaces || [] };
+  },
+  async createWorkspace(payload: { name: string; slug?: string }): Promise<{ success: boolean; workspace?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to create workspace');
+  },
+  async switchWorkspace(workspaceId: string): Promise<{ success: boolean; user?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces/${encodeURIComponent(workspaceId)}/switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    return await safeJson(res, 'Failed to switch workspace');
+  },
+  async getWorkspaceMembers(workspaceId: string): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces/${encodeURIComponent(workspaceId)}/members`);
+    const data = await safeJson(res, 'Failed to load workspace members');
+    return data.members || [];
+  },
+  async addWorkspaceMember(workspaceId: string, payload: { email?: string; username?: string; role: string }): Promise<{ success: boolean; member?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces/${encodeURIComponent(workspaceId)}/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to add workspace member');
+  },
+  async updateWorkspaceMember(workspaceId: string, memberId: string, payload: { role?: string; status?: string }): Promise<{ success: boolean; member?: any; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(memberId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to update member');
+  },
+  async removeWorkspaceMember(workspaceId: string, memberId: string): Promise<{ success: boolean; error?: string }> {
+    const res = await fetch(`${getApiBase()}/auth/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(memberId)}`, {
+      method: 'DELETE'
+    });
+    return await safeJson(res, 'Failed to remove member');
+  },
+  async getAuthAuditLogs(limit = 50): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/auth/audit-logs?limit=${limit}`);
+    const data = await safeJson(res, 'Failed to load security audit logs');
+    return data.logs || [];
   },
 
   // Phase 2.3 Autonomous Mission Execution Engine

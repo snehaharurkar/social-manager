@@ -3,7 +3,6 @@ const path = require('node:path');
 const { query, queryOne, execute, parseJsonField, getSetting, logActivity, createNotification } = require('../db');
 const { getCurrentWorkspaceId } = require('./requestContext');
 const { polishReplyWithAi } = require('./ai');
-const baileys = require('./baileys');
 const {
   GRAPH_BASE,
   formatPhoneNumber,
@@ -18,6 +17,7 @@ const {
 } = require('./whatsappAi');
 const { resolveWorkspaceMediaFile } = require('./pathSecurity');
 const { getCourseTopicQuery } = require('./knowledge/messagingKnowledge');
+const { publishWhatsAppRealtimeEvent } = require('./whatsappRealtime');
 const { logger } = require('./logger');
 
 function renderWhatsAppTemplate(template, vars = {}) {
@@ -233,6 +233,10 @@ async function sendRichWhatsAppMessage({
   mediaFilename = null,
   interactive = null,
   template = null,
+  replyToMessageId = null,
+  replyToExternalId = null,
+  clientMsgId = null,
+  reuseMessageId = null,
   allowSimulated = false,
   aiGenerated = false,
   modelUsed = null,
@@ -259,7 +263,26 @@ async function sendRichWhatsAppMessage({
     };
   }
   if (!account) {
-    throw new Error('No WhatsApp Business account connected. Add a Cloud API or QR account in Settings first.');
+    throw new Error('No WhatsApp Business Cloud API account connected. Configure your Meta Cloud API credentials in Settings → WhatsApp Business first.');
+  }
+
+  const cleanClientMsgId = clientMsgId ? String(clientMsgId).trim() : null;
+  if (cleanClientMsgId && !reuseMessageId) {
+    const dedup = await queryOne(
+      'SELECT * FROM whatsapp_messages WHERE workspace_id = $1 AND client_msg_id = $2',
+      [wsId, cleanClientMsgId]
+    );
+    if (dedup && dedup.status !== 'failed') {
+      return {
+        messageId: dedup.id,
+        externalMessageId: dedup.external_message_id,
+        accountId: account.id,
+        status: dedup.status,
+        text: dedup.message_text,
+        message: dedup,
+        deduplicated: true
+      };
+    }
   }
 
   const contact = await queryOne(
@@ -274,6 +297,20 @@ async function sendRichWhatsAppMessage({
   if (enforce24hWindow && account.messagingSettings?.enforce24hWindowForFreeform !== false && messageType !== 'template') {
     if (!isWithinCustomerServiceWindow(contact)) {
       throw new Error('Outside WhatsApp 24-hour Customer Service Window: an approved WhatsApp Template message is required.');
+    }
+  }
+
+  let resolvedParentId = replyToMessageId || null;
+  let resolvedParentExtId = replyToExternalId || null;
+  let replySnippet = null;
+  if (resolvedParentId || resolvedParentExtId) {
+    const parentMsg = resolvedParentId
+      ? await queryOne('SELECT id, external_message_id, message_text, message_type FROM whatsapp_messages WHERE id = $1 AND workspace_id = $2', [resolvedParentId, wsId])
+      : await queryOne('SELECT id, external_message_id, message_text, message_type FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND external_message_id = $3 LIMIT 1', [wsId, account.id, resolvedParentExtId]);
+    if (parentMsg) {
+      resolvedParentId = parentMsg.id;
+      resolvedParentExtId = parentMsg.external_message_id || resolvedParentExtId;
+      replySnippet = String(parentMsg.message_text || `[${parentMsg.message_type || 'message'}]`).slice(0, 140);
     }
   }
 
@@ -294,36 +331,13 @@ async function sendRichWhatsAppMessage({
   let deliveryError = null;
   const localFilePath = mediaUrl ? await resolveLocalUploadPath(mediaUrl, wsId) : null;
 
-  if (account.connection_type === 'baileys_qr' && !allowSimulated) {
-    const st = baileys.getStatus(account.id);
-    if (st.status !== 'connected') {
-      throw new Error(`WhatsApp Web QR account "${account.account_name}" is disconnected. Scan QR to connect.`);
-    }
-    try {
-      const outboundText =
-        messageType === 'interactive'
-          ? formatInteractiveAsPlainText(interactive, renderedText)
-          : messageType === 'template'
-            ? renderedText || `[Template: ${template?.name}]`
-            : renderedText;
-
-      await baileys.sendBaileysMessage(
-        account.id,
-        cleanPhone,
-        outboundText,
-        mediaUrl && localFilePath ? { mediaPath: localFilePath, messageType, mimeType: mediaMime, filename: mediaFilename } : null
-      );
-      deliveryStatus = 'sent';
-    } catch (err) {
-      deliveryStatus = 'failed';
-      deliveryError = err.message;
-    }
-  } else if (account.connection_type === 'cloud_api' && account.phone_number_id && account.accessToken) {
+  if (account.phone_number_id && account.accessToken) {
     try {
       const apiPayload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
-        to: cleanPhone
+        to: cleanPhone,
+        ...(resolvedParentExtId ? { context: { message_id: resolvedParentExtId } } : {})
       };
 
       if (messageType === 'template' && template?.name) {
@@ -338,7 +352,7 @@ async function sendRichWhatsAppMessage({
         if (!cloudInteractive) throw new Error('Invalid interactive message configuration.');
         apiPayload.type = 'interactive';
         apiPayload.interactive = cloudInteractive;
-      } else if ((messageType === 'image' || messageType === 'video' || messageType === 'document') && (mediaUrl || localFilePath)) {
+      } else if ((messageType === 'image' || messageType === 'video' || messageType === 'document' || messageType === 'audio') && (mediaUrl || localFilePath)) {
         let mediaObj = {};
         if (localFilePath) {
           const mediaId = await uploadMediaToMeta(account, localFilePath, mediaMime);
@@ -346,7 +360,7 @@ async function sendRichWhatsAppMessage({
         } else {
           mediaObj = { link: mediaUrl };
         }
-        if (renderedText) mediaObj.caption = renderedText;
+        if (renderedText && messageType !== 'audio') mediaObj.caption = renderedText;
         if (messageType === 'document' && (mediaFilename || localFilePath)) {
           mediaObj.filename = mediaFilename || path.basename(localFilePath);
         }
@@ -391,43 +405,81 @@ async function sendRichWhatsAppMessage({
         ? renderedText || `[Template: ${template?.name}]`
         : renderedText;
 
-  const messageId = `wa_out_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  await execute(
-    `INSERT INTO whatsapp_messages (
-       id, workspace_id, account_id, external_message_id, phone_number, direction, sender_name,
-       message_type, message_text, media_url, media_mime, media_filename,
-       interactive_json, template_name, ai_generated, model_used,
-       status, delivery_error, is_escalated
-     ) VALUES ($1,$2,$3,$4,$5,'outbound',$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,0)`,
-    [
-      messageId,
-      wsId,
-      account.id,
-      externalMessageId,
-      cleanPhone,
-      senderName,
-      messageType,
-      storedText,
-      mediaUrl || null,
-      mediaMime || null,
-      mediaFilename || null,
-      interactive ? JSON.stringify(interactive) : null,
-      template?.name || null,
-      aiGenerated ? 1 : 0,
-      modelUsed || null,
-      deliveryStatus,
-      deliveryError
-    ]
-  );
+  const messageId = reuseMessageId || `wa_out_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  if (reuseMessageId) {
+    await execute(
+      `UPDATE whatsapp_messages
+       SET external_message_id = COALESCE($1, external_message_id),
+           status = $2,
+           delivery_error = $3,
+           retry_count = COALESCE(retry_count, 0) + 1,
+           provider_timestamp = NOW()
+       WHERE id = $4 AND workspace_id = $5`,
+      [externalMessageId, deliveryStatus, deliveryError, messageId, wsId]
+    );
+  } else {
+    await execute(
+      `INSERT INTO whatsapp_messages (
+         id, workspace_id, account_id, external_message_id, phone_number, direction, sender_name,
+         message_type, message_text, media_url, media_mime, media_filename,
+         interactive_json, template_name, reply_to_message_id, reply_to_external_id, reply_to_snippet,
+         client_msg_id, provider_timestamp, ai_generated, model_used,
+         status, delivery_error, is_escalated
+       ) VALUES ($1,$2,$3,$4,$5,'outbound',$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,NOW(),$18,$19,$20,$21,0)`,
+      [
+        messageId,
+        wsId,
+        account.id,
+        externalMessageId,
+        cleanPhone,
+        senderName,
+        messageType,
+        storedText,
+        mediaUrl || null,
+        mediaMime || null,
+        mediaFilename || null,
+        interactive ? JSON.stringify(interactive) : null,
+        template?.name || null,
+        resolvedParentId,
+        resolvedParentExtId,
+        replySnippet,
+        cleanClientMsgId,
+        aiGenerated ? 1 : 0,
+        modelUsed || null,
+        deliveryStatus,
+        deliveryError
+      ]
+    );
+  }
 
   await execute(
     'UPDATE whatsapp_contacts SET last_contacted_at = NOW(), updated_at = NOW() WHERE workspace_id = $1 AND account_id = $2 AND phone_number = $3',
     [wsId, account.id, cleanPhone]
   );
 
+  const savedMessage = await queryOne('SELECT * FROM whatsapp_messages WHERE id = $1', [messageId]);
+
+  await publishWhatsAppRealtimeEvent(
+    reuseMessageId ? 'message:status' : 'message:created',
+    {
+      accountId: account.id,
+      phoneNumber: cleanPhone,
+      contactId: contact?.id || null,
+      messageId,
+      externalMessageId,
+      status: deliveryStatus,
+      deliveryError,
+      message: savedMessage
+    },
+    wsId
+  );
+
   if (deliveryStatus === 'failed') {
     await logActivity('whatsapp', 'message_failed', 'failed', `Send to ${cleanPhone} failed: ${deliveryError}`, wsId);
-    throw new Error(deliveryError || 'WhatsApp delivery failed');
+    const err = new Error(deliveryError || 'WhatsApp delivery failed');
+    err.failedMessage = savedMessage;
+    throw err;
   }
 
   return {
@@ -435,8 +487,47 @@ async function sendRichWhatsAppMessage({
     externalMessageId,
     accountId: account.id,
     status: deliveryStatus,
-    text: storedText
+    text: storedText,
+    message: savedMessage
   };
+}
+
+async function retryFailedWhatsAppMessage(messageId, workspaceId = null, allowSimulated = false) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const existing = await queryOne(
+    'SELECT * FROM whatsapp_messages WHERE id = $1 AND workspace_id = $2',
+    [messageId, wsId]
+  );
+  if (!existing) {
+    throw new Error('WhatsApp message not found.');
+  }
+  if (existing.direction !== 'outbound') {
+    throw new Error('Only outbound messages can be retried.');
+  }
+  if (existing.status !== 'failed') {
+    return { alreadySent: true, message: existing };
+  }
+
+  const res = await sendRichWhatsAppMessage({
+    accountId: existing.account_id,
+    toPhone: existing.phone_number,
+    messageType: existing.message_type || 'text',
+    content: existing.message_text || '',
+    mediaUrl: existing.media_url,
+    mediaMime: existing.media_mime || 'application/octet-stream',
+    mediaFilename: existing.media_filename,
+    interactive: parseJsonField(existing.interactive_json, null),
+    template: existing.template_name ? { name: existing.template_name, language: 'en_US' } : null,
+    replyToMessageId: existing.reply_to_message_id,
+    replyToExternalId: existing.reply_to_external_id,
+    clientMsgId: existing.client_msg_id || null,
+    reuseMessageId: existing.id,
+    allowSimulated: Boolean(allowSimulated),
+    senderName: existing.sender_name || 'Agent Desk',
+    workspaceId: wsId
+  });
+
+  return { alreadySent: false, ...res };
 }
 
 async function sendWhatsAppMessage(toPhone, messageText, options = {}, workspaceId = null) {
@@ -448,6 +539,9 @@ async function sendWhatsAppMessage(toPhone, messageText, options = {}, workspace
     mediaUrl: options?.mediaUrl || null,
     interactive: options?.interactive || null,
     template: options?.template || null,
+    replyToMessageId: options?.replyToMessageId || null,
+    replyToExternalId: options?.replyToExternalId || null,
+    clientMsgId: options?.clientMsgId || null,
     allowSimulated: Boolean(options?.allowSimulated),
     aiGenerated: Boolean(options?.aiGenerated),
     modelUsed: options?.modelUsed || null,
@@ -525,6 +619,11 @@ async function handleIncomingWhatsAppMessage({
   mediaUrl = null,
   mediaMime = null,
   mediaFilename = null,
+  mediaId = null,
+  mediaSha256 = null,
+  replyToExternalId = null,
+  providerTimestamp = null,
+  contextMetadata = null,
   interactiveReplyId = null,
   interactiveReplyTitle = null,
   flowResponseJson = null,
@@ -536,7 +635,7 @@ async function handleIncomingWhatsAppMessage({
   if (!cleanPhone) return null;
   const selectedTopic = getCourseTopicQuery(interactiveReplyId);
   const effectiveText = (selectedTopic || text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
-  if (!effectiveText && !mediaUrl) return null;
+  if (!effectiveText && !mediaUrl && !mediaId) return null;
 
   let account = await resolveWhatsAppAccount(accountId, phoneNumberId, workspaceId);
   const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
@@ -546,8 +645,8 @@ async function handleIncomingWhatsAppMessage({
       {
         id: accountId || 'wa_default',
         account_name: 'Primary WhatsApp Business',
-        connection_type: phoneNumberId ? 'cloud_api' : 'baileys_qr',
-        phone_number_id: phoneNumberId || '',
+        connection_type: 'cloud_api',
+        phone_number_id: phoneNumberId || 'sim_phone_id',
         is_default: true
       },
       wsId
@@ -605,12 +704,26 @@ async function handleIncomingWhatsAppMessage({
     });
   }
 
+  let replyToMessageId = null;
+  let replyToSnippet = null;
+  if (replyToExternalId) {
+    const parentMsg = await queryOne(
+      'SELECT id, message_text, message_type FROM whatsapp_messages WHERE workspace_id = $1 AND account_id = $2 AND external_message_id = $3 LIMIT 1',
+      [wsId, account.id, String(replyToExternalId)]
+    );
+    if (parentMsg) {
+      replyToMessageId = parentMsg.id;
+      replyToSnippet = String(parentMsg.message_text || `[${parentMsg.message_type || 'message'}]`).slice(0, 140);
+    }
+  }
+
   await execute(
     `INSERT INTO whatsapp_messages (
        id, workspace_id, account_id, external_message_id, phone_number, direction, sender_name,
        message_type, message_text, media_url, media_mime, media_filename,
-       interactive_json, status
-     ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10,$11,$12::jsonb,'received')
+       media_id, media_sha256, reply_to_message_id, reply_to_external_id, reply_to_snippet,
+       provider_timestamp, context_json, interactive_json, status
+     ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19::jsonb,'received')
      ON CONFLICT (id) DO NOTHING`,
     [
       rawMsgId,
@@ -620,12 +733,42 @@ async function handleIncomingWhatsAppMessage({
       cleanPhone,
       senderName || contact.name || 'Customer',
       messageType,
-      effectiveText,
+      effectiveText || `[${String(messageType || 'media').toUpperCase()}]`,
       mediaUrl,
       mediaMime,
       mediaFilename,
+      mediaId || null,
+      mediaSha256 || null,
+      replyToMessageId,
+      replyToExternalId || null,
+      replyToSnippet,
+      providerTimestamp || null,
+      contextMetadata ? JSON.stringify(contextMetadata) : '{}',
       interactiveReplyId || flowResponseJson ? JSON.stringify({ interactiveReplyId, interactiveReplyTitle, flowResponseJson }) : null
     ]
+  );
+
+  const savedInbound = await queryOne('SELECT * FROM whatsapp_messages WHERE id = $1', [rawMsgId]);
+  await publishWhatsAppRealtimeEvent(
+    'message:created',
+    {
+      accountId: account.id,
+      contactId: contact.id,
+      phoneNumber: cleanPhone,
+      message: savedInbound,
+      contact: { ...contact, within_24h_window: isWithinCustomerServiceWindow(contact) }
+    },
+    wsId
+  );
+  await publishWhatsAppRealtimeEvent(
+    'conversation:updated',
+    {
+      accountId: account.id,
+      contactId: contact.id,
+      phoneNumber: cleanPhone,
+      contact: { ...contact, within_24h_window: isWithinCustomerServiceWindow(contact) }
+    },
+    wsId
   );
 
   if (flowResponseJson) {
@@ -962,15 +1105,33 @@ async function handleWhatsAppStatusWebhook(statusObj = {}) {
       ? statusObj.errors.map((e) => e.title || e.message || e.code).join('; ')
       : null;
 
-  await execute(
+  const updatedMsg = await queryOne(
     `UPDATE whatsapp_messages
      SET status = $1,
          delivery_error = COALESCE($2, delivery_error),
          delivered_at = CASE WHEN $1 IN ('delivered', 'read') THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
          read_at = CASE WHEN $1 = 'read' THEN COALESCE(read_at, NOW()) ELSE read_at END
-     WHERE external_message_id = $3`,
+     WHERE external_message_id = $3
+     RETURNING id, workspace_id, account_id, phone_number, external_message_id, status, delivery_error, delivered_at, read_at`,
     [st, errorText, extId]
   );
+
+  if (updatedMsg) {
+    await publishWhatsAppRealtimeEvent(
+      'message:status',
+      {
+        accountId: updatedMsg.account_id,
+        phoneNumber: updatedMsg.phone_number,
+        messageId: updatedMsg.id,
+        externalMessageId: updatedMsg.external_message_id,
+        status: updatedMsg.status,
+        deliveryError: updatedMsg.delivery_error,
+        deliveredAt: updatedMsg.delivered_at,
+        readAt: updatedMsg.read_at
+      },
+      updatedMsg.workspace_id
+    );
+  }
 
   const rec = await queryOne('SELECT id, campaign_id FROM whatsapp_campaign_recipients WHERE external_message_id = $1', [extId]);
   if (rec) {
@@ -1006,8 +1167,6 @@ async function handleWhatsAppStatusWebhook(statusObj = {}) {
   return true;
 }
 
-baileys.setIncomingMessageCallback(handleIncomingWhatsAppMessage);
-
 module.exports = {
   formatPhoneNumber,
   isHumanEscalationRequested,
@@ -1018,6 +1177,7 @@ module.exports = {
   buildWelcomeInteractivePayload,
   sendWhatsAppMessage,
   sendRichWhatsAppMessage,
+  retryFailedWhatsAppMessage,
   handleIncomingWhatsAppMessage,
   handleWhatsAppStatusWebhook
 };

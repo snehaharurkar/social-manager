@@ -18,7 +18,9 @@ async function handleWhatsAppCampaignJob(job) {
   }
 
   if (kind === 'scheduled_message' && scheduledMessageId) {
-    const row = await queryOne('SELECT * FROM whatsapp_scheduled_messages WHERE id = $1', [scheduledMessageId]);
+    const row = workspaceId
+      ? await queryOne('SELECT * FROM whatsapp_scheduled_messages WHERE id = $1 AND workspace_id = $2', [scheduledMessageId, workspaceId])
+      : await queryOne('SELECT * FROM whatsapp_scheduled_messages WHERE id = $1', [scheduledMessageId]);
     if (!row || row.status !== 'pending') {
       return { skipped: true, scheduledMessageId, status: row?.status || 'missing' };
     }

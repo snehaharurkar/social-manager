@@ -251,7 +251,7 @@ async function publishSinglePost(rawChannelPost, rawChannel) {
 
     let accessToken = channel.access_token;
     if (channel.refresh_token && channel.token_expires_at && Date.now() > (Number(channel.token_expires_at) - 60000)) {
-      const refreshed = await refreshYouTubeAccessToken(channel.refresh_token);
+      const refreshed = await refreshYouTubeAccessToken(channel.refresh_token, wsId);
       accessToken = refreshed.accessToken;
       await execute(
         'UPDATE channels SET access_token = $1, token_expires_at = $2, updated_at = NOW() WHERE id = $3 AND workspace_id = $4',

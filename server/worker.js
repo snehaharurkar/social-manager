@@ -20,7 +20,6 @@ const { logger } = require('./services/logger');
 const { isHttpPollerEnabled, startTelegramPolling, stopTelegramPolling } = require('./services/telegram');
 const { syncAllActiveEmailAccounts, processDueScheduledEmails } = require('./services/emailService');
 const { retryNotificationLog } = require('./services/notificationsEngine');
-const { startWhatsAppWeb } = require('./services/baileys');
 const { handleMissionJob } = require('./jobs/handlers/missionJobsHandler');
 const { handleCommentEngagementJob } = require('./jobs/handlers/commentJobsHandler');
 const { handleKnowledgeIngestionJob } = require('./services/knowledge/ingestion');
@@ -79,20 +78,6 @@ async function startSingletonPollers() {
       enableHttpPollerEnv: process.env.ENABLE_HTTP_POLLER ?? null,
       disableWorkerPollersEnv: process.env.DISABLE_WORKER_POLLERS ?? null
     });
-  }
-
-  try {
-    const activeWaWeb = await query(
-      `SELECT id FROM whatsapp_accounts
-       WHERE status = 'active' AND connection_type IN ('baileys_qr', 'baileys', 'qr', 'whatsapp_web')`
-    );
-    for (const row of activeWaWeb) {
-      startWhatsAppWeb(row.id).catch((err) => {
-        logger.warn('worker_baileys_start_failed', { accountId: row.id, error: err.message });
-      });
-    }
-  } catch (err) {
-    logger.warn('worker_baileys_lookup_error', { error: err.message });
   }
 }
 

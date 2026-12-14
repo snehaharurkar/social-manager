@@ -920,7 +920,7 @@ router.get('/conversations', async (req, res) => {
         (SELECT COUNT(*)::int FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.telegram_user_id IS NOT DISTINCT FROM l.telegram_user_id) as message_count,
         (SELECT COUNT(*)::int FROM telegram_messages m WHERE m.workspace_id = l.workspace_id AND m.chat_id = l.chat_id AND COALESCE(m.bot_channel_id, '') = COALESCE(l.bot_channel_id, '') AND m.telegram_user_id IS NOT DISTINCT FROM l.telegram_user_id AND m.is_escalated = 1) as escalated_count
        FROM telegram_leads l
-       LEFT JOIN channels b ON l.bot_channel_id = b.id
+       LEFT JOIN channels b ON l.bot_channel_id = b.id AND b.workspace_id = l.workspace_id
        WHERE l.workspace_id = $1 ${whereClause}
        ORDER BY COALESCE(l.last_interaction_at, l.created_at) DESC`,
       params

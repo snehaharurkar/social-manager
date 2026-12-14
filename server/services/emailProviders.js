@@ -20,9 +20,8 @@ const MS_GRAPH_BASE = 'https://graph.microsoft.com/v1.0/me';
 
 async function getGmailOAuthCredentials(workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
-  const clientId = (process.env.GMAIL_CLIENT_ID || (await getSetting('GMAIL_CLIENT_ID', wsId)) || '').trim();
+  const clientId = ((await getSetting('GMAIL_CLIENT_ID', wsId)) || '').trim();
   const encryptedOrRawSecret =
-    process.env.GMAIL_CLIENT_SECRET ||
     (await getSetting('GMAIL_CLIENT_SECRET_ENC', wsId)) ||
     (await getSetting('GMAIL_CLIENT_SECRET', wsId)) ||
     '';
@@ -35,14 +34,13 @@ async function getGmailOAuthCredentials(workspaceId = null) {
 
 async function getGmailOAuthConfigSummary(workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
-  const clientId = (process.env.GMAIL_CLIENT_ID || (await getSetting('GMAIL_CLIENT_ID', wsId)) || '').trim();
+  const clientId = ((await getSetting('GMAIL_CLIENT_ID', wsId)) || '').trim();
   const encOrRaw =
-    process.env.GMAIL_CLIENT_SECRET ||
     (await getSetting('GMAIL_CLIENT_SECRET_ENC', wsId)) ||
     (await getSetting('GMAIL_CLIENT_SECRET', wsId)) ||
     '';
   const hasSecret = Boolean(encOrRaw.trim());
-  const customRedirectUri = (process.env.GMAIL_REDIRECT_URI || (await getSetting('GMAIL_REDIRECT_URI', wsId)) || '').trim();
+  const customRedirectUri = ((await getSetting('GMAIL_REDIRECT_URI', wsId)) || '').trim();
   const updatedAt = (await getSetting('GMAIL_CONFIG_UPDATED_AT', wsId)) || null;
   let status = 'not_configured';
   if (clientId && hasSecret) status = 'configured';

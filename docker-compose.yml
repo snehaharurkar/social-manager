@@ -18,5 +18,47 @@ services:
       retries: 12
       start_period: 10s
 
+  app:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: socialmanager-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-socialmanager}:${POSTGRES_PASSWORD:-socialmanager_dev_pass}@postgres:5432/${POSTGRES_DB:-socialmanager}
+      PORT: ${PORT:-5000}
+    ports:
+      - "${PORT:-5000}:5000"
+    volumes:
+      - socialmanager_uploads:/app/uploads
+      - socialmanager_data:/app/data
+
+  worker:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: socialmanager-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-socialmanager}:${POSTGRES_PASSWORD:-socialmanager_dev_pass}@postgres:5432/${POSTGRES_DB:-socialmanager}
+    command: ["sh", "-c", "node server/db/migrator.js && node server/worker.js"]
+    volumes:
+      - socialmanager_uploads:/app/uploads
+      - socialmanager_data:/app/data
+
 volumes:
   socialmanager_pgdata:
+  socialmanager_uploads:
+  socialmanager_data:

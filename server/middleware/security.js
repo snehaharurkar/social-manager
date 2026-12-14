@@ -61,7 +61,7 @@ function strictCorsMiddleware(req, res, next) {
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Webhook-Secret,X-Hub-Signature-256,X-Telegram-Bot-Api-Secret-Token,X-Retell-Signature,X-Vapi-Secret');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-CSRF-Token,X-API-Key,X-Workspace-Id,X-Webhook-Secret,X-Hub-Signature-256,X-Telegram-Bot-Api-Secret-Token,X-Retell-Signature,X-Vapi-Secret');
 
   if (req.method === 'OPTIONS') {
     return res.status(204).end();

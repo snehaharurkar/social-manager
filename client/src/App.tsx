@@ -20,7 +20,8 @@ import { ActivityLogView } from './components/ActivityLogView';
 import { NotificationsView } from './components/NotificationsView';
 import { KnowledgeHubView } from './components/KnowledgeHubView';
 import { CopilotDrawer } from './components/CopilotDrawer';
-import { AuthGateModal } from './components/AuthGateModal';
+import { AuthPages } from './components/auth/AuthPages';
+import { AccountSettingsView, type AccountSectionTab } from './components/auth/AccountSettingsView';
 import { api, checkBackendHealth } from './api';
 import type { BackendHealthState } from './api';
 import type { DashboardStats, ActivityLog, Channel, Rule, ScheduledPost, CommentItem } from './types';
@@ -61,8 +62,10 @@ export const App: React.FC = () => {
 
   // Toast / Notification banner from OAuth redirect
   const [notification, setNotification] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [authStatus, setAuthStatus] = useState<'checking' | 'authenticated' | 'unauthenticated'>('checking');
+  const [currentUser, setCurrentUser] = useState<any>(null);
+  const [workspaces, setWorkspaces] = useState<any[]>([]);
+  const [accountSection, setAccountSection] = useState<AccountSectionTab>('profile');
 
   // Load initial data
   const refreshAllData = async () => {
@@ -107,20 +110,32 @@ export const App: React.FC = () => {
     };
 
     const checkSessionAndBoot = async () => {
+      const pathLower = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
+      if (pathLower.startsWith('/verify-email') || pathLower.startsWith('/reset-password')) {
+        if (!active) return;
+        setAuthStatus('unauthenticated');
+        setLoading(false);
+        return;
+      }
+
       try {
         const session = await api.getAuthSession();
         if (!active) return;
         if (session.authRequired && !session.authenticated) {
-          setNeedsAdminSetup(Boolean(session.needsSetup));
-          setAuthModalOpen(true);
+          setCurrentUser(null);
+          setWorkspaces([]);
+          setAuthStatus('unauthenticated');
           setLoading(false);
           return;
         }
         sessionReady = true;
-        setAuthModalOpen(false);
+        setCurrentUser(session.user || null);
+        setWorkspaces(session.workspaces || []);
+        setAuthStatus('authenticated');
         await refreshAllData();
       } catch {
         sessionReady = true;
+        setAuthStatus('authenticated');
         await refreshAllData();
       }
     };
@@ -130,9 +145,18 @@ export const App: React.FC = () => {
 
     const onAuthRequired = () => {
       sessionReady = false;
-      setAuthModalOpen(true);
+      setCurrentUser(null);
+      setAuthStatus('unauthenticated');
     };
     window.addEventListener('sm:auth-required', onAuthRequired);
+
+    const onNavigateTab = (ev: Event) => {
+      const targetTab = (ev as CustomEvent)?.detail?.tab;
+      if (typeof targetTab === 'string' && targetTab) {
+        setCurrentTab(targetTab);
+      }
+    };
+    window.addEventListener('sm:navigate-tab', onNavigateTab as EventListener);
 
     // Check URL params for OAuth results
     const params = new URLSearchParams(window.location.search);
@@ -181,6 +205,7 @@ export const App: React.FC = () => {
     return () => {
       active = false;
       window.removeEventListener('sm:auth-required', onAuthRequired);
+      window.removeEventListener('sm:navigate-tab', onNavigateTab as EventListener);
       clearInterval(interval);
     };
   }, []);
@@ -234,7 +259,7 @@ export const App: React.FC = () => {
       case 'telegram':
         return { title: 'Telegram Bot & Hub', subtitle: 'AI auto-replies, inbox, interactive message & poll builder, and scheduled queue' };
       case 'whatsapp':
-        return { title: 'WhatsApp Automation', subtitle: 'Multi-account Cloud API & QR inbox, AI chatbot, workflows, and campaigns' };
+        return { title: 'WhatsApp Automation', subtitle: 'Multi-number Meta Cloud API inbox, AI support agent, workflows, and campaigns' };
       case 'email':
         return { title: 'Email Automation', subtitle: 'Multi-account Gmail, Outlook & SMTP/IMAP inbox, contacts, campaigns, and automations' };
       case 'calling':
@@ -244,19 +269,65 @@ export const App: React.FC = () => {
       case 'missions':
         return { title: 'Mission Control', subtitle: 'Objective planning, tool-gated DAG execution, approvals, and verified reports' };
       case 'channels':
-        return { title: 'Connected Accounts', subtitle: 'YouTube, Instagram, Telegram, and WhatsApp integrations' };
+        return { title: 'Connected Accounts', subtitle: 'YouTube, Instagram, Telegram, Gmail, and WhatsApp integrations' };
       case 'notifications':
         return { title: 'Notifications', subtitle: 'Real-time delivery status, call outcomes, and automated alert logs' };
       case 'activity':
         return { title: 'Activity Log', subtitle: 'Immutable chronological trace of automations, posts, and webhooks' };
       case 'settings':
         return { title: 'Settings', subtitle: 'API credentials, Brand Voice, and business FAQ configuration' };
+      case 'account':
+        return { title: 'Account & Security', subtitle: 'Manage your profile, password, active sessions, and workspace team' };
       default:
         return { title: 'SocialManager', subtitle: 'Social media management & AI automation suite' };
     }
   };
 
   const headerMeta = getHeaderMeta();
+
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    try {
+      const res = await api.switchWorkspace(workspaceId);
+      if (res?.success) {
+        const session = await api.getAuthSession();
+        setCurrentUser(session.user || res.user);
+        setWorkspaces(session.workspaces || []);
+        await refreshAllData();
+      }
+    } catch {}
+  };
+
+  const handleLogout = async () => {
+    await api.logout();
+    setCurrentUser(null);
+    setWorkspaces([]);
+    setAuthStatus('unauthenticated');
+    if (typeof window !== 'undefined') {
+      try { window.history.replaceState({}, '', '/login'); } catch {}
+    }
+  };
+
+  if (authStatus === 'checking') {
+    return (
+      <div className="min-h-screen bg-[#f8fafc] flex items-center justify-center text-xs text-slate-500">
+        Verifying session...
+      </div>
+    );
+  }
+
+  if (authStatus === 'unauthenticated') {
+    return (
+      <AuthPages
+        onAuthenticated={(user, wsList) => {
+          setCurrentUser(user);
+          if (wsList) setWorkspaces(wsList);
+          setAuthStatus('authenticated');
+          setLoading(true);
+          void refreshAllData();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="flex h-screen bg-[#f8fafc] text-slate-800 antialiased overflow-hidden select-none">
@@ -295,6 +366,14 @@ export const App: React.FC = () => {
           onRefresh={refreshAllData}
           onToggleMobileMenu={() => setMobileMenuOpen(prev => !prev)}
           onNavigate={navigateToTab}
+          currentUser={currentUser}
+          workspaces={workspaces}
+          onOpenAccount={(sec = 'profile') => {
+            setAccountSection(sec);
+            navigateToTab('account');
+          }}
+          onSwitchWorkspace={handleSwitchWorkspace}
+          onLogout={handleLogout}
         />
 
         {/* Global Notification Banner */}
@@ -404,7 +483,10 @@ export const App: React.FC = () => {
               )}
 
               {currentTab === 'email' && (
-                <EmailView initialTab={emailSubTab} />
+                <EmailView
+                  initialTab={emailSubTab}
+                  onNavigateMainSettings={() => navigateToTab('settings')}
+                />
               )}
 
               {currentTab === 'calling' && (
@@ -442,6 +524,22 @@ export const App: React.FC = () => {
               {currentTab === 'settings' && (
                 <SettingsView />
               )}
+
+              {currentTab === 'account' && (
+                <AccountSettingsView
+                  initialSection={accountSection}
+                  onUserUpdated={(updatedUser) => {
+                    setCurrentUser((prev: any) => (prev ? { ...prev, ...updatedUser } : updatedUser));
+                  }}
+                  onWorkspaceSwitched={async () => {
+                    const session = await api.getAuthSession();
+                    setCurrentUser(session.user || null);
+                    setWorkspaces(session.workspaces || []);
+                    await refreshAllData();
+                  }}
+                  onSignedOut={handleLogout}
+                />
+              )}
             </>
           )}
         </main>
@@ -454,17 +552,6 @@ export const App: React.FC = () => {
         onNavigate={(tab) => {
           navigateToTab(tab);
           setCopilotOpen(false);
-        }}
-      />
-
-      {/* Minimal Phase 0 Session Auth Gate (shown only when authentication is required) */}
-      <AuthGateModal
-        open={authModalOpen}
-        needsSetup={needsAdminSetup}
-        onAuthenticated={() => {
-          setAuthModalOpen(false);
-          setNeedsAdminSetup(false);
-          refreshAllData();
         }}
       />
     </div>

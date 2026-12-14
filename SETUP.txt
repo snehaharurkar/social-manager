@@ -1,0 +1,102 @@
+SOCIALMANAGER - EASY SETUP STEPS
+================================
+
+BEFORE YOU START (Install these first)
+--------------------------------------
+1. Git: https://git-scm.com/download/win
+2. Node.js (version 22.5 or newer): https://nodejs.org/
+3. Database (pick ONE):
+   - Option A (Easiest): Docker Desktop -> https://www.docker.com/products/docker-desktop/
+     (Open Docker Desktop and wait until it says "Engine running")
+   - Option B: PostgreSQL (version 15 or newer) -> https://www.postgresql.org/download/windows/
+
+
+--------------------------------------------------------------------------------
+METHOD 1: AUTOMATIC SETUP (EASIEST - WINDOWS)
+--------------------------------------------------------------------------------
+Step 1: Open the "social-manager" folder on your computer.
+
+Step 2: Double-click the file named "setup.bat".
+
+Step 3: A black window will open and install everything for you.
+        - If it asks you to choose a database:
+            Press 1 and Enter to use Docker (easiest).
+            Press 2 and Enter if you already installed PostgreSQL.
+        - If you chose Option 2, type your PostgreSQL details when asked
+          (host, port, database name, username, password).
+
+Step 4: Wait until you see "Setup Complete!".
+        Press any key to close the window.
+
+Step 5: Double-click "start.bat" to launch the app.
+        Two windows will open (Backend and Worker). Keep them open.
+
+Step 6: Your browser will open to http://localhost:5000.
+        Create your Admin username and password on the screen.
+
+To stop the app anytime: Double-click "stop.bat".
+To run it again later: Make sure Docker Desktop (or PostgreSQL) is running,
+then double-click "start.bat".
+
+
+--------------------------------------------------------------------------------
+METHOD 2: MANUAL SETUP (STEP BY STEP IN TERMINAL)
+--------------------------------------------------------------------------------
+Step 1: Open Command Prompt (or PowerShell) inside the "social-manager" folder.
+
+Step 2: Install backend packages:
+          npm install
+
+Step 3: Install frontend packages and build the website:
+          npm run build
+
+Step 4: Create your settings file by copying ".env.example" to ".env":
+          copy .env.example .env
+        (On Mac/Linux, use: cp .env.example .env)
+
+Step 5: Open the new ".env" file in Notepad.
+
+Step 6: Create 3 secret keys by running this command 3 times:
+          node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+        Copy each key into ".env" next to:
+          SOCIALMANAGER_MASTER_KEY=
+          AUTH_JWT_SECRET=
+          OAUTH_STATE_SECRET=
+
+Step 7: Set up your database in ".env" (choose Option A or Option B):
+
+        - Option A (Using Docker):
+          1. Pick a database password and put it next to POSTGRES_PASSWORD=
+          2. Update DATABASE_URL= to use that same password:
+             DATABASE_URL=postgresql://socialmanager:YOUR_PASSWORD@127.0.0.1:5433/socialmanager
+          3. Save ".env".
+          4. Start the database by running:
+             docker compose up -d postgres
+
+        - Option B (Using your own PostgreSQL):
+          1. Update DATABASE_URL= with your PostgreSQL details:
+             DATABASE_URL=postgresql://USERNAME:PASSWORD@HOST:PORT/DATABASE_NAME
+          2. Set PGSSL=false (change to true only if your server requires SSL).
+          3. Save ".env".
+
+Step 8: Create the database tables:
+          npm run db:migrate
+
+Step 9: Start the app using TWO separate terminal windows in this folder:
+        - In Terminal 1, run:
+            npm start
+        - In Terminal 2, run:
+            npm run worker
+
+Step 10: Open your web browser and go to:
+           http://localhost:5000
+         Create your Admin username and password on the screen.
+
+
+--------------------------------------------------------------------------------
+NEED HELP?
+--------------------------------------------------------------------------------
+- If it says Node.js or Git is missing, install it, restart your computer,
+  and try again.
+- Do not delete the ".env" file after setup; it stores your settings and keys.
+- To stop the app in manual mode, press Ctrl + C in both terminal windows.

@@ -5,6 +5,7 @@ const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
 const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/cryptoVault');
 const { verifyMetaHmacSignature, persistWebhookOutboxEvent, computeBodyHash } = require('../middleware/webhookSecurity');
 const {
+  REQUIRED_WHATSAPP_PERMISSIONS,
   formatPhoneNumber,
   listWhatsAppAccounts,
   getWhatsAppAccount,
@@ -12,18 +13,24 @@ const {
   saveWhatsAppAccount,
   updateAccountConfigs,
   testWhatsAppAccount,
+  reconnectWhatsAppAccount,
+  verifyWhatsAppWebhookSubscription,
   updateRemoteBusinessProfile,
   deleteWhatsAppAccount
 } = require('../services/whatsappAccounts');
 const {
   sendRichWhatsAppMessage,
   sendWhatsAppMessage,
+  retryFailedWhatsAppMessage,
   handleIncomingWhatsAppMessage,
   isWithinCustomerServiceWindow
 } = require('../services/whatsapp');
+const {
+  subscribeWhatsAppSseClient,
+  publishWhatsAppRealtimeEvent
+} = require('../services/whatsappRealtime');
 const { suggestReplyForConversation, qualifyLeadFromConversation } = require('../services/whatsappAi');
 const { getAvailableAiProviders } = require('../services/ai');
-const baileys = require('../services/baileys');
 
 // ============================================================================
 // 1. MULTI-ACCOUNT WHATSAPP BUSINESS MANAGEMENT
@@ -32,7 +39,12 @@ router.get('/accounts', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const accounts = await listWhatsAppAccounts(wsId);
-    res.json({ success: true, accounts, aiProviders: await getAvailableAiProviders(wsId) });
+    res.json({
+      success: true,
+      accounts,
+      aiProviders: await getAvailableAiProviders(wsId),
+      requiredPermissions: REQUIRED_WHATSAPP_PERMISSIONS
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -40,7 +52,13 @@ router.get('/accounts', async (req, res) => {
 
 router.post('/accounts', async (req, res) => {
   try {
-    const account = await saveWhatsAppAccount(req.body || {}, req.user.workspaceId);
+    const wsId = req.user.workspaceId;
+    const { verifyOnSave, ...payload } = req.body || {};
+    const account = await saveWhatsAppAccount(payload, wsId);
+    if (verifyOnSave && account?.id) {
+      const testRes = await testWhatsAppAccount(account.id, wsId);
+      return res.json({ success: true, account: testRes.account, details: testRes.details });
+    }
     res.json({ success: true, account });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -51,7 +69,7 @@ router.put('/accounts/:id', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const body = req.body || {};
-    if (body.access_token !== undefined || body.app_secret !== undefined) {
+    if (body.access_token !== undefined || body.app_secret !== undefined || body.meta_app_id !== undefined) {
       const account = await saveWhatsAppAccount({ ...body, id: req.params.id }, wsId);
       return res.json({ success: true, account });
     }
@@ -65,6 +83,24 @@ router.put('/accounts/:id', async (req, res) => {
 router.post('/accounts/:id/test', async (req, res) => {
   try {
     const result = await testWhatsAppAccount(req.params.id, req.user.workspaceId);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/accounts/:id/reconnect', async (req, res) => {
+  try {
+    const result = await reconnectWhatsAppAccount(req.params.id, req.body || {}, req.user.workspaceId);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+router.post('/accounts/:id/verify-webhook', async (req, res) => {
+  try {
+    const result = await verifyWhatsAppWebhookSubscription(req.params.id, req.body || {}, req.user.workspaceId);
     res.json(result);
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -89,37 +125,25 @@ router.delete('/accounts/:id', async (req, res) => {
   }
 });
 
-// Multi-account QR endpoints
-router.get('/accounts/:id/web/status', async (req, res) => {
-  try {
-    const acct = await getWhatsAppAccount(req.params.id, { workspaceId: req.user.workspaceId });
-    if (!acct) return res.status(404).json({ success: false, error: 'Account not found.' });
-    res.json({ success: true, ...baileys.getStatus(req.params.id) });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+// Deprecated unofficial QR endpoints — disabled per official Meta Cloud API policy
+router.get('/accounts/:id/web/status', async (_req, res) => {
+  res.json({
+    success: true,
+    connected: false,
+    status: 'disabled',
+    message: 'Unofficial WhatsApp Web QR connections are disabled. Use Official Meta Business Cloud API.'
+  });
 });
 
-router.post('/accounts/:id/web/connect', async (req, res) => {
-  try {
-    const acct = await getWhatsAppAccount(req.params.id, { workspaceId: req.user.workspaceId });
-    if (!acct) return res.status(404).json({ success: false, error: 'Account not found.' });
-    const st = await baileys.startWhatsAppWeb(req.params.id);
-    res.json({ success: true, ...st });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+router.post('/accounts/:id/web/connect', async (_req, res) => {
+  res.status(410).json({
+    success: false,
+    error: 'Unofficial WhatsApp Web QR connections are disabled. Connect via Official Meta Business Cloud API in Settings.'
+  });
 });
 
-router.post('/accounts/:id/web/disconnect', async (req, res) => {
-  try {
-    const acct = await getWhatsAppAccount(req.params.id, { workspaceId: req.user.workspaceId });
-    if (!acct) return res.status(404).json({ success: false, error: 'Account not found.' });
-    const ok = await baileys.disconnectWhatsAppWeb(req.params.id);
-    res.json({ success: ok });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+router.post('/accounts/:id/web/disconnect', async (_req, res) => {
+  res.json({ success: true });
 });
 
 // ============================================================================
@@ -236,6 +260,15 @@ router.post('/webhook', async (req, res) => {
           let interactiveReplyId = null;
           let interactiveReplyTitle = null;
           let flowResponseJson = null;
+          let mediaId = null;
+          let mediaSha256 = null;
+          let mediaMime = null;
+          let mediaFilename = null;
+          const replyToExternalId = msg.context?.id ? String(msg.context.id) : null;
+          const providerTimestamp = msg.timestamp && Number.isFinite(Number(msg.timestamp))
+            ? new Date(Number(msg.timestamp) * 1000).toISOString()
+            : null;
+          let contextMetadata = msg.context ? { context: msg.context } : {};
 
           if (msg.type === 'text') {
             text = msg.text?.body || '';
@@ -256,8 +289,37 @@ router.post('/webhook', async (req, res) => {
           } else if (msg.type === 'button') {
             interactiveReplyTitle = msg.button?.text || msg.button?.payload;
             text = interactiveReplyTitle || '[Quick Reply]';
-          } else if (msg.type === 'image' || msg.type === 'video' || msg.type === 'document' || msg.type === 'audio') {
-            text = msg[msg.type]?.caption || `[${msg.type.toUpperCase()} Attachment]`;
+          } else if (['image', 'video', 'document', 'audio', 'voice', 'sticker'].includes(msg.type)) {
+            const mediaObj = msg[msg.type] || {};
+            mediaId = mediaObj.id || null;
+            mediaSha256 = mediaObj.sha256 || null;
+            mediaMime = mediaObj.mime_type || null;
+            mediaFilename = mediaObj.filename || null;
+            if (msg.type === 'audio' && mediaObj.voice) {
+              messageType = 'audio';
+              text = '[Voice Note]';
+            } else if (msg.type === 'sticker') {
+              text = '[Sticker]';
+            } else {
+              text = mediaObj.caption || `[${msg.type.toUpperCase()} Attachment]`;
+            }
+            if (mediaObj.voice) contextMetadata.voice = true;
+          } else if (msg.type === 'location' && msg.location) {
+            const loc = msg.location;
+            contextMetadata.location = loc;
+            const locParts = [loc.name, loc.address].filter(Boolean).join(' · ');
+            text = locParts ? `[Location] ${locParts} (${loc.latitude}, ${loc.longitude})` : `[Location] ${loc.latitude}, ${loc.longitude}`;
+          } else if (msg.type === 'contacts' && Array.isArray(msg.contacts)) {
+            contextMetadata.contacts = msg.contacts;
+            const first = msg.contacts[0];
+            const firstName = first?.name?.formatted_name || first?.name?.first_name || 'Contact';
+            const firstPhone = first?.phones?.[0]?.phone || '';
+            text = `[Shared Contact] ${firstName}${firstPhone ? ` (${firstPhone})` : ''}`;
+          } else if (msg.type === 'reaction' && msg.reaction) {
+            contextMetadata.reaction = msg.reaction;
+            text = msg.reaction.emoji ? `Reacted ${msg.reaction.emoji}` : '[Reaction removed]';
+          } else if (msg[msg.type]) {
+            text = `[${String(msg.type).toUpperCase()}]`;
           }
 
           const outbox = await persistWebhookOutboxEvent({
@@ -276,8 +338,13 @@ router.post('/webhook', async (req, res) => {
                 senderName,
                 text,
                 messageType,
-                mediaFilename: msg.document?.filename || null,
-                mediaMime: msg[msg.type]?.mime_type || null,
+                mediaFilename,
+                mediaMime,
+                mediaId,
+                mediaSha256,
+                replyToExternalId,
+                providerTimestamp,
+                contextMetadata,
                 interactiveReplyId,
                 interactiveReplyTitle,
                 flowResponseJson,
@@ -320,8 +387,22 @@ router.post('/webhook', async (req, res) => {
 });
 
 // ============================================================================
-// 3. UNIFIED 3-COLUMN INBOX & CONVERSATION MANAGEMENT
+// 3. UNIFIED 3-COLUMN INBOX, REAL-TIME SSE & CONVERSATION MANAGEMENT
 // ============================================================================
+router.get('/events', (req, res) => {
+  const wsId = req.user.workspaceId;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ workspaceId: wsId, ts: new Date().toISOString() })}\n\n`);
+  const unsubscribe = subscribeWhatsAppSseClient(wsId, res);
+  req.on('close', unsubscribe);
+  req.on('aborted', unsubscribe);
+});
+
 router.get('/conversations', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
@@ -386,6 +467,11 @@ router.get('/conversations/:id', async (req, res) => {
     if (markRead !== '0' && contact.unread_count > 0) {
       await execute('UPDATE whatsapp_contacts SET unread_count = 0 WHERE id = $1', [contact.id]);
       contact.unread_count = 0;
+      await publishWhatsAppRealtimeEvent(
+        'conversation:updated',
+        { accountId: contact.account_id, contactId: contact.id, phoneNumber: contact.phone_number, contact: { ...contact, within_24h_window: isWithinCustomerServiceWindow(contact) } },
+        wsId
+      );
     }
 
     const messages = await query(
@@ -653,7 +739,23 @@ router.get('/messages/:phone', async (req, res) => {
 router.post('/send', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const { accountId = null, phone_number, message = '', message_type = 'text', media_url = null, media_mime = 'application/octet-stream', media_filename = null, interactive = null, template = null, pause_ai = false, allow_simulated = false } = req.body;
+    const {
+      accountId = null,
+      phone_number,
+      message = '',
+      message_type = 'text',
+      media_url = null,
+      media_mime = 'application/octet-stream',
+      media_filename = null,
+      interactive = null,
+      template = null,
+      reply_to_message_id = null,
+      reply_to_external_id = null,
+      client_msg_id = null,
+      enforce_24h_window = false,
+      pause_ai = false,
+      allow_simulated = false
+    } = req.body;
 
     if (!phone_number || (!message && !media_url && !interactive && !template)) {
       return res.status(400).json({ success: false, error: 'Phone number and message content/media are required.' });
@@ -669,8 +771,12 @@ router.post('/send', async (req, res) => {
       mediaFilename: media_filename,
       interactive,
       template,
+      replyToMessageId: reply_to_message_id,
+      replyToExternalId: reply_to_external_id,
+      clientMsgId: client_msg_id,
+      enforce24hWindow: Boolean(enforce_24h_window),
       allowSimulated: Boolean(allow_simulated),
-      senderName: 'Agent Desk',
+      senderName: req.user?.displayName || 'Agent Desk',
       workspaceId: wsId
     });
 
@@ -689,7 +795,28 @@ router.post('/send', async (req, res) => {
 
     res.json({ success: true, ...result });
   } catch (err) {
-    res.status(400).json({ success: false, error: err.message });
+    res.status(400).json({
+      success: false,
+      error: err.message,
+      ...(err.failedMessage ? { failedMessage: err.failedMessage } : {})
+    });
+  }
+});
+
+router.post('/messages/:id/retry', async (req, res) => {
+  try {
+    const result = await retryFailedWhatsAppMessage(
+      req.params.id,
+      req.user.workspaceId,
+      Boolean(req.body?.allow_simulated)
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(400).json({
+      success: false,
+      error: err.message,
+      ...(err.failedMessage ? { failedMessage: err.failedMessage } : {})
+    });
   }
 });
 
@@ -801,33 +928,24 @@ router.post('/settings', async (req, res) => {
   }
 });
 
-router.get('/web/status', (req, res) => {
-  try {
-    const accountId = req.query.accountId || 'wa_default';
-    res.json({ success: true, ...baileys.getStatus(String(accountId)) });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+router.get('/web/status', (_req, res) => {
+  res.json({
+    success: true,
+    connected: false,
+    status: 'disabled',
+    message: 'Unofficial WhatsApp Web QR is disabled. Connect via Official Meta Business Cloud API in Settings.'
+  });
 });
 
-router.post('/web/connect', async (req, res) => {
-  try {
-    const accountId = req.body?.accountId || req.query.accountId || 'wa_default';
-    const status = await baileys.startWhatsAppWeb(String(accountId));
-    res.json({ success: true, ...status });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+router.post('/web/connect', async (_req, res) => {
+  res.status(410).json({
+    success: false,
+    error: 'Unofficial WhatsApp Web QR connections are disabled. Configure Official Meta Business Cloud API in Settings.'
+  });
 });
 
-router.post('/web/disconnect', async (req, res) => {
-  try {
-    const accountId = req.body?.accountId || req.query.accountId || 'wa_default';
-    const success = await baileys.disconnectWhatsAppWeb(String(accountId));
-    res.json({ success });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+router.post('/web/disconnect', async (_req, res) => {
+  res.json({ success: true });
 });
 
 router.use('/', require('./whatsappExtended'));

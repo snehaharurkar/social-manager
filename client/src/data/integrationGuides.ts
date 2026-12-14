@@ -48,6 +48,12 @@ export interface GuideTroubleshootingItem {
   fix: string;
 }
 
+export interface GuideVideoTutorial {
+  title: string;
+  url: string;
+  buttonLabel: string;
+}
+
 export interface IntegrationGuide {
   id: IntegrationGuideId;
   name: string;
@@ -63,6 +69,7 @@ export interface IntegrationGuide {
   docsLabel: string;
   permissions?: string[];
   steps: GuideStep[];
+  videoTutorial?: GuideVideoTutorial;
   troubleshooting: GuideTroubleshootingItem[];
   testButtonLabel: string;
 }
@@ -210,6 +217,11 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
         ]
       }
     ],
+    videoTutorial: {
+      title: "🎥 Don't understand the instructions? Watch the YouTube setup video",
+      url: 'https://drive.google.com/file/d/18EzyaF871O6CdN3BUSDHhpHo-T0dUZvv/view?usp=sharing',
+      buttonLabel: 'Watch Video Tutorial'
+    },
     troubleshooting: [
       {
         issue: 'redirect_uri_mismatch',
@@ -446,6 +458,11 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
         targetFields: ['Telegram Bot API Token', 'Target Channel / Chat ID']
       }
     ],
+    videoTutorial: {
+      title: "🎥 Don't understand the instructions? Watch the Telegram setup video",
+      url: 'https://drive.google.com/file/d/14AYFxEUl0xfIqBsuHS8FbYp__qxHjbXr/view?usp=sharing',
+      buttonLabel: 'Watch Video Tutorial'
+    },
     troubleshooting: [
       {
         issue: '403 Forbidden: bot is not a member of the channel chat / need administrator rights',
@@ -461,11 +478,11 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
 
   whatsapp: {
     id: 'whatsapp',
-    name: 'WhatsApp Business (QR & Cloud API)',
+    name: 'WhatsApp Business (Official Meta Cloud API)',
     shortLabel: 'WhatsApp',
-    tagline: 'Link via instant QR pairing or Meta’s official WhatsApp Cloud API (1,000 free conversations/mo).',
+    tagline: 'Connect verified Meta Business numbers directly via the official WhatsApp Cloud API with end-to-end webhook reliability.',
     category: 'Messaging',
-    badge: 'QR + Cloud API',
+    badge: 'Meta Cloud API',
     accentBg: 'bg-emerald-50',
     accentText: 'text-emerald-700',
     dashboardUrl: 'https://developers.facebook.com/apps',
@@ -480,32 +497,32 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
     steps: [
       {
         id: 'wa_1',
-        phase: 'Step 1 — Choose Connection Mode',
-        title: 'Option A (Instant QR) or Option B (Official Cloud API)',
-        summary: 'Use WhatsApp Web QR for zero setup, or Meta Cloud API for production webhooks.',
+        phase: 'Step 1 — Create a Meta App',
+        title: 'Create Business App & Copy Meta App ID + App Secret',
+        summary: 'SocialManager requires official Meta Business Cloud API credentials (unofficial QR pairing is not used).',
         bullets: [
-          'Option A (WhatsApp Web QR): Go to WhatsApp -> Connect & Live QR -> Generate QR Code and scan via phone WhatsApp -> Linked Devices.',
-          'Option B (Cloud API): Go to Meta App Dashboard -> Create App -> select "Connect with customers through WhatsApp" -> link your Business Portfolio.'
+          'Open Meta App Dashboard -> Create App -> select "Connect with customers through WhatsApp" -> link your Meta Business Portfolio.',
+          'Under App Settings -> Basic, copy your Meta App ID and Meta App Secret (used for HMAC webhook signature verification).'
         ]
       },
       {
         id: 'wa_2',
         phase: 'Step 2 — Get Cloud API Credentials',
-        title: 'Copy Phone Number ID & generate a Permanent Token',
-        summary: 'Meta’s API Setup token expires in 24 hours; create a System User token for continuous use.',
+        title: 'Copy WABA ID, Phone Number ID & Generate Permanent Token',
+        summary: 'Meta’s API Setup test token expires in 24 hours; generate a System User Permanent Token for production.',
         bullets: [
-          'In Meta App -> WhatsApp -> API Setup, copy your Phone Number ID (under the "From" dropdown).',
-          'For a permanent token, open Meta Business Settings (`business.facebook.com/settings`) -> Users -> System Users -> Add+ -> Assign Assets (App + WhatsApp Account with Full control) -> Generate token with `whatsapp_business_messaging`, `whatsapp_business_management`, and `business_management`.'
+          'In Meta App -> WhatsApp -> API Setup, copy your Phone Number ID and WhatsApp Business Account ID (WABA ID).',
+          'Open Meta Business Settings (business.facebook.com/settings) -> Users -> System Users -> Add -> Assign Assets (App + WhatsApp Account with Full Control) -> Generate Token with `whatsapp_business_messaging`, `whatsapp_business_management`, and `business_management`.'
         ]
       },
       {
         id: 'wa_3',
         phase: 'Step 3 — Webhook Configuration',
         title: 'Configure Inbound Webhook & Verify Token',
-        summary: 'Receive real-time customer messages inside SocialManager.',
+        summary: 'Receive real-time student and lead messages and delivery receipts inside SocialManager.',
         bullets: [
-          'In Meta App -> WhatsApp -> Configuration -> Webhook -> Edit, paste the Callback URL and Verify Token below, then click Verify and Save.',
-          'Under Webhook fields -> Manage, subscribe to the `messages` field.'
+          'Copy the Webhook Callback URL and your Webhook Verify Token from Settings -> Integrations -> WhatsApp Business.',
+          'In Meta App -> WhatsApp -> Configuration -> Webhook -> Edit, paste both values, click Verify and Save, and subscribe to the `messages` field.'
         ],
         copyItems: [
           { label: 'WhatsApp Inbound Webhook URL', dynamicUrlKey: 'whatsappWebhookUrl' },
@@ -514,13 +531,14 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
       },
       {
         id: 'wa_4',
-        phase: 'Step 4 — Connect & Test',
-        title: 'Enter credentials in WhatsApp Knowledge & Settings',
-        summary: 'Save Phone Number ID and Access Token, then test live connectivity.',
+        phase: 'Step 4 — Save, Test & Verify',
+        title: 'Configure in Settings -> WhatsApp Business',
+        summary: 'Save credentials once in Main Settings to connect across Connected Accounts and WhatsApp Inbox.',
         bullets: [
-          'Open WhatsApp -> Knowledge & Cloud API tab -> fill `WhatsApp Phone Number ID` and `Permanent Access Token` -> Save Configuration.'
+          'Open Settings -> Integrations -> WhatsApp Business, paste your Meta App ID, App Secret, WABA ID, Phone Number ID, Permanent Access Token, and Verify Token.',
+          'Click Save Configuration, Test Credentials, and Verify Webhook to confirm healthy status.'
         ],
-        targetFields: ['WhatsApp Phone Number ID', 'Permanent Access Token']
+        targetFields: ['Meta App ID', 'Meta App Secret', 'WABA ID', 'Phone Number ID', 'Permanent Access Token']
       }
     ],
     troubleshooting: [
@@ -530,7 +548,7 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
       },
       {
         issue: 'Webhook verification failed (403)',
-        fix: 'Make sure Verify Token in Meta matches `WHATSAPP_VERIFY_TOKEN` (`social_manager_wa_token` by default) and your backend is publicly reachable via HTTPS.'
+        fix: 'Make sure the Verify Token configured in Meta matches the Verify Token saved for your number in Settings -> WhatsApp Business and your backend is reachable over HTTPS.'
       }
     ],
     testButtonLabel: 'Test WhatsApp Connection'
@@ -867,30 +885,58 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
     steps: [
       {
         id: 'gmail_1',
-        phase: 'Step 1 — Enable Gmail API & Create OAuth Client',
-        title: 'Configure Web Application OAuth in Google Cloud Console',
-        summary: 'Enable Gmail API and register the exact Authorized Redirect URI for SocialManager Email.',
+        phase: 'Step 1 — Create Project & Enable Gmail API',
+        title: 'Create your own Google Cloud project & enable Gmail API',
+        summary: 'Set up a dedicated Google Cloud project for Email Integration and enable the Gmail API.',
         bullets: [
-          'Open Google Cloud Console -> APIs & Services -> Library -> Enable Gmail API.',
-          'Under Credentials -> Create OAuth client ID (Web application), paste the exact Gmail OAuth Redirect URI below under Authorized redirect URIs.'
+          'Open Google Cloud Console (`console.cloud.google.com`), click the project selector at the top, and click New Project to create your own Google Cloud project.',
+          'With your new project selected, open APIs & Services -> Library, search for "Gmail API", and click Enable.'
+        ]
+      },
+      {
+        id: 'gmail_2',
+        phase: 'Step 2 — OAuth Consent Screen',
+        title: 'Configure the OAuth consent screen & Gmail scopes',
+        summary: 'Configure Google Auth Platform / OAuth consent screen and add test users while in Testing status.',
+        bullets: [
+          'Open APIs & Services -> OAuth consent screen (Google Auth Platform), choose External (or Internal for Google Workspace), and fill in your app name and support email.',
+          'Under Scopes / Data Access, ensure the Gmail scopes (`gmail.modify`, `gmail.send`) plus `userinfo.email` and `userinfo.profile` are configured.',
+          'While publishing status is Testing, add every Gmail address you plan to connect under Audience -> Test users.'
+        ]
+      },
+      {
+        id: 'gmail_3',
+        phase: 'Step 3 — Create OAuth 2.0 Credentials',
+        title: 'Create a Web Application OAuth 2.0 Client ID',
+        summary: 'Generate dedicated Google OAuth 2.0 Client ID and Client Secret credentials for Gmail Integration.',
+        bullets: [
+          'Open APIs & Services -> Credentials -> Create credentials -> OAuth client ID.',
+          'Select Application type: "Web application".',
+          'Under Authorized redirect URIs, click Add URI and paste the exact Gmail OAuth Redirect URI below.',
+          'Click Create and copy the generated Google OAuth Client ID and Google OAuth Client Secret.'
         ],
         copyItems: [
           { label: 'Gmail OAuth Redirect URI', dynamicUrlKey: 'gmailRedirectUri', hint: 'Must match character-for-character in Google Cloud Console' }
         ]
       },
       {
-        id: 'gmail_2',
-        phase: 'Step 2 — Save Credentials & Connect Multiple Gmail Accounts',
-        title: 'Save in Email Settings, then authorize each Gmail address',
-        summary: 'Your Google Client ID & Secret configure SocialManager once; each Gmail mailbox is authorized separately below.',
+        id: 'gmail_4',
+        phase: 'Step 4 — Connect SocialManager',
+        title: 'Provide your Gmail OAuth credentials & authorize mailboxes',
+        summary: 'Enter your dedicated Google OAuth Client ID & Secret in Main Settings once, then authorize one or more Gmail mailboxes.',
         bullets: [
-          'Enter Gmail Client ID and Client Secret inside Email Automation -> Accounts & Settings -> Gmail Integration Configuration and click Test Configuration.',
-          'If Google consent screen is in Testing mode, add every Gmail address you plan to connect under OAuth consent screen -> Test users.',
-          'Click Connect Gmail (and Connect Another Gmail Account for additional mailboxes).'
+          'Open Settings -> Gmail / Google Workspace, paste your Google OAuth Client ID and Google OAuth Client Secret, and click Save Configuration.',
+          'Click Test Gmail OAuth Configuration to verify your Gmail API OAuth setup.',
+          'Click Connect Gmail / Authorize Account (in Settings, Connected Accounts, or Email Automation) to sign in with Google.'
         ],
-        targetFields: ['Google OAuth Client ID', 'Google OAuth Client Secret']
+        targetFields: ['Google OAuth Client ID (Gmail API)', 'Google OAuth Client Secret (Gmail API)']
       }
     ],
+    videoTutorial: {
+      title: 'Need help? Watch the Gmail API setup video.',
+      url: 'https://drive.google.com/file/d/18EzyaF871O6CdN3BUSDHhpHo-T0dUZvv/view?usp=sharing',
+      buttonLabel: 'Watch Video Tutorial'
+    },
     troubleshooting: [
       {
         issue: 'Error 400: redirect_uri_mismatch',

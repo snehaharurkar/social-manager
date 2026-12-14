@@ -230,12 +230,14 @@ function getNextNodeId(nodes, edges, currentNode, branchOutcome = null) {
   return null;
 }
 
-async function executeAutomationRun(runId) {
-  const run = await queryOne('SELECT * FROM email_automation_runs WHERE id = $1', [runId]);
+async function executeAutomationRun(runId, expectedWorkspaceId = null) {
+  const run = expectedWorkspaceId
+    ? await queryOne('SELECT * FROM email_automation_runs WHERE id = $1 AND workspace_id = $2', [runId, expectedWorkspaceId])
+    : await queryOne('SELECT * FROM email_automation_runs WHERE id = $1', [runId]);
   if (!run || !['running', 'waiting'].includes(run.status)) return run;
   const wsId = run.workspace_id;
 
-  const wf = await queryOne('SELECT * FROM email_automations WHERE id = $1', [run.automation_id]);
+  const wf = await queryOne('SELECT * FROM email_automations WHERE id = $1 AND workspace_id = $2', [run.automation_id, wsId]);
   if (!wf) {
     await execute("UPDATE email_automation_runs SET status = 'failed', error_message = 'Automation deleted' WHERE id = $1", [runId]);
     return await queryOne('SELECT * FROM email_automation_runs WHERE id = $1', [runId]);

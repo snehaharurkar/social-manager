@@ -70,9 +70,9 @@ async function exchangeYouTubeCode(code, redirectUri, workspaceId = null) {
 }
 
 // Refresh Google access token using refresh_token
-async function refreshYouTubeAccessToken(refreshToken) {
-  const clientId = await getSetting('GOOGLE_CLIENT_ID');
-  const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET');
+async function refreshYouTubeAccessToken(refreshToken, workspaceId = null) {
+  const clientId = await getSetting('GOOGLE_CLIENT_ID', workspaceId);
+  const clientSecret = await getSetting('GOOGLE_CLIENT_SECRET', workspaceId);
 
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',

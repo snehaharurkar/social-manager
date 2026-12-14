@@ -13,7 +13,15 @@ import {
   Check,
   ExternalLink,
   X,
-  Radio
+  Radio,
+  User,
+  KeyRound,
+  Monitor,
+  Users,
+  LogOut,
+  ChevronDown,
+  Building2,
+  CheckCircle
 } from 'lucide-react';
 import { api } from '../api';
 import type { AppNotification } from '../types';
@@ -30,6 +38,11 @@ interface HeaderProps {
   onRefresh?: () => void;
   onToggleMobileMenu?: () => void;
   onNavigate?: (tab: string) => void;
+  currentUser?: any;
+  workspaces?: any[];
+  onOpenAccount?: (section?: 'profile' | 'password' | 'sessions' | 'workspace') => void;
+  onSwitchWorkspace?: (workspaceId: string) => void;
+  onLogout?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -42,16 +55,23 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenCopilot,
   onRefresh,
   onToggleMobileMenu,
-  onNavigate
+  onNavigate,
+  currentUser,
+  workspaces = [],
+  onOpenAccount,
+  onSwitchWorkspace,
+  onLogout
 }) => {
   const [syncing, setSyncing] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [activeCategory, setActiveCategory] = useState<'all' | 'unread' | 'publishing' | 'calling' | 'system'>('all');
   const [loadingNotifications, setLoadingNotifications] = useState(false);
 
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
 
   const fetchNotifications = async () => {
     try {
@@ -75,14 +95,17 @@ export const Header: React.FC<HeaderProps> = ({
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setNotificationsOpen(false);
       }
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
     };
-    if (notificationsOpen) {
+    if (notificationsOpen || userMenuOpen) {
       document.addEventListener('mousedown', handleClickOutside);
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, [notificationsOpen]);
+  }, [notificationsOpen, userMenuOpen]);
 
   const handleSync = async () => {
     setSyncing(true);
@@ -428,6 +451,114 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="hidden sm:inline">Schedule Post</span>
             <span className="sm:hidden">Post</span>
           </button>
+        )}
+
+        {/* Authenticated User & Workspace Menu */}
+        {currentUser && (
+          <div className="relative" ref={userMenuRef}>
+            <button
+              type="button"
+              onClick={() => setUserMenuOpen((prev) => !prev)}
+              aria-label="Account and Workspace Menu"
+              className="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl border border-slate-200/90 bg-white hover:bg-slate-50 transition"
+            >
+              <span className="w-7 h-7 rounded-lg bg-indigo-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                {String(currentUser.displayName || currentUser.email || currentUser.username || 'U').trim().charAt(0).toUpperCase()}
+              </span>
+              <div className="hidden lg:block text-left leading-tight max-w-[130px]">
+                <p className="text-xs font-semibold text-slate-800 truncate">{currentUser.displayName || currentUser.username}</p>
+                <p className="text-[10px] text-slate-500 truncate capitalize">{currentUser.workspaceName || currentUser.role}</p>
+              </div>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            </button>
+
+            {userMenuOpen && (
+              <div className="absolute right-0 mt-2 w-64 bg-white border border-slate-200 rounded-2xl shadow-xl z-50 overflow-hidden py-1.5">
+                <div className="px-3.5 py-2.5 border-b border-slate-100">
+                  <p className="text-xs font-bold text-slate-900 truncate">{currentUser.displayName || currentUser.username}</p>
+                  <p className="text-[11px] text-slate-500 truncate">{currentUser.email || `@${currentUser.username}`}</p>
+                  <span className="mt-1.5 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 capitalize">
+                    {currentUser.role}
+                  </span>
+                </div>
+
+                {workspaces.length > 1 && onSwitchWorkspace && (
+                  <div className="py-1.5 border-b border-slate-100">
+                    <p className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Switch Workspace</p>
+                    {workspaces.map((ws) => (
+                      <button
+                        key={ws.id}
+                        type="button"
+                        onClick={() => {
+                          setUserMenuOpen(false);
+                          if (ws.id !== currentUser.workspaceId) onSwitchWorkspace(ws.id);
+                        }}
+                        className="w-full px-3.5 py-1.5 text-left text-xs flex items-center justify-between hover:bg-slate-50 text-slate-700"
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span className="truncate">{ws.name}</span>
+                        </span>
+                        {ws.id === currentUser.workspaceId && <CheckCircle className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="py-1">
+                  {onOpenAccount && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => { setUserMenuOpen(false); onOpenAccount('profile'); }}
+                        className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5"
+                      >
+                        <User className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Account Settings</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setUserMenuOpen(false); onOpenAccount('password'); }}
+                        className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Change Password</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setUserMenuOpen(false); onOpenAccount('sessions'); }}
+                        className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5"
+                      >
+                        <Monitor className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Active Sessions</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setUserMenuOpen(false); onOpenAccount('workspace'); }}
+                        className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5"
+                      >
+                        <Users className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Workspace & Team</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {onLogout && (
+                  <div className="pt-1 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => { setUserMenuOpen(false); onLogout(); }}
+                      className="w-full px-3.5 py-2 text-left text-xs font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
       </div>
     </header>

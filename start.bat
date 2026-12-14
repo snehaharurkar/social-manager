@@ -38,17 +38,20 @@ if errorlevel 1 (
     goto :fail
 )
 
-REM --- Read PORT and PostgreSQL hints from .env ---
+REM --- Read PORT, NODE_ENV and PostgreSQL hints from .env ---
 set "APP_PORT=5000"
 set "DB_PORT=5432"
 set "DOCKER_PG_PORT=5433"
+set "ENV_NODE_ENV="
 set "SM_ENV_FILE=%PROJECT_DIR%\.env"
-for /f "usebackq tokens=1,2,3 delims=|" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$appPort='5000'; $dbPort='5432'; $dockerPort='5433'; try { foreach($l in [System.IO.File]::ReadAllLines($env:SM_ENV_FILE)){ if($l -match '^\s*PORT\s*=\s*(\d+)\s*$'){ $appPort=$Matches[1] }; if($l -match '^\s*POSTGRES_PORT\s*=\s*(\d+)\s*$'){ $dockerPort=$Matches[1] }; if($l -match '^\s*PGPORT\s*=\s*(\d+)\s*$'){ $dbPort=$Matches[1] }; if($l -match '^\s*DATABASE_URL\s*=.*:(\d+)(/|\?|$)'){ $dbPort=$Matches[1] } } } catch {}; ('{0}|{1}|{2}' -f $appPort,$dbPort,$dockerPort)"`) do (
+for /f "usebackq tokens=1,2,3,4 delims=|" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$appPort='5000'; $dbPort='5432'; $dockerPort='5433'; $nodeEnv=''; try { foreach($l in [System.IO.File]::ReadAllLines($env:SM_ENV_FILE)){ if($l -match '^\s*PORT\s*=\s*(\d+)\s*$'){ $appPort=$Matches[1] }; if($l -match '^\s*POSTGRES_PORT\s*=\s*(\d+)\s*$'){ $dockerPort=$Matches[1] }; if($l -match '^\s*PGPORT\s*=\s*(\d+)\s*$'){ $dbPort=$Matches[1] }; if($l -match '^\s*DATABASE_URL\s*=.*:(\d+)(/|\?|$)'){ $dbPort=$Matches[1] }; if($l -match '^\s*NODE_ENV\s*=\s*([A-Za-z0-9_-]+)\s*$'){ $nodeEnv=$Matches[1] } } } catch {}; ('{0}|{1}|{2}|{3}' -f $appPort,$dbPort,$dockerPort,$nodeEnv)"`) do (
     set "APP_PORT=%%A"
     set "DB_PORT=%%B"
     set "DOCKER_PG_PORT=%%C"
+    set "ENV_NODE_ENV=%%D"
 )
 set "SM_ENV_FILE="
+if "!ENV_NODE_ENV!"=="" if not defined NODE_ENV set "NODE_ENV=development"
 
 REM --- 2. Check PostgreSQL connectivity directly first (Docker is optional) ---
 echo Checking PostgreSQL connection...

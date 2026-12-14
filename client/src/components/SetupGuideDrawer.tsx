@@ -12,7 +12,8 @@ import {
   ShieldAlert,
   Wrench,
   RotateCcw,
-  ArrowRight
+  ArrowRight,
+  Play
 } from 'lucide-react';
 import {
   INTEGRATION_GUIDES,
@@ -442,6 +443,39 @@ export const SetupGuideDrawer: React.FC<SetupGuideDrawerProps> = ({
               );
             })}
           </div>
+
+          {/* Video Tutorial Card */}
+          {guide.videoTutorial && (
+            <div
+              data-testid="guide-video-tutorial-card"
+              className="rounded-2xl border border-indigo-200/80 bg-indigo-50/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                  <Play className="w-4 h-4 fill-indigo-600/20" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-900 leading-snug">
+                    {guide.videoTutorial.title}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Step-by-step video walkthrough (opens in a new tab).
+                  </p>
+                </div>
+              </div>
+
+              <a
+                href={guide.videoTutorial.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-2xs transition shrink-0 w-full sm:w-auto"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>{guide.videoTutorial.buttonLabel}</span>
+                <ExternalLink className="w-3 h-3 opacity-85" />
+              </a>
+            </div>
+          )}
 
           {/* Troubleshooting Accordion */}
           {guide.troubleshooting.length > 0 && (
