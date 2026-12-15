@@ -100,7 +100,15 @@ describe('publishing notification routing', () => {
       include_link_preview: false,
       template: '{platform} publishing failed'
     }]);
-    queryOne.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 9, status: 'sent' });
+    // Answer only the dedup lookups (bot routing also uses queryOne now).
+    let dedupLookups = 0;
+    queryOne.mockImplementation(async (sql) => {
+      if (String(sql).includes('FROM telegram_notification_logs')) {
+        dedupLookups += 1;
+        return dedupLookups === 1 ? null : { id: 9, status: 'sent' };
+      }
+      return null;
+    });
 
     await triggerNotificationEvent('post_failed', { workspaceId: WORKSPACE_ID, postId: 57 }, { workspaceId: WORKSPACE_ID });
     const retry = await triggerNotificationEvent('post_failed', { workspaceId: WORKSPACE_ID, postId: 57 }, { workspaceId: WORKSPACE_ID });

@@ -76,13 +76,16 @@ function verifyMetaHmacSignature(req, secrets = []) {
   return { valid: false, status: 401, reason: 'Invalid X-Hub-Signature-256 HMAC signature.' };
 }
 
-async function verifyTelegramWebhookRequest(req, botSecret = '', workspaceId = DEFAULT_WORKSPACE_ID) {
-  const configuredSecrets = [
-    botSecret,
-    await getSetting('TELEGRAM_WEBHOOK_SECRET', workspaceId),
-    process.env.TELEGRAM_WEBHOOK_SECRET,
-    process.env.WEBHOOK_SHARED_SECRET
-  ].map((s) => String(s || '').trim()).filter(Boolean);
+async function verifyTelegramWebhookRequest(req, botSecret = '', workspaceId = DEFAULT_WORKSPACE_ID, { exclusive = false } = {}) {
+  // exclusive: the bot has its own secret, so shared/workspace secrets are not accepted.
+  const configuredSecrets = (exclusive && String(botSecret || '').trim()
+    ? [botSecret]
+    : [
+        botSecret,
+        await getSetting('TELEGRAM_WEBHOOK_SECRET', workspaceId),
+        process.env.TELEGRAM_WEBHOOK_SECRET,
+        process.env.WEBHOOK_SHARED_SECRET
+      ]).map((s) => String(s || '').trim()).filter(Boolean);
 
   if (configuredSecrets.length === 0) {
     if (isWebhookStrictMode()) {

@@ -30,6 +30,67 @@ const { logger } = require('./logger');
 const TG_API_BASE = 'https://api.telegram.org';
 const activePollers = new Map();
 
+// ---------------------------------------------------------------------------
+// Multi-bot architecture
+//   * SHARED per workspace: knowledge base, course-enquiry flow (menus, topics,
+//     commands with an empty bot_channel_id), AI generation settings (TELEGRAM_*
+//     settings rows) and fallback logic. Every connected bot uses these.
+//   * PER BOT (channels row + channels.metadata): token, identity, destinations,
+//     conversations/leads, polling offset, webhook secret, status, and optional
+//     overrides (welcome message, brand name, human-support contact, alert chat).
+// A blank per-bot value always means "inherit the shared value".
+// ---------------------------------------------------------------------------
+
+// Per-bot fields a bot may override. Everything else is shared-only.
+const BOT_OVERRIDE_FIELDS = ['welcomeMessage', 'brandName', 'handoffMessage', 'notifyChatId'];
+const BOT_HUMAN_HELP_FIELDS = ['name', 'phone', 'email', 'handle'];
+// Legacy per-bot AI overrides from before the shared architecture. Still honoured
+// when non-blank so existing bots keep behaving exactly as before, but new bots
+// never get them and the UI offers to move them into the shared settings.
+const LEGACY_AI_OVERRIDE_FIELDS = ['provider', 'model', 'personality', 'style', 'fallbackMessage', 'knowledgeBase', 'handoffKeywords'];
+
+function nonBlank(value) {
+  if (value === undefined || value === null) return '';
+  return String(value).trim() ? String(value) : '';
+}
+
+async function listActiveTelegramBots(wsId) {
+  return await query(
+    "SELECT id FROM channels WHERE workspace_id = $1 AND platform = 'telegram' AND status = 'active' ORDER BY created_at ASC",
+    [wsId]
+  );
+}
+
+/**
+ * The bot used when an outbound send/alert names no bot: the workspace's explicit
+ * TELEGRAM_DEFAULT_BOT_ID if it is an active bot, otherwise the only active bot.
+ * With several bots and no explicit default it returns null — we never silently
+ * pick "the oldest bot".
+ */
+async function resolveDefaultTelegramBotId(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const bots = await listActiveTelegramBots(wsId);
+  if (bots.length === 0) return null;
+  const configured = String((await getSetting('TELEGRAM_DEFAULT_BOT_ID', wsId)) || '').trim();
+  if (configured && bots.some((b) => String(b.id) === configured)) return configured;
+  return bots.length === 1 ? String(bots[0].id) : null;
+}
+
+/**
+ * The workspace-level TELEGRAM_BOT_TOKEN is a leftover from single-bot setups. It
+ * is only used while the workspace has no bot rows at all, so one bot's token can
+ * never be used to send on behalf of another bot.
+ */
+async function getLegacyBotToken(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const anyBot = await queryOne(
+    "SELECT 1 FROM channels WHERE workspace_id = $1 AND platform = 'telegram' LIMIT 1",
+    [wsId]
+  );
+  if (anyBot) return '';
+  return ((await getLegacyBotToken(wsId)) || '').trim();
+}
+
 async function resolveBotChannelRow({ botChannelId = null, destinationId = null, workspaceId = null } = {}) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   if (destinationId) {
@@ -58,11 +119,39 @@ async function resolveBotChannelRow({ botChannelId = null, destinationId = null,
     return { bot: bot || null, dest: null };
   }
 
+  const defaultBotId = await resolveDefaultTelegramBotId(wsId);
+  if (!defaultBotId) return { bot: null, dest: null };
   const fallback = await queryOne(
-    "SELECT * FROM channels WHERE workspace_id = $1 AND platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1",
-    [wsId]
+    "SELECT * FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram'",
+    [defaultBotId, wsId]
   );
   return { bot: decryptChannelRow(fallback) || null, dest: null };
+}
+
+async function getSharedTelegramSettings(workspaceId = null) {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const get = async (key) => (await getSetting(key, wsId)) || '';
+  return {
+    autoReplyEnabled: await get('TELEGRAM_AUTO_REPLY_ENABLED'),
+    autoWelcomeMenu: await get('TELEGRAM_AUTO_WELCOME_MENU'),
+    provider: await get('TELEGRAM_AI_PROVIDER'),
+    model: await get('TELEGRAM_AI_MODEL'),
+    personality: await get('TELEGRAM_BOT_PERSONALITY'),
+    style: await get('TELEGRAM_BOT_STYLE'),
+    welcomeMessage: await get('TELEGRAM_BOT_WELCOME'),
+    fallbackMessage: await get('TELEGRAM_BOT_FALLBACK'),
+    knowledgeBase: (await get('TELEGRAM_KNOWLEDGE_BASE')) || (await get('WHATSAPP_KNOWLEDGE_BASE')),
+    handoffKeywords: await get('TELEGRAM_HUMAN_HANDOFF_KEYWORDS'),
+    handoffMessage: await get('TELEGRAM_HUMAN_HANDOFF_MESSAGE'),
+    brandName: await get('BRAND_NAME'),
+    notifyChatId: await get('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID'),
+    humanHelp: {
+      name: await get('TELEGRAM_HUMAN_HELP_NAME'),
+      phone: await get('TELEGRAM_HUMAN_HELP_PHONE'),
+      email: await get('TELEGRAM_HUMAN_HELP_EMAIL'),
+      handle: await get('TELEGRAM_HUMAN_HELP_HANDLE')
+    }
+  };
 }
 
 async function getBotAiConfig(botChannelId = null, workspaceId = null) {
@@ -83,10 +172,15 @@ async function getBotAiConfig(botChannelId = null, workspaceId = null) {
     }
   }
 
+  const shared = await getSharedTelegramSettings(wsId);
+
   const enabledFlag = (value, fallback = true) => {
     if (value === undefined || value === null || value === '') return fallback;
     return !['0', 'false', 'off', 'no'].includes(String(value).trim().toLowerCase());
   };
+  // Blank per-bot value => inherit shared value => built-in default.
+  const pick = (botValue, sharedValue, builtIn = '') => nonBlank(botValue) || nonBlank(sharedValue) || builtIn;
+  const botHelp = ai.humanHelp && typeof ai.humanHelp === 'object' ? ai.humanHelp : {};
 
   return {
     botName: botDisplayName,
@@ -95,25 +189,33 @@ async function getBotAiConfig(botChannelId = null, workspaceId = null) {
         ? enabledFlag(ai.autoReplyEnabled)
         : meta.autoReplyEnabled !== undefined
           ? enabledFlag(meta.autoReplyEnabled)
-          : enabledFlag(await getSetting('TELEGRAM_AUTO_REPLY_ENABLED', wsId)),
+          : enabledFlag(shared.autoReplyEnabled),
     autoWelcomeMenu:
       ai.autoWelcomeMenu !== undefined
         ? enabledFlag(ai.autoWelcomeMenu, true)
         : meta.autoWelcomeMenu !== undefined
           ? enabledFlag(meta.autoWelcomeMenu, true)
-          : enabledFlag(await getSetting('TELEGRAM_AUTO_WELCOME_MENU', wsId), true),
-    provider: ai.provider || (await getSetting('TELEGRAM_AI_PROVIDER', wsId)) || 'auto',
-    model: ai.model !== undefined ? ai.model : ((await getSetting('TELEGRAM_AI_MODEL', wsId)) || ''),
-    personality: ai.personality || (await getSetting('TELEGRAM_BOT_PERSONALITY', wsId)) || 'Helpful, concise, knowledgeable brand assistant.',
-    style: ai.style || (await getSetting('TELEGRAM_BOT_STYLE', wsId)) || 'conversational',
-    welcomeMessage: ai.welcomeMessage || (await getSetting('TELEGRAM_BOT_WELCOME', wsId)) || 'Welcome to VirajeTech! 👋\n\nExplore our courses, learn about our training programs, or connect with our team.\n\nHow can we assist you today?',
-    fallbackMessage: ai.fallbackMessage || (await getSetting('TELEGRAM_BOT_FALLBACK', wsId)) || 'I don\'t have those exact details right now. Please connect with our admissions team via Talk to Human, or tap Main Menu to explore other options.',
-    knowledgeBase:
-      ai.knowledgeBase !== undefined
-        ? ai.knowledgeBase
-        : ((await getSetting('TELEGRAM_KNOWLEDGE_BASE', wsId)) || (await getSetting('WHATSAPP_KNOWLEDGE_BASE', wsId)) || ''),
-    handoffKeywords: ai.handoffKeywords !== undefined ? ai.handoffKeywords : ((await getSetting('TELEGRAM_HUMAN_HANDOFF_KEYWORDS', wsId)) || ''),
-    handoffMessage: ai.handoffMessage !== undefined ? ai.handoffMessage : ((await getSetting('TELEGRAM_HUMAN_HANDOFF_MESSAGE', wsId)) || '')
+          : enabledFlag(shared.autoWelcomeMenu, true),
+    provider: pick(ai.provider, shared.provider, 'auto'),
+    model: pick(ai.model, shared.model, ''),
+    personality: pick(ai.personality, shared.personality, 'Helpful, concise, knowledgeable brand assistant.'),
+    style: pick(ai.style, shared.style, 'conversational'),
+    welcomeMessage: pick(ai.welcomeMessage, shared.welcomeMessage, 'Welcome to VirajeTech! 👋\n\nExplore our courses, learn about our training programs, or connect with our team.\n\nHow can we assist you today?'),
+    fallbackMessage: pick(ai.fallbackMessage, shared.fallbackMessage, 'I don\'t have those exact details right now. Please connect with our admissions team via Talk to Human, or tap Main Menu to explore other options.'),
+    knowledgeBase: pick(ai.knowledgeBase, shared.knowledgeBase, ''),
+    handoffKeywords: pick(ai.handoffKeywords, shared.handoffKeywords, ''),
+    handoffMessage: pick(ai.handoffMessage, shared.handoffMessage, ''),
+    brandName: pick(ai.brandName, shared.brandName, ''),
+    notifyChatId: pick(ai.notifyChatId, shared.notifyChatId, ''),
+    humanHelp: {
+      name: pick(botHelp.name, shared.humanHelp.name, ''),
+      phone: pick(botHelp.phone, shared.humanHelp.phone, ''),
+      email: pick(botHelp.email, shared.humanHelp.email, ''),
+      handle: pick(botHelp.handle, shared.humanHelp.handle, '')
+    },
+    // Which legacy AI fields this bot still overrides (shown in the UI so the user
+    // can move them into the shared settings).
+    legacyOverrides: LEGACY_AI_OVERRIDE_FIELDS.filter((f) => nonBlank(ai[f]))
   };
 }
 
@@ -144,7 +246,7 @@ async function verifyTelegramChannel(channelId, customToken = null, workspaceId 
     throw new Error('Telegram Channel ID is required.');
   }
   const wsId = getCurrentWorkspaceId(workspaceId);
-  const token = (customToken || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || (await getLegacyBotToken(wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured. Please connect your bot first.');
   }
@@ -334,10 +436,12 @@ async function normalizeTargetChatId(channelOrChatId, workspaceId = null) {
 
 async function sendTelegramMessage(chatId, text, customToken = null, options = {}) {
   const wsId = getCurrentWorkspaceId(options.workspaceId);
-  const resolved = !customToken && (options.botChannelId || options.destinationId)
+  // Without an explicit token always resolve a bot row (named bot, destination's
+  // bot, or the workspace default bot) so a send never borrows another bot's token.
+  const resolved = !customToken
     ? await resolveBotChannelRow({ botChannelId: options.botChannelId, destinationId: options.destinationId, workspaceId: wsId })
     : { bot: null };
-  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getLegacyBotToken(wsId)) || '').trim();
   const botChanId = options.botChannelId || resolved.bot?.id || '';
   const replyMarkup = buildTelegramReplyMarkup(options.replyMarkup);
   const replyMarkupJson = replyMarkup ? JSON.stringify(replyMarkup) : null;
@@ -604,7 +708,7 @@ async function sendTelegramMediaGroup({
   const resolved = !customToken || botChannelId || destinationId
     ? await resolveBotChannelRow({ botChannelId, destinationId, workspaceId: wsId })
     : { bot: null, dest: null };
-  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getLegacyBotToken(wsId)) || '').trim();
   if (!token) throw new Error('Telegram Bot Token is not configured. Please connect your bot first.');
 
   const rawChat = chatId || resolved.dest?.chat_id || '';
@@ -717,7 +821,7 @@ async function sendRichTelegramMessage({
   const resolved = !customToken || botChannelId || destinationId
     ? await resolveBotChannelRow({ botChannelId, destinationId, workspaceId: wsId })
     : { bot: null, dest: null };
-  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getLegacyBotToken(wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured. Please connect your bot first.');
   }
@@ -934,7 +1038,7 @@ async function sendTelegramPoll({
   const resolved = !customToken || botChannelId || destinationId
     ? await resolveBotChannelRow({ botChannelId, destinationId, workspaceId: wsId })
     : { bot: null, dest: null };
-  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getLegacyBotToken(wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured.');
   }
@@ -1056,7 +1160,7 @@ async function sendTelegramPoll({
 
 async function publishToTelegram(channelOrChatId, { title, content, mediaUrl, mediaType, mediaItems = [], disableLinkPreview = false, replyMarkup = null }, customToken = null, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
-  const token = (customToken || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || (await getLegacyBotToken(wsId)) || '').trim();
   if (!token) {
     throw new Error('Telegram Bot Token is not configured. Please connect your bot first in Connected Accounts.');
   }
@@ -1142,10 +1246,11 @@ async function getHumanEscalationMessage(senderName, botChannelId = null, worksp
   const wsId = getCurrentWorkspaceId(workspaceId);
   const cfg = await getBotAiConfig(botChannelId, wsId);
   const custom = (cfg.handoffMessage || '').trim();
-  const helpName = (await getSetting('TELEGRAM_HUMAN_HELP_NAME', wsId)) || 'Admissions & Support Team';
-  let helpPhone = (await getSetting('TELEGRAM_HUMAN_HELP_PHONE', wsId)) || '';
-  let helpEmail = (await getSetting('TELEGRAM_HUMAN_HELP_EMAIL', wsId)) || '';
-  const helpHandle = (await getSetting('TELEGRAM_HUMAN_HELP_HANDLE', wsId)) || '';
+  // Per-bot human-support contact, falling back field by field to the shared contact.
+  const helpName = cfg.humanHelp?.name || 'Admissions & Support Team';
+  let helpPhone = cfg.humanHelp?.phone || '';
+  let helpEmail = cfg.humanHelp?.email || '';
+  const helpHandle = cfg.humanHelp?.handle || '';
 
   if ((!helpPhone || !helpEmail) && typeof messagingKnowledge.extractVerifiedContactDetails === 'function') {
     const verified = await messagingKnowledge.extractVerifiedContactDetails({ workspaceId: wsId }).catch(() => ({}));
@@ -1174,7 +1279,7 @@ async function getHumanEscalationMessage(senderName, botChannelId = null, worksp
 async function syncTelegramBotCommands(customToken = null, botChannelId = null, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const resolved = !customToken ? await resolveBotChannelRow({ botChannelId, workspaceId: wsId }) : { bot: null };
-  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getLegacyBotToken(wsId)) || '').trim();
   const effectiveBotId = botChannelId || resolved.bot?.id || '';
   if (!token) {
     throw new Error('Telegram Bot Token is not configured.');
@@ -1582,7 +1687,7 @@ ${combinedKb}`;
 async function renderCommandResponse(template, senderName, botChannelId = null, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const cfg = await getBotAiConfig(botChannelId, wsId);
-  const brandName = (await getSetting('BRAND_NAME', wsId)) || cfg.botName || 'SocialManager';
+  const brandName = cfg.brandName || cfg.botName || 'SocialManager';
   const botKey = botChannelId ? String(botChannelId) : '';
   const activeCmds = botKey
     ? await query(
@@ -1870,7 +1975,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
   }
   const effectiveBotKey = botKey || (botRow ? String(botRow.id) : '');
   const participantId = telegramUserId ? String(telegramUserId) : null;
-  const legacyToken = !effectiveBotKey && !botRow ? (await getSetting('TELEGRAM_BOT_TOKEN', wsId) || '').trim() : '';
+  const legacyToken = !effectiveBotKey && !botRow ? (await getLegacyBotToken(wsId) || '').trim() : '';
   if (!effectiveBotKey && !botRow && !legacyToken) {
     logger.warn('telegram_inbound_ignored', { reason: 'bot_not_found', workspaceId: wsId });
     return { status: 'bot_not_found' };
@@ -2616,7 +2721,7 @@ async function processTelegramUpdate(update, botChannelId = '', customToken = nu
     : { bot: null };
   const effectiveBotChannelId = botChannelId || (resolved.bot?.id ? String(resolved.bot.id) : '');
   const wsId = getCurrentWorkspaceId(workspaceId || resolved.bot?.workspace_id);
-  const token = (customToken || resolved.bot?.access_token || (await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
+  const token = (customToken || resolved.bot?.access_token || (await getLegacyBotToken(wsId)) || '').trim();
   const botUsername = botUsernameOverride || resolved.bot?.username?.replace(/^@/, '') || (await getSetting('TELEGRAM_BOT_USERNAME', wsId));
   const updateType = update.callback_query
     ? 'callback_query'
@@ -2954,8 +3059,14 @@ function startBotPolling(botRow) {
   const botKey = String(botRow.id);
   if (activePollers.has(botKey)) return;
 
-  const controller = new AbortController();
   const meta = parseJsonField(botRow.metadata, {});
+  if (meta.deliveryMode === 'webhook') {
+    // This bot receives updates through its own webhook; Telegram rejects getUpdates
+    // while a webhook is set, so do not poll it.
+    logger.info('telegram_poller_skipped', { reason: 'webhook_mode', botChannelId: botKey });
+    return;
+  }
+  const controller = new AbortController();
   const botId = meta.botId ? String(meta.botId) : String(botRow.platform_id || botKey);
   const botUsername = botRow.username ? botRow.username.replace(/^@/, '') : meta.botUsername || null;
   const wsId = getCurrentWorkspaceId(botRow.workspace_id);
@@ -2995,7 +3106,7 @@ function startBotPolling(botRow) {
           }
           token = fresh.access_token;
         } else {
-          token = await getSetting('TELEGRAM_BOT_TOKEN', wsId);
+          token = await getLegacyBotToken(wsId);
           if (!token) {
             logger.warn('telegram_poller_stopped', {
               reason: 'legacy_token_missing',
@@ -3028,7 +3139,22 @@ function startBotPolling(botRow) {
         if (Array.isArray(data.result) && data.result.length > 0) {
           for (const update of data.result) {
             try {
-              await processTelegramUpdate(update, botKey === 'legacy' ? '' : botKey, token, botUsername, wsId);
+              // Same replay key the webhook route uses, so an update is handled once per
+              // bot even if a worker restarts before the offset is saved, or if the bot
+              // briefly receives the same update over webhook and polling.
+              const { registerWebhookEvent } = require('../middleware/webhookSecurity');
+              const isFresh = update.update_id === undefined || update.update_id === null
+                ? true
+                : await registerWebhookEvent('telegram', `tg_${botKey === 'legacy' ? 'default' : botKey}_${update.update_id}`, 24 * 60 * 60 * 1000, wsId);
+              if (!isFresh) {
+                logger.info('telegram_update_ignored', {
+                  reason: 'duplicate_update',
+                  botChannelId: botKey === 'legacy' ? null : botKey,
+                  updateId: update.update_id
+                });
+              } else {
+                await processTelegramUpdate(update, botKey === 'legacy' ? '' : botKey, token, botUsername, wsId);
+              }
             } catch (err) {
               logger.error('telegram_update_processing_failed', {
                 botChannelId: botKey === 'legacy' ? null : botKey,
@@ -3142,6 +3268,12 @@ module.exports = {
   verifyTelegramBot,
   verifyTelegramChannel,
   resolveBotChannelRow,
+  resolveDefaultTelegramBotId,
+  getLegacyBotToken,
+  getSharedTelegramSettings,
+  BOT_OVERRIDE_FIELDS,
+  BOT_HUMAN_HELP_FIELDS,
+  LEGACY_AI_OVERRIDE_FIELDS,
   resolveUploadPath,
   getBotAiConfig,
   buildTelegramReplyMarkup,

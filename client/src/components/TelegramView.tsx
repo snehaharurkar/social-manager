@@ -79,6 +79,26 @@ function classifyKnowledgeDocument(source: KnowledgeSource): 'course' | 'company
   return 'course';
 }
 
+// Per-bot form state from a bot row: only the bot's OWN overrides, never the
+// effective (shared) values, so saving a bot never copies shared settings into it.
+function botOverrideForm(bot: any): Record<string, any> {
+  const o = (bot && bot.botOverrides) || {};
+  return {
+    autoReplyEnabled: bot ? bot.aiConfig?.autoReplyEnabled !== false : true,
+    autoWelcomeMenu: bot ? bot.aiConfig?.autoWelcomeMenu !== false : true,
+    welcomeMessage: o.welcomeMessage || '',
+    brandName: o.brandName || '',
+    handoffMessage: o.handoffMessage || '',
+    notifyChatId: o.notifyChatId || '',
+    humanHelp: {
+      name: o.humanHelp?.name || '',
+      phone: o.humanHelp?.phone || '',
+      email: o.humanHelp?.email || '',
+      handle: o.humanHelp?.handle || ''
+    }
+  };
+}
+
 export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overview' }) => {
   const [activeTab, setActiveTab] = useState<TelegramSectionTab>(() => normalizeTelegramTab(initialTab));
   const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
@@ -149,6 +169,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
   // Commands & AI Settings
   const [commands, setCommands] = useState<any[]>([]);
   const [newCmd, setNewCmd] = useState({ command: '', description: '', response_text: '' });
+  const [newCmdScope, setNewCmdScope] = useState<'shared' | 'bot'>('shared');
   const [syncingCommands, setSyncingCommands] = useState(false);
   const [settingsForm, setSettingsForm] = useState<Record<string, string>>({});
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
@@ -158,19 +179,8 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
   // Per-Bot AI Configuration Form (when configuring a connected bot)
   const [configBotId, setConfigBotId] = useState<string>('');
   const [botCustomLabel, setBotCustomLabel] = useState('');
-  const [botAiForm, setBotAiForm] = useState<Record<string, any>>({
-    autoReplyEnabled: true,
-    autoWelcomeMenu: true,
-    provider: 'auto',
-    model: '',
-    style: 'conversational',
-    personality: '',
-    welcomeMessage: '',
-    knowledgeBase: '',
-    fallbackMessage: '',
-    handoffKeywords: '',
-    handoffMessage: ''
-  });
+  // Holds ONLY this bot's own overrides (blank = use the shared value).
+  const [botAiForm, setBotAiForm] = useState<Record<string, any>>(botOverrideForm(null));
 
   const showToast = (type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
@@ -237,19 +247,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
       if (targetConfigBot) {
         setConfigBotId(targetConfigBot.id);
         setBotCustomLabel(targetConfigBot.custom_label || targetConfigBot.display_name || '');
-        setBotAiForm({
-          autoReplyEnabled: targetConfigBot.aiConfig?.autoReplyEnabled !== false,
-          autoWelcomeMenu: targetConfigBot.aiConfig?.autoWelcomeMenu !== false,
-          provider: targetConfigBot.aiConfig?.provider || 'auto',
-          model: targetConfigBot.aiConfig?.model || '',
-          style: targetConfigBot.aiConfig?.style || 'conversational',
-          personality: targetConfigBot.aiConfig?.personality || '',
-          welcomeMessage: targetConfigBot.aiConfig?.welcomeMessage || '',
-          knowledgeBase: targetConfigBot.aiConfig?.knowledgeBase || '',
-          fallbackMessage: targetConfigBot.aiConfig?.fallbackMessage || '',
-          handoffKeywords: targetConfigBot.aiConfig?.handoffKeywords || '',
-          handoffMessage: targetConfigBot.aiConfig?.handoffMessage || ''
-        });
+        setBotAiForm(botOverrideForm(targetConfigBot));
       }
 
       if (!selectedChatId && convsRes.length > 0) {
@@ -273,19 +271,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
     const found = bots.find(b => b.id === configBotId);
     if (found) {
       setBotCustomLabel(found.custom_label || found.display_name || '');
-      setBotAiForm({
-        autoReplyEnabled: found.aiConfig?.autoReplyEnabled !== false,
-        autoWelcomeMenu: found.aiConfig?.autoWelcomeMenu !== false,
-        provider: found.aiConfig?.provider || 'auto',
-        model: found.aiConfig?.model || '',
-        style: found.aiConfig?.style || 'conversational',
-        personality: found.aiConfig?.personality || '',
-        welcomeMessage: found.aiConfig?.welcomeMessage || '',
-        knowledgeBase: found.aiConfig?.knowledgeBase || '',
-        fallbackMessage: found.aiConfig?.fallbackMessage || '',
-        handoffKeywords: found.aiConfig?.handoffKeywords || '',
-        handoffMessage: found.aiConfig?.handoffMessage || ''
-      });
+      setBotAiForm(botOverrideForm(found));
       api.getTelegramCommands(found.id).then(setCommands).catch(() => {});
     }
   }, [configBotId]);
@@ -523,7 +509,8 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
     e.preventDefault();
     if (!newCmd.command.trim() || !newCmd.response_text.trim()) return;
     try {
-      const targetBot = configBotId || (selectedBotId !== 'all' ? selectedBotId : '');
+      // Commands are shared by all bots unless "this bot only" is chosen.
+      const targetBot = newCmdScope === 'bot' ? (configBotId || (selectedBotId !== 'all' ? selectedBotId : '')) : '';
       await api.saveTelegramCommand({ ...newCmd, bot_channel_id: targetBot });
       setNewCmd({ command: '', description: '', response_text: '' });
       showToast('ok', 'Command saved! Click "Sync to Telegram" to publish menu to Bot API.');
@@ -550,22 +537,25 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
     e.preventDefault();
     setSavingSettings(true);
     try {
+      // 1) Shared settings: apply to every bot.
+      const payload: Record<string, string> = { ...settingsForm };
+      if (botTokenInput.trim()) {
+        payload.TELEGRAM_BOT_TOKEN = botTokenInput.trim();
+      } else {
+        delete payload.TELEGRAM_BOT_TOKEN;
+      }
+      await api.saveTelegramSettings(payload);
+      setBotTokenInput('');
+
+      // 2) This bot's own overrides (blank fields inherit the shared value).
       if (configBotId && bots.some(b => b.id === configBotId)) {
         await api.saveTelegramBotSettings(configBotId, {
           custom_label: botCustomLabel.trim() || undefined,
           aiConfig: botAiForm
         });
-        showToast('ok', `Saved AI configuration for "${botCustomLabel || configBotId}"!`);
+        showToast('ok', `Saved shared settings and "${botCustomLabel || configBotId}" settings!`);
       } else {
-        const payload: Record<string, string> = { ...settingsForm };
-        if (botTokenInput.trim()) {
-          payload.TELEGRAM_BOT_TOKEN = botTokenInput.trim();
-        } else {
-          delete payload.TELEGRAM_BOT_TOKEN;
-        }
-        await api.saveTelegramSettings(payload);
-        setBotTokenInput('');
-        showToast('ok', 'Telegram Bot & AI settings saved!');
+        showToast('ok', 'Shared Telegram settings saved!');
       }
       await loadAll();
     } catch (err: any) {
@@ -574,6 +564,24 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
       setSavingSettings(false);
     }
   };
+
+  const handleUseSharedSettings = async (promote: boolean) => {
+    if (!configBotId) return;
+    setSavingSettings(true);
+    try {
+      const res = await api.useSharedTelegramSettings(configBotId, promote);
+      showToast('ok', promote
+        ? `Moved ${res.promoted?.length || 0} setting(s) into the shared settings for all bots.`
+        : 'This bot now uses the shared settings.');
+      await loadAll();
+    } catch (err: any) {
+      showToast('err', err.message || 'Failed to update bot settings');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const configBot = bots.find(b => b.id === configBotId) as any;
 
   const pendingHandoffs = useMemo(
     () => conversations.filter(c => c.bot_paused === 1 || c.status === 'escalated'),
@@ -1909,33 +1917,205 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
               </form>
             </div>
 
-            {/* Right: Welcome Message, Menu Overview & AI Settings */}
+            {/* Right: shared settings (all bots) + this bot's own settings */}
             <form onSubmit={handleSaveSettings} className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
               <div className="border-b border-slate-100 pb-3">
-                <h3 className="text-sm font-bold text-slate-900">
-                  {bots.length > 0 ? 'Welcome Message, Inline Menu & AI Settings' : 'AI Auto-Reply & Welcome Configuration'}
-                </h3>
+                <h3 className="text-sm font-bold text-slate-900">Course-Enquiry Flow &amp; AI Settings</h3>
                 <p className="text-xs text-slate-500">
-                  Configure how this bot greets users, shows inline menu buttons, and answers enquiries from your Knowledge Base.
+                  Every connected bot uses the same Knowledge Base, menu and enquiry flow. Each bot keeps its own token,
+                  chats, leads and (optionally) its own welcome text, branding, support contact and alert chat.
                 </p>
               </div>
 
               <div className="p-3 bg-sky-50/70 border border-sky-200 rounded-xl text-[11px] text-sky-900 space-y-1">
-                <div className="font-bold">Inline Main Menu Buttons (Shown Automatically Below Welcome &amp; Answers)</div>
+                <div className="font-bold">Shared Inline Main Menu (same for every bot)</div>
                 <p className="text-sky-800">
                   Course Details • Fees • Online Classes • Class Timings • About Company • Talk to Human • Explore All Courses • Main Menu
                 </p>
               </div>
 
-              {bots.length > 0 ? (
-                <>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs p-3 bg-slate-50 border border-slate-200 rounded-xl">
+              {/* ---------------- Shared settings (all bots) ---------------- */}
+              <div className="p-3 border border-emerald-200 bg-emerald-50/40 rounded-xl space-y-3 text-xs">
+                <div>
+                  <div className="font-bold text-emerald-900">Shared by all bots</div>
+                  <div className="text-[11px] text-emerald-800">Changes here apply to every connected bot (current and future).</div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.TELEGRAM_AUTO_REPLY_ENABLED !== '0'}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AUTO_REPLY_ENABLED: e.target.checked ? '1' : '0' }))}
+                    />
+                    <span className="font-semibold text-slate-700">AI auto-replies on by default</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.TELEGRAM_AUTO_WELCOME_MENU !== '0'}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AUTO_WELCOME_MENU: e.target.checked ? '1' : '0' }))}
+                    />
+                    <span className="font-semibold text-slate-700">Show welcome menu by default</span>
+                  </label>
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">Default Welcome Message</label>
+                  <textarea
+                    rows={3}
+                    value={settingsForm.TELEGRAM_BOT_WELCOME || ''}
+                    onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_BOT_WELCOME: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">AI Provider</label>
+                    <select
+                      value={settingsForm.TELEGRAM_AI_PROVIDER || 'auto'}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AI_PROVIDER: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    >
+                      <option value="auto">Auto (Configured Gemini / OpenAI / Groq)</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="openai">OpenAI / Compatible Endpoint</option>
+                      <option value="groq">Groq</option>
+                      <option value="anthropic">Anthropic Claude</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Tone &amp; Style</label>
+                    <select
+                      value={settingsForm.TELEGRAM_BOT_STYLE || 'conversational'}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_BOT_STYLE: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    >
+                      <option value="conversational">Warm &amp; Conversational</option>
+                      <option value="professional">Professional &amp; Clear</option>
+                      <option value="concise">Ultra Concise</option>
+                      <option value="enthusiastic">Friendly &amp; Energetic</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Model Override (optional)</label>
+                    <input
+                      type="text"
+                      value={settingsForm.TELEGRAM_AI_MODEL || ''}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AI_MODEL: e.target.value }))}
+                      placeholder="e.g. gemini-2.5-flash"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Personality</label>
+                    <input
+                      type="text"
+                      value={settingsForm.TELEGRAM_BOT_PERSONALITY || ''}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_BOT_PERSONALITY: e.target.value }))}
+                      placeholder="Helpful course advisor..."
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">Fallback Response</label>
+                  <textarea
+                    rows={2}
+                    value={settingsForm.TELEGRAM_BOT_FALLBACK || ''}
+                    onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_BOT_FALLBACK: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">Supplemental Notes (Knowledge Base documents are used automatically)</label>
+                  <textarea
+                    rows={3}
+                    value={settingsForm.TELEGRAM_KNOWLEDGE_BASE || ''}
+                    onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_KNOWLEDGE_BASE: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Human Handoff Keywords</label>
+                    <input
+                      type="text"
+                      value={settingsForm.TELEGRAM_HUMAN_HANDOFF_KEYWORDS || ''}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_HUMAN_HANDOFF_KEYWORDS: e.target.value }))}
+                      placeholder="human, agent, support"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Human Handoff Message</label>
+                    <input
+                      type="text"
+                      value={settingsForm.TELEGRAM_HUMAN_HANDOFF_MESSAGE || ''}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_HUMAN_HANDOFF_MESSAGE: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    />
+                  </div>
+                </div>
+                <div className="font-semibold text-slate-800 pt-1">Default human-support contact</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {([
+                    ['TELEGRAM_HUMAN_HELP_NAME', 'Contact name', 'Admissions & Support Team'],
+                    ['TELEGRAM_HUMAN_HELP_PHONE', 'Phone', '+91 ...'],
+                    ['TELEGRAM_HUMAN_HELP_EMAIL', 'Email', 'support@...'],
+                    ['TELEGRAM_HUMAN_HELP_HANDLE', 'Telegram handle', '@support']
+                  ] as const).map(([key, label, ph]) => (
+                    <div key={key}>
+                      <label className="font-semibold text-slate-700 block mb-1">{label}</label>
+                      <input
+                        type="text"
+                        value={settingsForm[key] || ''}
+                        onChange={e => setSettingsForm(s => ({ ...s, [key]: e.target.value }))}
+                        placeholder={ph}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Default bot for alerts</label>
+                    <select
+                      value={settingsForm.TELEGRAM_DEFAULT_BOT_ID || ''}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_DEFAULT_BOT_ID: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                    >
+                      <option value="">{bots.length === 1 ? 'The only connected bot' : 'None (alerts without a bot are skipped)'}</option>
+                      {bots.map(b => (
+                        <option key={b.id} value={b.id}>{b.custom_label || b.display_name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Default alert chat ID</label>
+                    <input
+                      type="text"
+                      value={settingsForm.TELEGRAM_DEFAULT_NOTIFY_CHAT_ID || ''}
+                      onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_DEFAULT_NOTIFY_CHAT_ID: e.target.value }))}
+                      placeholder="-1001234567890"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* ---------------- This bot only ---------------- */}
+              {bots.length > 0 && (
+                <div className="p-3 border border-slate-200 bg-slate-50 rounded-xl space-y-3 text-xs">
+                  <div>
+                    <div className="font-bold text-slate-900">This bot only</div>
+                    <div className="text-[11px] text-slate-500">Leave a field blank to use the shared value shown in grey.</div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="font-bold text-slate-700 block mb-1">Bot Being Configured</label>
                       <select
                         value={configBotId}
                         onChange={e => setConfigBotId(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-semibold"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
                       >
                         {bots.map(b => (
                           <option key={b.id} value={b.id}>
@@ -1950,161 +2130,115 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
                         type="text"
                         value={botCustomLabel}
                         onChange={e => setBotCustomLabel(e.target.value)}
-                        placeholder="e.g. VirajeTech Assistant"
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
                       />
                     </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Enable AI Answers</div>
-                        <div className="text-[11px] text-slate-500">Reply to natural questions using Knowledge Base</div>
-                      </div>
+                    <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={botAiForm.autoReplyEnabled !== false}
                         onChange={e => setBotAiForm(s => ({ ...s, autoReplyEnabled: e.target.checked }))}
-                        className="w-4 h-4 text-sky-600"
                       />
-                    </div>
-                    <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Show Inline Main Menu</div>
-                        <div className="text-[11px] text-slate-500">Attach inline navigation buttons to responses</div>
-                      </div>
+                      <span className="font-semibold text-slate-700">AI auto-replies for this bot</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={botAiForm.autoWelcomeMenu !== false}
                         onChange={e => setBotAiForm(s => ({ ...s, autoWelcomeMenu: e.target.checked }))}
-                        className="w-4 h-4 text-sky-600"
                       />
-                    </div>
+                      <span className="font-semibold text-slate-700">Welcome menu for this bot</span>
+                    </label>
                   </div>
 
-                  <div className="text-xs">
-                    <label className="font-semibold text-slate-700 block mb-1">Welcome Message</label>
+                  {(configBot?.aiConfig?.legacyOverrides?.length || 0) > 0 && (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 space-y-2">
+                      <div>
+                        This bot still has its own older AI settings ({configBot?.aiConfig?.legacyOverrides?.join(', ')}), so its
+                        answers can differ from other bots.
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleUseSharedSettings(true)}
+                          className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold"
+                        >
+                          Make these the shared settings for all bots
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUseSharedSettings(false)}
+                          className="px-2.5 py-1 bg-white border border-amber-300 rounded-lg font-semibold"
+                        >
+                          Discard them and use the shared settings
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Welcome Message (optional)</label>
                     <textarea
                       rows={3}
                       value={botAiForm.welcomeMessage || ''}
                       onChange={e => setBotAiForm(s => ({ ...s, welcomeMessage: e.target.value }))}
-                      placeholder="Leave blank to use the default VirajeTech welcome message..."
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                      placeholder={settingsForm.TELEGRAM_BOT_WELCOME || 'Uses the shared welcome message'}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
                     />
                   </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">AI Provider</label>
-                      <select
-                        value={botAiForm.provider || 'auto'}
-                        onChange={e => setBotAiForm(s => ({ ...s, provider: e.target.value }))}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
-                      >
-                        <option value="auto">Auto (Configured Gemini / OpenAI / Groq)</option>
-                        <option value="gemini">Google Gemini</option>
-                        <option value="openai">OpenAI / Compatible Endpoint</option>
-                        <option value="groq">Groq</option>
-                        <option value="anthropic">Anthropic Claude</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">Tone &amp; Style</label>
-                      <select
-                        value={botAiForm.style || 'conversational'}
-                        onChange={e => setBotAiForm(s => ({ ...s, style: e.target.value }))}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
-                      >
-                        <option value="conversational">Warm &amp; Conversational</option>
-                        <option value="professional">Professional &amp; Clear</option>
-                        <option value="concise">Ultra Concise</option>
-                        <option value="enthusiastic">Friendly &amp; Energetic</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">Human Handoff Message</label>
-                      <input
-                        type="text"
-                        value={botAiForm.handoffMessage || ''}
-                        onChange={e => setBotAiForm(s => ({ ...s, handoffMessage: e.target.value }))}
-                        placeholder="Your enquiry has been forwarded..."
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                      />
-                    </div>
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">Human Handoff Keywords</label>
-                      <input
-                        type="text"
-                        value={botAiForm.handoffKeywords || ''}
-                        onChange={e => setBotAiForm(s => ({ ...s, handoffKeywords: e.target.value }))}
-                        placeholder="human,agent,admissions,call me"
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                      />
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Enable AI Answers</div>
-                        <div className="text-[11px] text-slate-500">Reply to user questions automatically</div>
-                      </div>
+                    <div>
+                      <label className="font-semibold text-slate-700 block mb-1">Brand Name (optional)</label>
                       <input
-                        type="checkbox"
-                        checked={settingsForm.TELEGRAM_AUTO_REPLY_ENABLED !== '0'}
-                        onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AUTO_REPLY_ENABLED: e.target.checked ? '1' : '0' }))}
-                        className="w-4 h-4 text-sky-600"
+                        type="text"
+                        value={botAiForm.brandName || ''}
+                        onChange={e => setBotAiForm(s => ({ ...s, brandName: e.target.value }))}
+                        placeholder="Uses the workspace brand"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
                       />
                     </div>
-                    <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Show Inline Main Menu</div>
-                        <div className="text-[11px] text-slate-500">Attach inline navigation buttons</div>
-                      </div>
+                    <div>
+                      <label className="font-semibold text-slate-700 block mb-1">Alert chat ID for this bot (optional)</label>
                       <input
-                        type="checkbox"
-                        checked={settingsForm.TELEGRAM_AUTO_WELCOME_MENU !== '0'}
-                        onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AUTO_WELCOME_MENU: e.target.checked ? '1' : '0' }))}
-                        className="w-4 h-4 text-sky-600"
+                        type="text"
+                        value={botAiForm.notifyChatId || ''}
+                        onChange={e => setBotAiForm(s => ({ ...s, notifyChatId: e.target.value }))}
+                        placeholder={settingsForm.TELEGRAM_DEFAULT_NOTIFY_CHAT_ID || '-1001234567890'}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-mono"
                       />
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">AI Provider</label>
-                      <select
-                        value={settingsForm.TELEGRAM_AI_PROVIDER || 'auto'}
-                        onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AI_PROVIDER: e.target.value }))}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
-                      >
-                        <option value="auto">Auto (Configured Gemini / OpenAI / Groq)</option>
-                        <option value="gemini">Google Gemini</option>
-                        <option value="openai">OpenAI / Compatible Endpoint</option>
-                        <option value="groq">Groq</option>
-                        <option value="anthropic">Anthropic Claude</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="font-semibold text-slate-700 block mb-1">Tone &amp; Style</label>
-                      <select
-                        value={settingsForm.TELEGRAM_BOT_STYLE || 'conversational'}
-                        onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_BOT_STYLE: e.target.value }))}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
-                      >
-                        <option value="conversational">Warm &amp; Conversational</option>
-                        <option value="professional">Professional &amp; Clear</option>
-                        <option value="concise">Ultra Concise</option>
-                        <option value="enthusiastic">Friendly &amp; Energetic</option>
-                      </select>
-                    </div>
+                  <div>
+                    <label className="font-semibold text-slate-700 block mb-1">Human Handoff Message (optional)</label>
+                    <input
+                      type="text"
+                      value={botAiForm.handoffMessage || ''}
+                      onChange={e => setBotAiForm(s => ({ ...s, handoffMessage: e.target.value }))}
+                      placeholder={settingsForm.TELEGRAM_HUMAN_HANDOFF_MESSAGE || 'Uses the shared handoff message'}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                    />
                   </div>
-                </>
+                  <div className="font-semibold text-slate-800 pt-1">Human-support contact for this bot (optional)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {([
+                      ['name', 'Contact name', 'TELEGRAM_HUMAN_HELP_NAME'],
+                      ['phone', 'Phone', 'TELEGRAM_HUMAN_HELP_PHONE'],
+                      ['email', 'Email', 'TELEGRAM_HUMAN_HELP_EMAIL'],
+                      ['handle', 'Telegram handle', 'TELEGRAM_HUMAN_HELP_HANDLE']
+                    ] as const).map(([field, label, sharedKey]) => (
+                      <div key={field}>
+                        <label className="font-semibold text-slate-700 block mb-1">{label}</label>
+                        <input
+                          type="text"
+                          value={botAiForm.humanHelp?.[field] || ''}
+                          onChange={e => setBotAiForm(s => ({ ...s, humanHelp: { ...(s.humanHelp || {}), [field]: e.target.value } }))}
+                          placeholder={settingsForm[sharedKey] || 'Uses the shared contact'}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
 
               <div className="flex justify-end pt-1">
@@ -2114,7 +2248,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
                   className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5"
                 >
                   {savingSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                  Save Bot &amp; AI Settings
+                  Save Settings
                 </button>
               </div>
             </form>
@@ -2141,77 +2275,27 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
 
             {showAdvancedSettings && (
               <div className="p-5 border-t border-slate-200 grid grid-cols-1 lg:grid-cols-12 gap-5">
-                {/* Advanced AI & Token fields */}
+                {/* Legacy single-bot token (only used while no bot is connected) */}
                 <form onSubmit={handleSaveSettings} className="lg:col-span-6 space-y-3 text-xs">
                   {bots.length > 0 ? (
-                    <>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="font-semibold text-slate-700 block mb-1">Model Override</label>
-                          <input
-                            type="text"
-                            value={botAiForm.model || ''}
-                            onChange={e => setBotAiForm(s => ({ ...s, model: e.target.value }))}
-                            placeholder="e.g. gemini-2.5-flash"
-                            className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                          />
-                        </div>
-                        <div>
-                          <label className="font-semibold text-slate-700 block mb-1">Personality Instructions</label>
-                          <input
-                            type="text"
-                            value={botAiForm.personality || ''}
-                            onChange={e => setBotAiForm(s => ({ ...s, personality: e.target.value }))}
-                            placeholder="Helpful course advisor..."
-                            className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <label className="font-semibold text-slate-700 block mb-1">Supplemental Notes (Optional — Knowledge Base PDFs are used automatically)</label>
-                        <textarea
-                          rows={3}
-                          value={botAiForm.knowledgeBase || ''}
-                          onChange={e => setBotAiForm(s => ({ ...s, knowledgeBase: e.target.value }))}
-                          className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                        />
-                      </div>
-                      <div>
-                        <label className="font-semibold text-slate-700 block mb-1">Fallback Response</label>
-                        <textarea
-                          rows={2}
-                          value={botAiForm.fallbackMessage || ''}
-                          onChange={e => setBotAiForm(s => ({ ...s, fallbackMessage: e.target.value }))}
-                          className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                        />
-                      </div>
-                    </>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-600">
+                      AI settings now live in the shared section above. Each connected bot keeps its own token; the old
+                      single-bot token below is ignored while any bot is connected.
+                    </div>
                   ) : (
                     <>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="font-semibold text-slate-700 block mb-1">Model Override</label>
-                          <input
-                            type="text"
-                            value={settingsForm.TELEGRAM_AI_MODEL || ''}
-                            onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_AI_MODEL: e.target.value }))}
-                            placeholder="e.g. gemini-2.5-flash"
-                            className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                          />
-                        </div>
-                        <div>
-                          <label className="font-semibold text-slate-700 block mb-1">BotFather Token (leave blank to keep)</label>
-                          <input
-                            type="password"
-                            placeholder="••••••••••••••••"
-                            value={botTokenInput}
-                            onChange={e => setBotTokenInput(e.target.value)}
-                            className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
-                          />
-                        </div>
+                      <div>
+                        <label className="font-semibold text-slate-700 block mb-1">BotFather Token (leave blank to keep)</label>
+                        <input
+                          type="password"
+                          placeholder="••••••••••••••••"
+                          value={botTokenInput}
+                          onChange={e => setBotTokenInput(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                        />
                       </div>
                       <div>
-                        <label className="font-semibold text-slate-700 block mb-1">Default Channel / Alert Chat ID</label>
+                        <label className="font-semibold text-slate-700 block mb-1">Default Channel ID</label>
                         <input
                           type="text"
                           value={settingsForm.TELEGRAM_CHANNEL_ID || ''}
@@ -2220,24 +2304,15 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
                           className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
                         />
                       </div>
-                      <div>
-                        <label className="font-semibold text-slate-700 block mb-1">Supplemental Bot Notes</label>
-                        <textarea
-                          rows={3}
-                          value={settingsForm.TELEGRAM_KNOWLEDGE_BASE || ''}
-                          onChange={e => setSettingsForm(s => ({ ...s, TELEGRAM_KNOWLEDGE_BASE: e.target.value }))}
-                          className="w-full px-3 py-2 rounded-xl border border-slate-200"
-                        />
-                      </div>
+                      <button
+                        type="submit"
+                        disabled={savingSettings}
+                        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Save className="w-3.5 h-3.5" /> Save Advanced Settings
+                      </button>
                     </>
                   )}
-                  <button
-                    type="submit"
-                    disabled={savingSettings}
-                    className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5"
-                  >
-                    <Save className="w-3.5 h-3.5" /> Save Advanced Settings
-                  </button>
                 </form>
 
                 {/* BotFather Slash Commands */}
@@ -2275,6 +2350,7 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
                           </button>
                         </div>
                         <div className="text-[11px] text-slate-600">{cmd.description}</div>
+                        <div className="text-[10px] text-slate-400">{cmd.bot_channel_id ? 'This bot only' : 'Shared by all bots'}</div>
                       </div>
                     ))}
                   </div>
@@ -2303,6 +2379,14 @@ export const TelegramView: React.FC<TelegramViewProps> = ({ initialTab = 'overvi
                       placeholder="Response text..."
                       className="w-full px-3 py-1.5 rounded-xl border border-slate-200"
                     />
+                    <select
+                      value={newCmdScope}
+                      onChange={e => setNewCmdScope(e.target.value as 'shared' | 'bot')}
+                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200"
+                    >
+                      <option value="shared">All bots (shared)</option>
+                      <option value="bot" disabled={!configBotId}>Only {configBot ? (configBot.custom_label || configBot.display_name) : 'the selected bot'}</option>
+                    </select>
                     <button
                       type="submit"
                       className="w-full py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-semibold flex items-center justify-center gap-1"

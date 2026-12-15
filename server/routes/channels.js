@@ -331,12 +331,12 @@ router.post('/connect-telegram', async (req, res) => {
       botId: bot.botId,
       botUsername: bot.username,
       targetChatId: cleanTarget || prevMeta.targetChatId || '',
+      // New bots get NO AI overrides: they inherit the workspace's shared knowledge
+      // base, enquiry flow and AI settings immediately. Reconnecting keeps any
+      // existing per-bot settings.
       aiConfig: prevMeta.aiConfig || {
         autoReplyEnabled: true,
-        autoWelcomeMenu: true,
-        provider: 'auto',
-        style: 'conversational',
-        personality: `Helpful Telegram assistant for ${bot.firstName}.`
+        autoWelcomeMenu: true
       },
       connectedAt: prevMeta.connectedAt || new Date().toISOString()
     });
@@ -363,6 +363,16 @@ router.post('/connect-telegram', async (req, res) => {
     );
 
     if (!(await getSetting('TELEGRAM_BOT_TOKEN', wsId))) await setSetting('TELEGRAM_BOT_TOKEN', cleanToken, wsId);
+    // Pin the workspace's default bot (used for alerts and sends that name no bot)
+    // the first time one exists, so connecting a second bot never silently changes
+    // where existing alerts go.
+    if (!(await getSetting('TELEGRAM_DEFAULT_BOT_ID', wsId))) {
+      const firstBot = await queryOne(
+        "SELECT id FROM channels WHERE workspace_id = $1 AND platform = 'telegram' AND status = 'active' ORDER BY created_at ASC LIMIT 1",
+        [wsId]
+      );
+      if (firstBot) await setSetting('TELEGRAM_DEFAULT_BOT_ID', String(firstBot.id), wsId);
+    }
     if (!(await getSetting('TELEGRAM_BOT_USERNAME', wsId))) await setSetting('TELEGRAM_BOT_USERNAME', bot.username, wsId);
 
     let registeredDest = null;

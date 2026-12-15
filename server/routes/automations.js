@@ -85,6 +85,19 @@ router.post('/telegram-ai/toggle', async (req, res) => {
   }
 });
 
+// A rule's bot must be a Telegram bot of the same workspace ('' = workspace default bot).
+async function normalizeRuleBotId(value, wsId) {
+  const botId = String(value || '').trim();
+  if (!botId) return null;
+  const bot = await queryOne("SELECT 1 FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram'", [botId, wsId]);
+  if (!bot) {
+    const err = new Error('Selected Telegram bot is not connected to this workspace.');
+    err.status = 400;
+    throw err;
+  }
+  return botId;
+}
+
 router.get('/notifications', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
@@ -99,19 +112,20 @@ router.get('/notifications', async (req, res) => {
 router.post('/notifications', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const { name, event_type, description = '', chat_id = '', template, is_enabled = 1, include_link_preview = 0 } = req.body;
+    const { name, event_type, description = '', chat_id = '', template, is_enabled = 1, include_link_preview = 0, bot_channel_id = '' } = req.body;
     if (!name || !event_type || !template) {
       return res.status(400).json({ success: false, error: 'Name, event_type, and template are required.' });
     }
+    const botId = await normalizeRuleBotId(bot_channel_id, wsId);
     const rule = await queryOne(
-      `INSERT INTO telegram_notification_rules (workspace_id, name, event_type, description, chat_id, template, is_enabled, include_link_preview)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO telegram_notification_rules (workspace_id, name, event_type, description, chat_id, template, is_enabled, include_link_preview, bot_channel_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING *`,
-      [wsId, name.trim(), event_type.trim(), description, String(chat_id || '').trim(), template, is_enabled ? 1 : 0, include_link_preview ? 1 : 0]
+      [wsId, name.trim(), event_type.trim(), description, String(chat_id || '').trim(), template, is_enabled ? 1 : 0, include_link_preview ? 1 : 0, botId]
     );
     res.json({ success: true, rule });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 });
 
@@ -121,10 +135,11 @@ router.put('/notifications/:id', async (req, res) => {
     const existing = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
     if (!existing) return res.status(404).json({ success: false, error: 'Notification rule not found' });
 
-    const { name, event_type, description, chat_id, template, is_enabled, include_link_preview } = req.body;
+    const { name, event_type, description, chat_id, template, is_enabled, include_link_preview, bot_channel_id } = req.body;
+    const botId = bot_channel_id !== undefined ? await normalizeRuleBotId(bot_channel_id, wsId) : (existing.bot_channel_id || null);
     const rule = await queryOne(
       `UPDATE telegram_notification_rules
-       SET name = $1, event_type = $2, description = $3, chat_id = $4, template = $5, is_enabled = $6, include_link_preview = $7, updated_at = NOW()
+       SET name = $1, event_type = $2, description = $3, chat_id = $4, template = $5, is_enabled = $6, include_link_preview = $7, bot_channel_id = $10, updated_at = NOW()
        WHERE id = $8 AND workspace_id = $9
        RETURNING *`,
       [
@@ -136,12 +151,13 @@ router.put('/notifications/:id', async (req, res) => {
         is_enabled !== undefined ? (is_enabled ? 1 : 0) : existing.is_enabled,
         include_link_preview !== undefined ? (include_link_preview ? 1 : 0) : existing.include_link_preview,
         Number(req.params.id),
-        wsId
+        wsId,
+        botId
       ]
     );
     res.json({ success: true, rule });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 });
 

@@ -15,6 +15,11 @@ const {
   retryKnowledgeSource
 } = require('../services/knowledge/ingestion');
 const { searchKnowledge } = require('../services/knowledge/retrieval');
+const {
+  MAX_DELETE_IDS,
+  deleteKnowledgeSources,
+  findDuplicateKnowledgeSources
+} = require('../services/knowledge/sourceManagement');
 
 const router = express.Router();
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -99,6 +104,7 @@ function statusForKnowledgeError(error) {
   if (error?.code === 'QUEUE_UNAVAILABLE') return 503;
   if (error?.code === 'SOURCE_NOT_FOUND' || error?.code === 'INVALID_BATCH') return 404;
   if (error?.code === 'SOURCE_NOT_RETRYABLE' || error?.code === 'SOURCE_INACTIVE') return 409;
+  if (error?.code === 'INVALID_SOURCE_IDS') return 400;
   if (error?.code === 'INVALID_WORKSPACE') return 403;
   if (
     error?.code
@@ -120,7 +126,8 @@ function knowledgeErrorMessage(error) {
     UNSUPPORTED_FILE_TYPE: 'Only PDF, TXT, Markdown, and DOCX files are supported.',
     SOURCE_INACTIVE: 'Inactive sources cannot be retried.',
     SOURCE_NOT_RETRYABLE: 'The source is already being processed or cannot be retried.',
-    QUEUE_UNAVAILABLE: 'The ingestion queue is temporarily unavailable.'
+    QUEUE_UNAVAILABLE: 'The ingestion queue is temporarily unavailable.',
+    INVALID_SOURCE_IDS: `Choose between 1 and ${MAX_DELETE_IDS} valid documents to delete.`
   };
   return messages[error?.code] || 'The knowledge request could not be completed.';
 }
@@ -302,5 +309,52 @@ router.post('/sources/:id/retry', async (req, res) => {
     });
   }
 });
+
+router.get('/duplicates', async (req, res) => {
+  try {
+    const result = await findDuplicateKnowledgeSources({ workspaceId: req.user.workspaceId });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logKnowledgeRequestFailure('duplicates', req, error);
+    return res.status(statusForKnowledgeError(error)).json({
+      success: false,
+      error: knowledgeErrorMessage(error),
+      code: error?.code || 'KNOWLEDGE_REQUEST_FAILED'
+    });
+  }
+});
+
+async function respondToDelete(req, res, sourceIds, { single = false } = {}) {
+  try {
+    const result = await deleteKnowledgeSources({
+      workspaceId: req.user.workspaceId,
+      sourceIds
+    });
+    if (single && result.deleted.length === 0) {
+      return res.status(404).json({ success: false, error: 'Knowledge source not found.' });
+    }
+    logger.info('knowledge_sources_deleted', {
+      workspaceId: req.user.workspaceId,
+      deletedCount: result.deleted.length,
+      deletedChunkCount: result.deletedChunkCount
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logKnowledgeRequestFailure('source_delete', req, error);
+    return res.status(statusForKnowledgeError(error)).json({
+      success: false,
+      error: knowledgeErrorMessage(error),
+      code: error?.code || 'KNOWLEDGE_REQUEST_FAILED'
+    });
+  }
+}
+
+router.post('/sources/bulk-delete', async (req, res) => (
+  respondToDelete(req, res, req.body?.sourceIds)
+));
+
+router.delete('/sources/:id', async (req, res) => (
+  respondToDelete(req, res, [req.params.id], { single: true })
+));
 
 module.exports = router;

@@ -154,6 +154,12 @@ function normalizeSearchInput(input = {}) {
     integration: input.integration.trim().toLowerCase(),
     accountId: normalizeScopeId(input.accountId, 'accountId'),
     channelId: normalizeScopeId(input.channelId, 'channelId'),
+    // When set (e.g. 'telegram'), sources scoped to ANY channel of this platform in
+    // the workspace are treated as shared, so every bot of that platform reads the
+    // same knowledge base.
+    sharedChannelPlatform: typeof input.sharedChannelPlatform === 'string' && /^[a-z_]{1,32}$/.test(input.sharedChannelPlatform)
+      ? input.sharedChannelPlatform
+      : null,
     limit: Math.min(requestedLimit, MAX_RESULT_LIMIT)
   };
 }
@@ -243,6 +249,10 @@ function createKnowledgeRetrieval(database) {
          AND (
            s.channel_id IS NULL
            OR ($5::text IS NOT NULL AND s.channel_id = $5)
+           OR ($7::text IS NOT NULL AND EXISTS (
+             SELECT 1 FROM channels ch
+             WHERE ch.id = s.channel_id AND ch.workspace_id = s.workspace_id AND ch.platform = $7
+           ))
          )
        ORDER BY relevance_score DESC, s.id ASC, c.chunk_index ASC, c.id ASC
        LIMIT $6`,
@@ -252,7 +262,8 @@ function createKnowledgeRetrieval(database) {
         options.integration,
         accountScopeId,
         options.channelId,
-        options.limit
+        options.limit,
+        options.sharedChannelPlatform
       ]
     );
 

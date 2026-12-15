@@ -10,7 +10,11 @@ const {
   verifyTelegramBot,
   verifyTelegramChannel,
   resolveBotChannelRow,
+  resolveDefaultTelegramBotId,
   getBotAiConfig,
+  BOT_OVERRIDE_FIELDS,
+  BOT_HUMAN_HELP_FIELDS,
+  LEGACY_AI_OVERRIDE_FIELDS,
   buildTelegramReplyMarkup,
   normalizeTelegramMediaItems,
   planTelegramMediaBatches,
@@ -47,21 +51,51 @@ router.get('/bots', async (req, res) => {
     const formatted = [];
     for (const b of bots) {
       const meta = parseJsonField(b.metadata, {});
+      // Never send a bot's webhook secret to the browser.
+      const { webhookSecret, ...safeMeta } = meta;
       formatted.push({
         ...b,
+        metadata: safeMeta,
         display_name: b.custom_label || b.display_name,
-        meta,
+        meta: { ...safeMeta, hasWebhookSecret: Boolean(webhookSecret) },
+        // Effective config (per-bot override -> shared setting -> built-in default)
         aiConfig: await getBotAiConfig(b.id, wsId),
+        // Raw per-bot overrides only; blank/missing means "use the shared value"
+        botOverrides: meta.aiConfig || {},
         destinationsCount: destMap.get(String(b.id)) || 0,
         subscribersCount: leadMap.get(String(b.id)) || 0
       });
     }
 
-    res.json({ success: true, bots: formatted, aiProviders: await getAvailableAiProviders(wsId) });
+    res.json({
+      success: true,
+      bots: formatted,
+      defaultBotId: await resolveDefaultTelegramBotId(wsId),
+      aiProviders: await getAvailableAiProviders(wsId)
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
+
+function sanitizeBotAiConfigPatch(input = {}) {
+  const patch = {};
+  if (!input || typeof input !== 'object') return patch;
+  const str = (v) => (v === undefined || v === null ? '' : String(v).slice(0, 8000));
+  for (const key of ['autoReplyEnabled', 'autoWelcomeMenu']) {
+    if (input[key] !== undefined) patch[key] = Boolean(input[key]);
+  }
+  for (const key of [...BOT_OVERRIDE_FIELDS, ...LEGACY_AI_OVERRIDE_FIELDS]) {
+    if (input[key] !== undefined) patch[key] = str(input[key]);
+  }
+  if (input.humanHelp && typeof input.humanHelp === 'object') {
+    patch.humanHelp = {};
+    for (const key of BOT_HUMAN_HELP_FIELDS) {
+      if (input.humanHelp[key] !== undefined) patch.humanHelp[key] = str(input.humanHelp[key]).slice(0, 200);
+    }
+  }
+  return patch;
+}
 
 router.put('/bots/:botId/settings', async (req, res) => {
   try {
@@ -74,27 +108,29 @@ router.put('/bots/:botId/settings', async (req, res) => {
 
     const meta = parseJsonField(bot.metadata, {});
     const { custom_label, status: nextStatus, aiConfig = {} } = req.body;
-    const updatedAi = { ...(meta.aiConfig || {}), ...aiConfig };
-    meta.aiConfig = updatedAi;
-    if (updatedAi.autoReplyEnabled !== undefined) {
-      meta.autoReplyEnabled = Boolean(updatedAi.autoReplyEnabled);
-    }
-    if (updatedAi.autoWelcomeMenu !== undefined) {
-      meta.autoWelcomeMenu = Boolean(updatedAi.autoWelcomeMenu);
-    }
+    const patch = sanitizeBotAiConfigPatch(aiConfig);
+    const prevAi = meta.aiConfig || {};
+    const updatedAi = { ...prevAi, ...patch };
+    if (patch.humanHelp) updatedAi.humanHelp = { ...(prevAi.humanHelp || {}), ...patch.humanHelp };
+
+    const topLevel = { aiConfig: updatedAi };
+    if (updatedAi.autoReplyEnabled !== undefined) topLevel.autoReplyEnabled = Boolean(updatedAi.autoReplyEnabled);
+    if (updatedAi.autoWelcomeMenu !== undefined) topLevel.autoWelcomeMenu = Boolean(updatedAi.autoWelcomeMenu);
 
     const nextLabel = custom_label !== undefined ? String(custom_label).trim() || null : bot.custom_label;
-    const finalStatus = nextStatus || bot.status;
+    const finalStatus = ['active', 'inactive', 'paused', 'disconnected', 'error'].includes(nextStatus) ? nextStatus : bot.status;
 
+    // Merge only the keys we own into metadata, so a concurrent poller update of
+    // metadata.lastUpdateId (this bot's polling position) is never overwritten.
     await execute(
       `UPDATE channels
        SET custom_label = $1,
            display_name = COALESCE($2, display_name),
-           metadata = $3,
+           metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
            status = $4,
            updated_at = NOW()
        WHERE id = $5 AND workspace_id = $6`,
-      [nextLabel, nextLabel || bot.display_name, JSON.stringify(meta), finalStatus, botId, wsId]
+      [nextLabel, nextLabel || bot.display_name, JSON.stringify(topLevel), finalStatus, botId, wsId]
     );
 
     if (isHttpPollerEnabled() && (Boolean(global.__telegramPollerOwner) || String(process.env.RUN_EMBEDDED_WORKER || '').toLowerCase() === 'true')) {
@@ -106,7 +142,118 @@ router.put('/bots/:botId/settings', async (req, res) => {
     }
 
     await logActivity('telegram', 'bot_settings_updated', 'success', `Updated AI/bot configuration for ${nextLabel || bot.display_name}`, wsId);
-    res.json({ success: true, aiConfig: await getBotAiConfig(botId, wsId) });
+    res.json({ success: true, aiConfig: await getBotAiConfig(botId, wsId), botOverrides: updatedAi });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Legacy per-bot AI overrides -> shared settings. With promote=true the bot's
+// non-blank overrides are copied into the shared workspace settings first (so
+// every bot now behaves like this one); either way they are then cleared from
+// the bot so it inherits the shared settings.
+const LEGACY_FIELD_TO_SETTING = {
+  provider: 'TELEGRAM_AI_PROVIDER',
+  model: 'TELEGRAM_AI_MODEL',
+  personality: 'TELEGRAM_BOT_PERSONALITY',
+  style: 'TELEGRAM_BOT_STYLE',
+  fallbackMessage: 'TELEGRAM_BOT_FALLBACK',
+  knowledgeBase: 'TELEGRAM_KNOWLEDGE_BASE',
+  handoffKeywords: 'TELEGRAM_HUMAN_HANDOFF_KEYWORDS'
+};
+
+router.post('/bots/:botId/use-shared-settings', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const { botId } = req.params;
+    const promote = Boolean(req.body?.promote);
+    const bot = await queryOne("SELECT metadata FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram'", [botId, wsId]);
+    if (!bot) return res.status(404).json({ success: false, error: 'Telegram bot not found' });
+
+    const meta = parseJsonField(bot.metadata, {});
+    const ai = { ...(meta.aiConfig || {}) };
+    const moved = [];
+    for (const [field, settingKey] of Object.entries(LEGACY_FIELD_TO_SETTING)) {
+      const value = ai[field] === undefined || ai[field] === null ? '' : String(ai[field]);
+      if (promote && value.trim()) {
+        await setSetting(settingKey, value, wsId);
+        moved.push(field);
+      }
+      delete ai[field];
+    }
+    await execute(
+      `UPDATE channels SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
+       WHERE id = $2 AND workspace_id = $3`,
+      [JSON.stringify({ aiConfig: ai }), botId, wsId]
+    );
+    await logActivity('telegram', 'bot_settings_shared', 'success', `Bot ${botId} now uses shared AI settings${moved.length ? ` (promoted: ${moved.join(', ')})` : ''}`, wsId);
+    res.json({ success: true, promoted: moved, aiConfig: await getBotAiConfig(botId, wsId) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Per-bot webhook: generates a secret for THIS bot only and registers the
+// webhook with Telegram. Telegram stops delivering getUpdates while a webhook is
+// set, so polling for this bot is stopped; DELETE switches back to polling.
+router.post('/bots/:botId/webhook', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const { botId } = req.params;
+    const baseUrl = String(req.body?.publicBaseUrl || '').trim().replace(/\/+$/, '');
+    if (!/^https:\/\/[^\s/]+/i.test(baseUrl)) {
+      return res.status(400).json({ success: false, error: 'publicBaseUrl must be an https:// URL reachable by Telegram.' });
+    }
+    const bot = decryptChannelRow(await queryOne("SELECT * FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram'", [botId, wsId]));
+    if (!bot) return res.status(404).json({ success: false, error: 'Telegram bot not found' });
+
+    const crypto = require('node:crypto');
+    const secret = crypto.randomBytes(24).toString('hex');
+    const webhookUrl = `${baseUrl}/api/telegram/webhook/${encodeURIComponent(botId)}`;
+    const tgRes = await fetch(`https://api.telegram.org/bot${bot.access_token}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: webhookUrl, secret_token: secret, allowed_updates: ['message', 'channel_post', 'callback_query'] })
+    });
+    const data = await tgRes.json().catch(() => ({}));
+    if (!tgRes.ok || !data.ok) {
+      return res.status(400).json({ success: false, error: data.description || `Telegram setWebhook failed (HTTP ${tgRes.status})` });
+    }
+    await execute(
+      `UPDATE channels SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
+       WHERE id = $2 AND workspace_id = $3`,
+      [JSON.stringify({ webhookSecret: secret, webhookUrl, deliveryMode: 'webhook' }), botId, wsId]
+    );
+    stopBotPolling(botId);
+    await logActivity('telegram', 'bot_webhook_set', 'success', `Webhook registered for bot ${botId}`, wsId);
+    res.json({ success: true, webhookUrl, deliveryMode: 'webhook' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/bots/:botId/webhook', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const { botId } = req.params;
+    const bot = decryptChannelRow(await queryOne("SELECT * FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram'", [botId, wsId]));
+    if (!bot) return res.status(404).json({ success: false, error: 'Telegram bot not found' });
+    const tgRes = await fetch(`https://api.telegram.org/bot${bot.access_token}/deleteWebhook`, { method: 'POST' });
+    const data = await tgRes.json().catch(() => ({}));
+    if (!tgRes.ok || !data.ok) {
+      return res.status(400).json({ success: false, error: data.description || `Telegram deleteWebhook failed (HTTP ${tgRes.status})` });
+    }
+    // Remove only the webhook keys; the polling offset (lastUpdateId) is kept.
+    await execute(
+      `UPDATE channels SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'webhookSecret' - 'webhookUrl') || '{"deliveryMode":"polling"}'::jsonb, updated_at = NOW()
+       WHERE id = $1 AND workspace_id = $2`,
+      [botId, wsId]
+    );
+    if (isHttpPollerEnabled() && (Boolean(global.__telegramPollerOwner) || String(process.env.RUN_EMBEDDED_WORKER || '').toLowerCase() === 'true') && bot.status === 'active') {
+      startBotPolling(decryptChannelRow(await queryOne('SELECT * FROM channels WHERE id = $1 AND workspace_id = $2', [botId, wsId])));
+    }
+    await logActivity('telegram', 'bot_webhook_removed', 'success', `Webhook removed for bot ${botId}; polling resumed`, wsId);
+    res.json({ success: true, deliveryMode: 'polling' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1166,19 +1313,30 @@ router.post('/scheduled/:id/run-now', async (req, res) => {
 // Webhook endpoint (verifies secret, persists to webhook_outbox_events, enqueues to pg-boss, ACKs promptly)
 router.post('/webhook/:botId?', async (req, res) => {
   try {
-    const botId = req.params.botId || '';
+    let botId = req.params.botId || '';
     let botSecret = '';
     let wsId = String(req.query.workspaceId || DEFAULT_WORKSPACE_ID);
     if (botId) {
       const botRow = await queryOne("SELECT metadata, workspace_id FROM channels WHERE id = $1 AND platform = 'telegram'", [botId]);
-      if (botRow) {
-        wsId = botRow.workspace_id || wsId;
-        const meta = parseJsonField(botRow.metadata, {});
-        botSecret = meta?.webhookSecret || '';
+      if (!botRow) {
+        // Never route an update for an unknown bot to some other bot.
+        return res.status(404).json({ ok: false, error: 'Unknown Telegram bot.' });
       }
+      wsId = botRow.workspace_id || wsId;
+      const meta = parseJsonField(botRow.metadata, {});
+      botSecret = meta?.webhookSecret || '';
+    } else {
+      // Bot-less legacy URL: only allowed when exactly one bot (or none) can own it.
+      const bots = await query("SELECT id FROM channels WHERE workspace_id = $1 AND platform = 'telegram' AND status = 'active'", [wsId]);
+      if (bots.length > 1) {
+        return res.status(400).json({ ok: false, error: 'This workspace has several Telegram bots; use /api/telegram/webhook/<botId>.' });
+      }
+      if (bots.length === 1) botId = String(bots[0].id);
     }
 
-    const verification = await verifyTelegramWebhookRequest(req, botSecret, wsId);
+    // A bot with its own secret accepts ONLY that secret, so one bot's (or the
+    // workspace's shared) secret can never inject updates into another bot.
+    const verification = await verifyTelegramWebhookRequest(req, botSecret, wsId, { exclusive: Boolean(botSecret) });
     if (!verification.valid) {
       return res.status(verification.status || 401).json({ ok: false, error: verification.reason });
     }
@@ -1482,8 +1640,10 @@ router.get('/settings', async (req, res) => {
         TELEGRAM_HUMAN_HANDOFF_KEYWORDS: (await getSetting('TELEGRAM_HUMAN_HANDOFF_KEYWORDS', wsId)) || '',
         TELEGRAM_HUMAN_HANDOFF_MESSAGE: (await getSetting('TELEGRAM_HUMAN_HANDOFF_MESSAGE', wsId)) || '',
         TELEGRAM_DEFAULT_NOTIFY_CHAT_ID: (await getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID', wsId)) || '',
-        TELEGRAM_KNOWLEDGE_BASE: (await getSetting('TELEGRAM_KNOWLEDGE_BASE', wsId)) || ''
+        TELEGRAM_KNOWLEDGE_BASE: (await getSetting('TELEGRAM_KNOWLEDGE_BASE', wsId)) || '',
+        TELEGRAM_DEFAULT_BOT_ID: (await getSetting('TELEGRAM_DEFAULT_BOT_ID', wsId)) || ''
       },
+      effectiveDefaultBotId: await resolveDefaultTelegramBotId(wsId),
       aiProviders: await getAvailableAiProviders(wsId)
     });
   } catch (err) {
@@ -1514,8 +1674,17 @@ router.post('/settings', async (req, res) => {
       'TELEGRAM_HUMAN_HANDOFF_KEYWORDS',
       'TELEGRAM_HUMAN_HANDOFF_MESSAGE',
       'TELEGRAM_DEFAULT_NOTIFY_CHAT_ID',
-      'TELEGRAM_KNOWLEDGE_BASE'
+      'TELEGRAM_KNOWLEDGE_BASE',
+      'TELEGRAM_DEFAULT_BOT_ID'
     ];
+
+    if (req.body.TELEGRAM_DEFAULT_BOT_ID) {
+      const exists = await queryOne(
+        "SELECT 1 FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram'",
+        [String(req.body.TELEGRAM_DEFAULT_BOT_ID), wsId]
+      );
+      if (!exists) return res.status(400).json({ success: false, error: 'Default bot must be one of this workspace\'s Telegram bots.' });
+    }
 
     for (const key of allowedKeys) {
       if (req.body[key] !== undefined && !isMaskedPlaceholder(req.body[key])) {

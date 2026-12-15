@@ -86,6 +86,15 @@ function getAvailableCourseTopics(chunks = []) {
     .map(({ id, title }) => ({ id, title }));
 }
 
+// Telegram uses ONE shared knowledge base for every connected bot: a source scoped
+// to any Telegram bot of the workspace is visible to all Telegram bots. Other
+// integrations (e.g. WhatsApp) keep their existing per-channel scoping.
+const SHARED_KB_PLATFORMS = new Set(['telegram']);
+function sharedPlatformFor(integration) {
+  const key = String(integration || '').trim().toLowerCase();
+  return SHARED_KB_PLATFORMS.has(key) ? key : null;
+}
+
 async function retrieveMessagingKnowledge({ query: searchText, integration, workspaceId, accountId = null, channelId = null, limit = 8 }) {
   let scopedAccountId = null;
   if (accountId) {
@@ -104,6 +113,8 @@ async function retrieveMessagingKnowledge({ query: searchText, integration, work
     integration,
     accountId: scopedAccountId,
     channelId,
+    // Telegram: one shared knowledge base for every connected bot.
+    sharedChannelPlatform: sharedPlatformFor(integration),
     limit
   });
 }
@@ -361,10 +372,17 @@ async function listKnowledgeCourses({ workspaceId, channelId = null, integration
      WHERE workspace_id = $1
        AND is_active = true
        AND ingestion_status = 'ready'
-       AND (channel_id IS NULL OR ($2::text IS NOT NULL AND channel_id = $2))
+       AND (
+         channel_id IS NULL
+         OR ($2::text IS NOT NULL AND channel_id = $2)
+         OR ($4::text IS NOT NULL AND EXISTS (
+           SELECT 1 FROM channels ch
+           WHERE ch.id = knowledge_sources.channel_id AND ch.workspace_id = knowledge_sources.workspace_id AND ch.platform = $4
+         ))
+       )
        AND (integration_scope IS NULL OR integration_scope @> ARRAY[$3::text])
      ORDER BY created_at ASC`,
-    [workspaceId, channelId || null, integration]
+    [workspaceId, channelId || null, integration, sharedPlatformFor(integration)]
   );
 
   const courses = [];
@@ -444,10 +462,17 @@ async function listCompanyKnowledgeSources({ workspaceId, channelId = null, inte
      WHERE workspace_id = $1
        AND is_active = true
        AND ingestion_status = 'ready'
-       AND (channel_id IS NULL OR ($2::text IS NOT NULL AND channel_id = $2))
+       AND (
+         channel_id IS NULL
+         OR ($2::text IS NOT NULL AND channel_id = $2)
+         OR ($4::text IS NOT NULL AND EXISTS (
+           SELECT 1 FROM channels ch
+           WHERE ch.id = knowledge_sources.channel_id AND ch.workspace_id = knowledge_sources.workspace_id AND ch.platform = $4
+         ))
+       )
        AND (integration_scope IS NULL OR integration_scope @> ARRAY[$3::text])
      ORDER BY created_at ASC`,
-    [workspaceId, channelId || null, integration]
+    [workspaceId, channelId || null, integration, sharedPlatformFor(integration)]
   );
 
   const companySources = [];

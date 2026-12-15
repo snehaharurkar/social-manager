@@ -66,6 +66,16 @@ async function processComment(comment, channel) {
   if (comment.replied) return false;
   const wsId = channel.workspace_id || comment.workspace_id;
 
+  // When the AI Comment Agent is in Mode 4 for this channel it owns the replies; legacy keyword
+  // rules would otherwise post a second, ungoverned reply to the same comment.
+  const agentSetting = await queryOne(
+    'SELECT autonomy_mode FROM comment_agent_settings WHERE workspace_id = $1 AND channel_id = $2',
+    [wsId, channel.id]
+  ).catch(() => null);
+  if (agentSetting?.autonomy_mode === 'autonomous') {
+    return false;
+  }
+
   const rules = await query(
     `SELECT * FROM rules
      WHERE workspace_id = $1 AND is_active = 1 AND (platform = 'all' OR platform = $2)

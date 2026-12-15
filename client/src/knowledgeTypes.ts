@@ -146,3 +146,35 @@ export interface KnowledgeScope {
   channelId?: string;
   integrationScope?: string[];
 }
+
+export interface KnowledgeDeleteResult {
+  deleted: Array<{ id: string; sourceName: string }>;
+  notFound: string[];
+  deletedChunkCount: number;
+  filesRemoved: number;
+}
+
+export interface KnowledgeDuplicateSource {
+  id: string;
+  sourceName: string;
+  checksum: string | null;
+  createdAt: string;
+  ingestionStatus: string;
+  isActive: boolean;
+  sizeBytes: number | null;
+  chunkCount: number;
+}
+
+export interface KnowledgeDuplicateGroup {
+  reason: 'same_content' | 'same_name';
+  key: string;
+  sources: KnowledgeDuplicateSource[];
+  keepSourceId: string;
+  duplicateSourceIds: string[];
+}
+
+export interface KnowledgeDuplicateReport {
+  groups: KnowledgeDuplicateGroup[];
+  suggestedSourceIds: string[];
+  totalGroups: number;
+}

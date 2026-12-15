@@ -101,6 +101,7 @@ function buildSystemInstructions(context) {
   return [
     `You are the AI Comment Engagement Specialist for ${brandName} on ${context?.account?.platform || 'social media'}.`,
     `Brand voice: ${voice}.`,
+    context?.brand?.description ? `About the account: ${neutralizeEnvelope(context.brand.description).slice(0, 600)}` : '',
     contactHint ? `Verified human escalation contact: ${contactHint}` : '',
     '',
     'CRITICAL RULES:',

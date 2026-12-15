@@ -38,7 +38,9 @@ import type {
   KnowledgeBatch,
   KnowledgeSearchResult,
   KnowledgeSourceDetail,
-  KnowledgeSourceList
+  KnowledgeSourceList,
+  KnowledgeDeleteResult,
+  KnowledgeDuplicateReport
 } from './knowledgeTypes';
 
 export const getApiBase = (): string => {
@@ -553,6 +555,39 @@ export const api = {
     return data.source;
   },
 
+  async deleteKnowledgeSource(id: string): Promise<KnowledgeDeleteResult> {
+    const res = await fetch(`${getApiBase()}/knowledge/sources/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    });
+    const data = await safeJson(res, 'Failed to delete Knowledge document');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Failed to delete Knowledge document (HTTP ${res.status})`);
+    }
+    return data as KnowledgeDeleteResult;
+  },
+
+  async deleteKnowledgeSources(ids: string[]): Promise<KnowledgeDeleteResult> {
+    const res = await fetch(`${getApiBase()}/knowledge/sources/bulk-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourceIds: ids })
+    });
+    const data = await safeJson(res, 'Failed to delete Knowledge documents');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Failed to delete Knowledge documents (HTTP ${res.status})`);
+    }
+    return data as KnowledgeDeleteResult;
+  },
+
+  async getKnowledgeDuplicates(): Promise<KnowledgeDuplicateReport> {
+    const res = await fetch(`${getApiBase()}/knowledge/duplicates`);
+    const data = await safeJson(res, 'Failed to find duplicate Knowledge documents');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Failed to find duplicate documents (HTTP ${res.status})`);
+    }
+    return data as KnowledgeDuplicateReport;
+  },
+
   async searchKnowledge(input: {
     query: string;
     integration: string;
@@ -805,10 +840,23 @@ export const api = {
     return data;
   },
 
-  async getTelegramBots(): Promise<{ bots: any[]; aiProviders?: any }> {
+  async getTelegramBots(): Promise<{ bots: any[]; aiProviders?: any; defaultBotId?: string | null }> {
     const res = await fetch(`${getApiBase()}/telegram/bots`);
     const data = await safeJson(res, 'Failed to fetch Telegram bots');
-    return { bots: data.bots || [], aiProviders: data.aiProviders };
+    return { bots: data.bots || [], aiProviders: data.aiProviders, defaultBotId: data.defaultBotId ?? null };
+  },
+
+  // Clears a bot's old per-bot AI overrides so it uses the shared settings.
+  // promote=true first copies them into the shared settings (affects every bot).
+  async useSharedTelegramSettings(botId: string, promote: boolean): Promise<any> {
+    const res = await fetch(`${getApiBase()}/telegram/bots/${encodeURIComponent(botId)}/use-shared-settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ promote })
+    });
+    const data = await safeJson(res, 'Failed to update bot settings');
+    if (!data.success) throw new Error(data.error || 'Failed to update bot settings');
+    return data;
   },
 
   async saveTelegramBotSettings(botId: string, payload: { custom_label?: string; status?: string; aiConfig?: Record<string, any> }): Promise<any> {

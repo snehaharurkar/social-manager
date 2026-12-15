@@ -362,7 +362,28 @@ const RAW_TOOLS = [
 
       let replyId = null;
       if (channel.platform === 'youtube') {
-        const ytRes = await replyToYouTubeComment(channel.access_token, platformCommentId, input.replyText);
+        // YouTube only accepts replies under a TOP-LEVEL comment: for a reply-to-a-reply, answer in
+        // the same thread (root comment), which is how YouTube Studio replies as well.
+        const threadRow = comment.root_comment_id !== undefined
+          ? comment
+          : await queryOne(
+              'SELECT parent_comment_id, root_comment_id FROM social_comments WHERE platform_comment_id = $1 AND workspace_id = $2 LIMIT 1',
+              [platformCommentId, ctx.workspaceId]
+            );
+        const ytParentId = threadRow?.root_comment_id && threadRow?.parent_comment_id
+          ? String(threadRow.root_comment_id)
+          : platformCommentId;
+        const { getValidYouTubeAccessToken } = require('./commentAgent/platforms/youtubeAdapter');
+        let ytToken = await getValidYouTubeAccessToken(rawChannel);
+        let ytRes;
+        try {
+          ytRes = await replyToYouTubeComment(ytToken, ytParentId, input.replyText);
+        } catch (err) {
+          // 401 = access token expired/revoked; nothing was published, so refresh once and retry.
+          if (Number(err.statusCode) !== 401) throw err;
+          ytToken = await getValidYouTubeAccessToken(rawChannel, { force: true });
+          ytRes = await replyToYouTubeComment(ytToken, ytParentId, input.replyText);
+        }
         replyId = ytRes?.replyId ? String(ytRes.replyId) : null;
       } else if (channel.platform === 'instagram') {
         const { postInstagramCommentReply } = require('./commentAgent/platforms/instagramAdapter');

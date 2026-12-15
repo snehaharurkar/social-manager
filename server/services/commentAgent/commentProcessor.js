@@ -297,6 +297,31 @@ async function ingestAndProcessComment({
       };
     }
 
+    // Mode 4: never spend an LLM call (or reply) on comments older than the autonomy window.
+    // This keeps the first sync after enabling Mode 4 from answering months-old comments.
+    const maxAgeHours = Number(context.settings.max_comment_age_hours ?? 72);
+    if (
+      context.settings.autonomy_mode === 'autonomous' &&
+      matchingRules.length === 0 &&
+      maxAgeHours > 0 &&
+      Number.isFinite(context.commentAgeHours) &&
+      context.commentAgeHours > maxAgeHours
+    ) {
+      const reasons = [`comment_too_old:${Math.round(context.commentAgeHours)}h>${maxAgeHours}h`];
+      const skippedComment = await queryOne(
+        `UPDATE social_comments
+         SET status = 'skipped', agent_decision = 'skip', agent_reasons = $2::jsonb, updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [socialComment.id, JSON.stringify(reasons)]
+      );
+      await execute(
+        `INSERT INTO comment_events (workspace_id, social_comment_id, event_type, actor_id, message, metadata_json)
+         VALUES ($1, $2, 'policy_skip', 'comment_agent', $3, $4::jsonb)`,
+        [wsId, socialComment.id, 'Skipped without analysis: older than the Mode 4 reply window.', JSON.stringify({ reasons })]
+      ).catch(() => {});
+      return { deduplicated: false, socialComment: skippedComment, conversation, decision: 'skip', reasons };
+    }
+
     const configuredSourceIds = Array.from(
       new Set(matchingRules.flatMap((r) => (Array.isArray(r.knowledge_source_ids) ? r.knowledge_source_ids : [])))
     );
@@ -507,6 +532,15 @@ async function ingestAndProcessComment({
       draftStatus = 'approved';
       approvedBy = context.settings.updated_by || 'autonomous_policy';
       approvedAt = new Date().toISOString();
+    } else if (policy.decision === 'skip') {
+      // Mode 4: not eligible for an autonomous reply. Keep the draft as a plain suggestion
+      // (a human may still send it manually), but never put it in the approval queue.
+      nextCommentStatus = 'skipped';
+      draftStatus = 'draft';
+    } else if (policy.decision === 'defer') {
+      // Mode 4: temporarily blocked (cooldown, daily limit, quiet hours, pause). Retried automatically.
+      nextCommentStatus = 'deferred';
+      draftStatus = 'draft';
     }
 
     let draft = null;
@@ -561,8 +595,22 @@ async function ingestAndProcessComment({
     }
 
     const updatedComment = await queryOne(
-      `UPDATE social_comments SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
-      [nextCommentStatus, socialComment.id]
+      `UPDATE social_comments
+       SET status = $1,
+           agent_decision = $3,
+           agent_reasons = $4::jsonb,
+           next_attempt_at = $5,
+           process_attempts = process_attempts + 1,
+           last_error = NULL,
+           updated_at = NOW()
+       WHERE id = $2 RETURNING *`,
+      [
+        nextCommentStatus,
+        socialComment.id,
+        policy.decision,
+        JSON.stringify(policy.reasons || []),
+        policy.decision === 'defer' ? policy.retryAt || null : null
+      ]
     );
 
     await execute(

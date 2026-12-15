@@ -136,7 +136,15 @@ async function replyToInstagramComment(accessToken, commentId, replyMessage) {
     }
   );
   const data = await res.json();
-  if (data.error) throw new Error(data.error.message);
+  if (data.error) {
+    const err = new Error(data.error.message);
+    err.statusCode = res.status || 400;
+    err.providerErrorCode = data.error.code || null;
+    // Meta OAuthException code 190 = access token expired / invalidated
+    if (Number(data.error.code) === 190) err.code = 'META_TOKEN_EXPIRED';
+    else if ([4, 17, 32, 613].includes(Number(data.error.code))) err.statusCode = 429;
+    throw err;
+  }
   return data; // { id: "reply_id" }
 }
 

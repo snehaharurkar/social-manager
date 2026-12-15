@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const multer = require('multer');
 const path = require('path');
@@ -319,7 +320,7 @@ router.get('/leads', async (req, res) => {
 });
 
 // Fetch single lead details with call history
-router.get('/leads/:id', async (req, res) => {
+router.get('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const lead = await queryOne(
@@ -583,7 +584,7 @@ router.get('/campaigns', async (req, res) => {
   }
 });
 
-router.get('/campaigns/:id', async (req, res) => {
+router.get('/campaigns/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const campaign = await queryOne('SELECT * FROM calling_campaigns WHERE id = $1 AND workspace_id = $2', [req.params.id, req.user.workspaceId]);
     if (!campaign) return res.status(404).json({ success: false, error: 'Campaign not found' });
@@ -637,7 +638,7 @@ router.delete('/campaigns/:id', async (req, res) => {
 });
 
 // Export campaign leads to Excel buffer
-router.get('/campaigns/:id/export', async (req, res) => {
+router.get('/campaigns/:id/export', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const campaignId = Number(req.params.id);

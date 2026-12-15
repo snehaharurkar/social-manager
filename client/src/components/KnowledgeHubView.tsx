@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -6,12 +6,14 @@ import {
   ChevronLeft,
   ChevronRight,
   CloudUpload,
+  CopyCheck,
   FileText,
   FileUp,
   LoaderCircle,
   RefreshCw,
   Search,
   ShieldAlert,
+  Trash2,
   X
 } from 'lucide-react';
 import { api } from '../api';
@@ -20,6 +22,7 @@ import type {
   KnowledgeScope,
   KnowledgeSearchResult,
   KnowledgeSource,
+  KnowledgeDuplicateReport,
   KnowledgeSourceDetail,
   KnowledgeSourceList
 } from '../knowledgeTypes';
@@ -27,6 +30,7 @@ import { validateKnowledgeFiles } from '../knowledgeValidation';
 import { MultiFileUploader } from './MultiFileUploader';
 
 const PAGE_SIZE = 50;
+const MAX_DELETE_PER_REQUEST = 100;
 const EMPTY_SOURCES: KnowledgeSource[] = [];
 const INTEGRATIONS = [
   { id: 'youtube', label: 'YouTube' },
@@ -50,6 +54,37 @@ type KnowledgeAccountOption = {
   label: string;
 };
 type ToastMessage = { type: 'success' | 'error'; text: string };
+type PendingDelete = { ids: string[]; names: string[] };
+
+function SelectAllCheckbox({
+  checked,
+  indeterminate,
+  disabled,
+  onChange,
+  label
+}: {
+  checked: boolean;
+  indeterminate: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+  label: string;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      aria-label={label}
+      checked={checked}
+      disabled={disabled}
+      onChange={(event) => onChange(event.target.checked)}
+      className="h-4 w-4 cursor-pointer rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+    />
+  );
+}
 
 const EMPTY_SCOPE: ScopeSelection = {
   mode: 'workspace',
@@ -225,6 +260,17 @@ export const KnowledgeHubView: React.FC = () => {
   const [detailError, setDetailError] = useState('');
   const [retryingSourceId, setRetryingSourceId] = useState('');
 
+  // Selection survives paging: id -> document name (the name is shown in the delete prompt).
+  const [selected, setSelected] = useState<Map<string, string>>(() => new Map());
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
+  const [duplicates, setDuplicates] = useState<KnowledgeDuplicateReport | null>(null);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [duplicatesError, setDuplicatesError] = useState('');
+
   const offset = page * PAGE_SIZE;
   const fetchSources = useCallback(
     (requestedOffset: number) => api.getKnowledgeSources({ limit: PAGE_SIZE, offset: requestedOffset }),
@@ -294,6 +340,8 @@ export const KnowledgeHubView: React.FC = () => {
 
   const sources = sourceData?.sources ?? EMPTY_SOURCES;
   const summary = sourceData?.summary;
+  const pageSelectedCount = sources.filter((item) => selected.has(item.id)).length;
+  const allOnPageSelected = sources.length > 0 && pageSelectedCount === sources.length;
   const activeProcessing = useMemo(
     () => sources.some((source) => ['pending', 'processing'].includes(source.display_status)),
     [sources]
@@ -393,6 +441,108 @@ export const KnowledgeHubView: React.FC = () => {
       setToast({ type: 'error', text: getErrorMessage(error) });
     } finally {
       setRetryingSourceId('');
+    }
+  };
+
+  const toggleSelected = (id: string, name: string, checked: boolean) => {
+    setSelected((current) => {
+      const next = new Map(current);
+      if (checked) next.set(id, name);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const selectMany = (items: Array<{ id: string; name: string }>, checked: boolean) => {
+    setSelected((current) => {
+      const next = new Map(current);
+      for (const item of items) {
+        if (checked) next.set(item.id, item.name);
+        else next.delete(item.id);
+      }
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelected(new Map());
+
+  const loadDuplicates = async () => {
+    setDuplicatesOpen(true);
+    setDuplicatesLoading(true);
+    setDuplicatesError('');
+    try {
+      setDuplicates(await api.getKnowledgeDuplicates());
+    } catch (error) {
+      setDuplicates(null);
+      setDuplicatesError(getErrorMessage(error));
+    } finally {
+      setDuplicatesLoading(false);
+    }
+  };
+
+  const selectSuggestedDuplicates = () => {
+    if (!duplicates) return;
+    const names = new Map<string, string>();
+    for (const group of duplicates.groups) {
+      for (const item of group.sources) names.set(item.id, item.sourceName);
+    }
+    selectMany(
+      duplicates.suggestedSourceIds.map((id) => ({ id, name: names.get(id) || id })),
+      true
+    );
+  };
+
+  const requestDelete = (items: Array<{ id: string; name: string }>) => {
+    if (!items.length) return;
+    setDeleteError('');
+    setPendingDelete({ ids: items.map((item) => item.id), names: items.map((item) => item.name) });
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    setDeleteError('');
+    const removed = new Set<string>();
+    let chunkCount = 0;
+    try {
+      for (let index = 0; index < pendingDelete.ids.length; index += MAX_DELETE_PER_REQUEST) {
+        const batch = pendingDelete.ids.slice(index, index + MAX_DELETE_PER_REQUEST);
+        const result = batch.length === 1
+          ? await api.deleteKnowledgeSource(batch[0])
+          : await api.deleteKnowledgeSources(batch);
+        for (const item of result.deleted) removed.add(item.id);
+        // A document someone else already deleted is gone either way.
+        for (const id of result.notFound) removed.add(id);
+        chunkCount += result.deletedChunkCount;
+      }
+      setPendingDelete(null);
+      selectMany([...removed].map((id) => ({ id, name: '' })), false);
+      if (detailSource && removed.has(detailSource.id)) setDetailSource(null);
+      const count = pendingDelete.ids.length;
+      setToast({
+        type: 'success',
+        text: `Deleted ${count} document${count === 1 ? '' : 's'} and ${chunkCount} knowledge chunk${chunkCount === 1 ? '' : 's'}. They are no longer used for answers.`
+      });
+      const remainingOnPage = sources.filter((item) => !removed.has(item.id)).length;
+      if (remainingOnPage === 0 && page > 0) {
+        setLoadingSources(true);
+        setPage((current) => Math.max(0, current - 1));
+      } else {
+        await loadSources(offset, false);
+      }
+      if (duplicatesOpen) await loadDuplicates();
+    } catch (error) {
+      if (removed.size) {
+        selectMany([...removed].map((id) => ({ id, name: '' })), false);
+        await loadSources(offset, false);
+      }
+      setDeleteError(
+        removed.size
+          ? `${removed.size} document${removed.size === 1 ? ' was' : 's were'} deleted before an error: ${getErrorMessage(error)}`
+          : getErrorMessage(error)
+      );
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -643,16 +793,126 @@ export const KnowledgeHubView: React.FC = () => {
             <h2 className="text-base font-bold text-slate-900">Document library</h2>
             <p className="mt-1 text-xs text-slate-500">Sources and their latest ingestion status for this workspace.</p>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadSources(offset)}
-            disabled={loadingSources}
-            className="inline-flex min-h-9 items-center justify-center gap-2 self-start rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50 sm:self-auto"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingSources ? 'animate-spin' : ''}`} aria-hidden="true" />
-            Refresh
-          </button>
+          <div className="flex flex-wrap gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => void loadDuplicates()}
+              disabled={duplicatesLoading}
+              className="inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              {duplicatesLoading
+                ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                : <CopyCheck className="h-3.5 w-3.5" aria-hidden="true" />}
+              Find duplicates
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadSources(offset)}
+              disabled={loadingSources}
+              className="inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingSources ? 'animate-spin' : ''}`} aria-hidden="true" />
+              Refresh
+            </button>
+          </div>
         </div>
+
+        {duplicatesOpen && (
+          <div aria-label="Duplicate documents" role="region" className="m-4 rounded-xl border border-amber-200 bg-amber-50/60 p-4">
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Duplicate documents</h3>
+                <p className="mt-1 text-xs text-slate-600">
+                  Same content means the files are byte-for-byte identical. Same name means the names match but the content differs, so check before deleting. The oldest copy in each group is marked to keep.
+                </p>
+              </div>
+              <div className="flex shrink-0 gap-2">
+                {duplicates && duplicates.suggestedSourceIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={selectSuggestedDuplicates}
+                    className="rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700"
+                  >
+                    Select all duplicates ({duplicates.suggestedSourceIds.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Close duplicate documents"
+                  onClick={() => setDuplicatesOpen(false)}
+                  className="rounded-lg border border-amber-200 bg-white p-1.5 text-slate-500 hover:text-slate-800"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+            {duplicatesLoading && !duplicates ? (
+              <p role="status" className="mt-3 flex items-center gap-2 text-xs text-slate-600">
+                <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                Looking for duplicates…
+              </p>
+            ) : duplicatesError ? (
+              <p role="alert" className="mt-3 text-xs text-rose-700">{duplicatesError}</p>
+            ) : duplicates && duplicates.groups.length === 0 ? (
+              <p className="mt-3 text-xs font-semibold text-emerald-700">No duplicate documents found.</p>
+            ) : duplicates ? (
+              <ul className="mt-3 space-y-3">
+                {duplicates.groups.map((group) => (
+                  <li key={`${group.reason}:${group.key}`} className="rounded-lg border border-amber-100 bg-white p-3">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                      {group.reason === 'same_content' ? 'Same content' : 'Same name, different content'} · {group.sources.length} copies
+                    </p>
+                    <ul className="mt-2 space-y-1.5">
+                      {group.sources.map((item) => (
+                        <li key={item.id} className="flex items-center gap-2 text-xs text-slate-700">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select duplicate ${item.sourceName} uploaded ${formatDate(item.createdAt)}`}
+                            checked={selected.has(item.id)}
+                            onChange={(event) => toggleSelected(item.id, item.sourceName, event.target.checked)}
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                          />
+                          <span className="break-all font-semibold">{item.sourceName}</span>
+                          <span className="text-slate-400">{formatDate(item.createdAt)} · {item.chunkCount} chunks</span>
+                          {item.id === group.keepSourceId && (
+                            <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200">
+                              Keep (oldest)
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        )}
+
+        {selected.size > 0 && (
+          <div role="toolbar" aria-label="Selected documents" className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-100 bg-indigo-50 px-4 py-2.5">
+            <p className="text-xs font-semibold text-indigo-900">
+              {selected.size} document{selected.size === 1 ? '' : 's'} selected
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+              >
+                Deselect all
+              </button>
+              <button
+                type="button"
+                onClick={() => requestDelete([...selected.entries()].map(([id, name]) => ({ id, name })))}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-700"
+              >
+                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                Delete selected
+              </button>
+            </div>
+          </div>
+        )}
 
         {sourceError && (
           <div role="alert" className="m-4 flex flex-col items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 sm:flex-row sm:items-center">
@@ -696,6 +956,17 @@ export const KnowledgeHubView: React.FC = () => {
               <table className="w-full min-w-[760px] text-left">
                 <thead className="bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500">
                   <tr>
+                    <th scope="col" className="w-10 py-3 pl-5 pr-1">
+                      <SelectAllCheckbox
+                        label="Select all documents on this page"
+                        checked={allOnPageSelected}
+                        indeterminate={pageSelectedCount > 0 && !allOnPageSelected}
+                        onChange={(checked) => selectMany(
+                          sources.map((item) => ({ id: item.id, name: item.source_name })),
+                          checked
+                        )}
+                      />
+                    </th>
                     <th scope="col" className="px-5 py-3">Document</th>
                     <th scope="col" className="px-4 py-3">Uploaded</th>
                     <th scope="col" className="px-4 py-3">Status</th>
@@ -706,7 +977,19 @@ export const KnowledgeHubView: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {sources.map((source) => (
-                    <tr key={source.id} className="align-top hover:bg-slate-50/70">
+                    <tr
+                      key={source.id}
+                      className={`align-top hover:bg-slate-50/70 ${selected.has(source.id) ? 'bg-indigo-50/50' : ''}`}
+                    >
+                      <td className="py-4 pl-5 pr-1">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${source.source_name}`}
+                          checked={selected.has(source.id)}
+                          onChange={(event) => toggleSelected(source.id, source.source_name, event.target.checked)}
+                          className="mt-2 h-4 w-4 cursor-pointer rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                      </td>
                       <td className="px-5 py-4">
                         <div className="flex min-w-48 items-start gap-2.5">
                           <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
@@ -766,6 +1049,15 @@ export const KnowledgeHubView: React.FC = () => {
                               Retry
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => requestDelete([{ id: source.id, name: source.source_name }])}
+                            aria-label={`Delete ${source.source_name}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            Delete
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -807,6 +1099,62 @@ export const KnowledgeHubView: React.FC = () => {
           </>
         ) : null}
       </section>
+
+      {pendingDelete && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-sm sm:p-6">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="knowledge-delete-title"
+            aria-describedby="knowledge-delete-description"
+            className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl"
+          >
+            <div className="flex items-start gap-3 border-b border-slate-100 px-5 py-4">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600">
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div>
+                <h2 id="knowledge-delete-title" className="text-base font-bold text-slate-900">
+                  Delete {pendingDelete.ids.length === 1 ? 'this document' : `${pendingDelete.ids.length} documents`}?
+                </h2>
+                <p id="knowledge-delete-description" className="mt-1 text-xs leading-5 text-slate-600">
+                  The file, its text chunks and its search index are removed permanently. Telegram bots, the comment agent and other assistants will stop using it straight away. This cannot be undone.
+                </p>
+              </div>
+            </div>
+            <ul className="max-h-40 space-y-1 overflow-y-auto px-5 py-3 text-xs text-slate-700">
+              {pendingDelete.names.slice(0, 8).map((name, index) => (
+                <li key={`${pendingDelete.ids[index]}`} className="break-all">• {name}</li>
+              ))}
+              {pendingDelete.names.length > 8 && (
+                <li className="text-slate-500">…and {pendingDelete.names.length - 8} more</li>
+              )}
+            </ul>
+            {deleteError && (
+              <p role="alert" className="mx-5 mb-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">{deleteError}</p>
+            )}
+            <div className="flex justify-end gap-2 border-t border-slate-100 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                disabled={deleting}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDelete()}
+                disabled={deleting}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deleting && <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                {deleting ? 'Deleting…' : 'Delete permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {uploadOpen && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-slate-950/45 p-3 backdrop-blur-sm sm:p-6">

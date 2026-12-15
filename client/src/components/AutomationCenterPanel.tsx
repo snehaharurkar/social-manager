@@ -50,9 +50,13 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
     event_type: 'new_lead',
     description: '',
     chat_id: '',
+    bot_channel_id: '',
     template: '🔔 <b>{event_name}</b>\nName: {name}\nDetails: {details}',
     is_enabled: true
   });
+  // Connected Telegram bots, so each alert can choose which bot sends it.
+  const [tgBots, setTgBots] = useState<{ id: string; label: string }[]>([]);
+  const [defaultTgBotId, setDefaultTgBotId] = useState<string | null>(null);
 
   const showToast = (type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
@@ -64,6 +68,16 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
     try {
       const res = await api.getAutomationCenter();
       setData(res);
+      try {
+        const botsRes = await api.getTelegramBots();
+        setTgBots((botsRes.bots || []).map((b: any) => ({
+          id: String(b.id),
+          label: `${b.custom_label || b.display_name || b.id}${b.username ? ` (${String(b.username).startsWith('@') ? b.username : `@${b.username}`})` : ''}`
+        })));
+        setDefaultTgBotId((botsRes as any).defaultBotId || null);
+      } catch {
+        setTgBots([]);
+      }
     } catch (err: any) {
       showToast('err', err.message || 'Failed to load Automation Center');
     } finally {
@@ -177,6 +191,7 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
         event_type: ruleForm.event_type,
         description: ruleForm.description.trim(),
         chat_id: ruleForm.chat_id.trim(),
+        bot_channel_id: ruleForm.bot_channel_id,
         template: ruleForm.template,
         is_enabled: ruleForm.is_enabled ? 1 : 0
       });
@@ -186,6 +201,7 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
         event_type: 'new_lead',
         description: '',
         chat_id: '',
+        bot_channel_id: '',
         template: '🔔 <b>{event_name}</b>\nName: {name}\nDetails: {details}',
         is_enabled: true
       });
@@ -423,7 +439,12 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
                       )}
                     </div>
                     <div className="text-[11px] text-slate-500">
-                      Destination: <span className="font-mono">{rule.chat_id || data.summary?.defaultTelegramDestination || 'Default Channel'}</span>
+                      Bot: <span className="font-semibold">{
+                        rule.bot_channel_id
+                          ? (tgBots.find(b => b.id === rule.bot_channel_id)?.label || rule.bot_channel_id)
+                          : (defaultTgBotId ? `Default (${tgBots.find(b => b.id === defaultTgBotId)?.label || defaultTgBotId})` : 'No default bot set')
+                      }</span>
+                      {' • '}Destination: <span className="font-mono">{rule.chat_id || data.summary?.defaultTelegramDestination || 'Bot alert chat'}</span>
                       {' • '}Triggered {rule.trigger_count || 0} time(s)
                       {rule.last_triggered_at ? ` • Last: ${new Date(rule.last_triggered_at).toLocaleString()}` : ''}
                     </div>
@@ -493,8 +514,24 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
             </div>
 
             <div>
+              <label className="font-semibold text-slate-700 block mb-1">Send with Telegram bot</label>
+              <select
+                value={ruleForm.bot_channel_id}
+                onChange={e => setRuleForm(f => ({ ...f, bot_channel_id: e.target.value }))}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200"
+              >
+                <option value="">
+                  Default alert bot{defaultTgBotId ? ` — ${tgBots.find(b => b.id === defaultTgBotId)?.label || defaultTgBotId}` : ' (none set: alert will be skipped)'}
+                </option>
+                {tgBots.map(b => (
+                  <option key={b.id} value={b.id}>{b.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
               <label className="font-semibold text-slate-700 block mb-1">
-                Destination Chat / Channel ID (optional — defaults to Telegram Channel)
+                Destination Chat / Channel ID (optional — defaults to the bot's alert chat)
               </label>
               <input
                 type="text"
@@ -539,6 +576,7 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
                       event_type: 'new_lead',
                       description: '',
                       chat_id: '',
+                      bot_channel_id: '',
                       template: '🔔 <b>{event_name}</b>\nName: {name}\nDetails: {details}',
                       is_enabled: true
                     });
@@ -599,6 +637,7 @@ export const AutomationCenterPanel: React.FC<AutomationCenterPanelProps> = ({
                               event_type: rule.event_type,
                               description: rule.description || '',
                               chat_id: rule.chat_id || '',
+                              bot_channel_id: rule.bot_channel_id || '',
                               template: rule.template,
                               is_enabled: rule.is_enabled === 1
                             });

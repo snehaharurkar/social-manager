@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const multer = require('multer');
 const path = require('node:path');
@@ -972,7 +973,7 @@ router.post('/campaigns/:id/retry-failed', async (req, res) => {
   }
 });
 
-router.get('/campaigns/:id/recipients', async (req, res) => {
+router.get('/campaigns/:id/recipients', requireNumericParams('id'), async (req, res) => {
   try {
     const campaignId = Number(req.params.id);
     const workspaceId = req.user.workspaceId;

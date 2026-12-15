@@ -16,8 +16,8 @@ const PROVIDER_CATALOG = {
   anthropic: {
     id: 'anthropic',
     label: 'Anthropic Claude',
-    defaultModel: 'claude-3-5-haiku-latest',
-    models: ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest', 'claude-sonnet-4-20250514']
+    defaultModel: 'claude-haiku-5-5',
+    models: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest', 'claude-sonnet-4-20250514']
   },
   groq: {
     id: 'groq',

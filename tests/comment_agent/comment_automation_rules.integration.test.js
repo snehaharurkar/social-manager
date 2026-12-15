@@ -374,6 +374,8 @@ describe('Comment Automation End-to-End Workflows (Link Intent, Knowledge Hub, D
       });
     expect(ytTestBlocked.status).toBe(200);
     expect(ytTestBlocked.body.delivery.supported).toBe(false);
-    expect(ytTestBlocked.body.policy.decision).toBe('escalate');
+    // Mode 4: a delivery channel the platform does not support is skipped with a recorded reason.
+    expect(ytTestBlocked.body.policy.decision).toBe('skip');
+    expect(ytTestBlocked.body.policy.reasons.some((r) => r.startsWith('unsupported_delivery'))).toBe(true);
   });
 });

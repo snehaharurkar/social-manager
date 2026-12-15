@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const multer = require('multer');
 const path = require('node:path');
@@ -564,7 +565,7 @@ router.post('/upload-attachments', (req, res, next) => {
   });
 });
 
-router.get('/messages/:id/attachments/:attachmentId', async (req, res) => {
+router.get('/messages/:id/attachments/:attachmentId', requireNumericParams('id'), async (req, res) => {
   try {
     const file = await downloadMessageAttachment(Number(req.params.id), req.params.attachmentId, req.user.workspaceId);
     res.setHeader('Content-Type', file.contentType);

@@ -24,6 +24,47 @@ function isQuotaExceededError(statusCode, errorBody) {
 }
 
 /**
+ * Returns a usable OAuth access token for a YouTube channel row, refreshing it with the stored
+ * refresh token when it is expired / about to expire (or when `force` is set after a 401).
+ * The refreshed token and its expiry are persisted encrypted. Uses the channel's OWN workspace
+ * for GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET (background jobs may run under another context).
+ */
+async function getValidYouTubeAccessToken(channelRow, { force = false } = {}) {
+  const decrypted = decryptChannelRow(channelRow);
+  const wsId = decrypted.workspace_id || getCurrentWorkspaceId();
+  const expiresAt = Number(decrypted.token_expires_at || 0);
+  const expiringSoon = expiresAt > 0 && Date.now() > expiresAt - 60_000;
+
+  if (!force && !expiringSoon && decrypted.access_token) {
+    return decrypted.access_token;
+  }
+  if (!decrypted.refresh_token) {
+    if (force) {
+      throw Object.assign(
+        new Error('YouTube access token expired and no refresh token is stored. Reconnect the YouTube channel.'),
+        { statusCode: 401, code: 'AUTH_EXPIRED' }
+      );
+    }
+    return decrypted.access_token;
+  }
+
+  let refreshed;
+  try {
+    refreshed = await refreshYouTubeAccessToken(decrypted.refresh_token, wsId);
+  } catch (err) {
+    throw Object.assign(new Error(`${err.message}. Reconnect the YouTube channel.`), {
+      statusCode: 401,
+      code: 'AUTH_EXPIRED'
+    });
+  }
+  await execute(
+    `UPDATE channels SET access_token = $1, token_expires_at = $2, updated_at = NOW() WHERE id = $3 AND workspace_id = $4`,
+    [encryptChannelToken(refreshed.accessToken), refreshed.expiresAt, decrypted.id, wsId]
+  ).catch(() => {});
+  return refreshed.accessToken;
+}
+
+/**
  * Batch-fetches video titles and descriptions for YouTube video IDs (adapted from `_video_titles`).
  */
 async function fetchYouTubeVideoTitles(accessToken, videoIds = []) {
@@ -61,20 +102,15 @@ async function syncYouTubeChannelComments({ workspaceId, channel, maxResults = 5
     throw new Error('YouTube channel is missing OAuth access token or channel ID.');
   }
 
-  let activeToken = decrypted.access_token;
+  let activeToken = await getValidYouTubeAccessToken(decrypted);
   const fetchThreads = async (token) => {
     const url = `https://www.googleapis.com/youtube/v3/commentThreads?part=snippet,replies&allThreadsRelatedToChannelId=${encodeURIComponent(ytChannelId)}&maxResults=${Math.min(100, Math.max(1, Number(maxResults) || 50))}&order=time`;
     return await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   };
 
   let res = await fetchThreads(activeToken);
-  if (res.status === 401 && decrypted.refresh_token) {
-    const refreshed = await refreshYouTubeAccessToken(decrypted.refresh_token);
-    activeToken = refreshed.accessToken;
-    await execute(
-      `UPDATE channels SET access_token = $1, updated_at = NOW() WHERE id = $2 AND workspace_id = $3`,
-      [encryptChannelToken(activeToken), decrypted.id, wsId]
-    ).catch(() => {});
+  if (res.status === 401) {
+    activeToken = await getValidYouTubeAccessToken({ ...decrypted, workspace_id: wsId }, { force: true });
     res = await fetchThreads(activeToken);
   }
 
@@ -107,6 +143,10 @@ async function syncYouTubeChannelComments({ workspaceId, channel, maxResults = 5
     const vid = item.snippet?.videoId || '';
     const vInfo = videoMeta[vid] || {};
     const topAuthorChannelId = top.authorChannelId?.value || null;
+    // Thread already answered by the channel owner (manually in YouTube Studio or by an earlier reply)
+    const ownerReplied = (item.replies?.comments || []).some(
+      (rep) => String(rep?.snippet?.authorChannelId?.value || '') === String(ytChannelId)
+    );
 
     normalized.push({
       accountId: String(ytChannelId),
@@ -127,7 +167,8 @@ async function syncYouTubeChannelComments({ workspaceId, channel, maxResults = 5
         threadId: item.id,
         videoId: vid,
         authorChannelUrl: top.authorChannelUrl || null,
-        totalReplyCount: item.snippet?.totalReplyCount || 0
+        totalReplyCount: item.snippet?.totalReplyCount || 0,
+        ownerReplied
       }
     });
 
@@ -176,6 +217,7 @@ async function postYouTubeCommentReply({ accessToken, platformCommentId, replyTe
 
 module.exports = {
   isQuotaExceededError,
+  getValidYouTubeAccessToken,
   fetchYouTubeVideoTitles,
   syncYouTubeChannelComments,
   postYouTubeCommentReply

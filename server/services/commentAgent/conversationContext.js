@@ -13,6 +13,7 @@ const DEFAULT_COMMENT_AGENT_SETTINGS = {
   confidence_threshold: 0.85,
   max_daily_replies: 50,
   reply_cooldown_seconds: 30,
+  max_comment_age_hours: 72,
   allowed_intents: [
     'link_request',
     'pricing_enquiry',
@@ -58,6 +59,8 @@ async function getChannelAgentSettings(workspaceId, channelId) {
     confidence_threshold: Number(row.confidence_threshold ?? DEFAULT_COMMENT_AGENT_SETTINGS.confidence_threshold),
     max_daily_replies: Number(row.max_daily_replies ?? DEFAULT_COMMENT_AGENT_SETTINGS.max_daily_replies),
     reply_cooldown_seconds: Number(row.reply_cooldown_seconds ?? DEFAULT_COMMENT_AGENT_SETTINGS.reply_cooldown_seconds),
+    max_comment_age_hours: Number(row.max_comment_age_hours ?? DEFAULT_COMMENT_AGENT_SETTINGS.max_comment_age_hours),
+    last_sync_stats: parseJsonField(row.last_sync_stats, {}),
     allowed_intents: parseJsonField(row.allowed_intents, DEFAULT_COMMENT_AGENT_SETTINGS.allowed_intents),
     blocked_topics: parseJsonField(row.blocked_topics, DEFAULT_COMMENT_AGENT_SETTINGS.blocked_topics),
     supported_languages: parseJsonField(row.supported_languages, DEFAULT_COMMENT_AGENT_SETTINGS.supported_languages),
@@ -89,7 +92,8 @@ async function buildCommentConversationContext({
     parentCommentRow,
     recentPublishedDrafts,
     dailyRepliesRow,
-    participantCooldownRow
+    participantCooldownRow,
+    ownerReplyRow
   ] = await Promise.all([
     getChannelAgentSettings(wsId, channel.id),
     getSetting('BRAND_NAME', wsId),
@@ -150,8 +154,21 @@ async function buildCommentConversationContext({
              )`,
           [wsId, channel.id, socialComment.author_username || '', socialComment.author_id || '']
         ).catch(() => null)
-      : Promise.resolve(null)
+      : Promise.resolve(null),
+    // Has the account owner (manually, or a previous agent reply) already answered this comment?
+    queryOne(
+      `SELECT 1 AS found
+       FROM social_comments
+       WHERE workspace_id = $1 AND channel_id = $2 AND is_own_reply = TRUE
+         AND parent_comment_id = $3
+       LIMIT 1`,
+      [wsId, channel.id, socialComment.platform_comment_id || '']
+    ).catch(() => null)
   ]);
+
+  const rawMeta = parseJsonField(socialComment.raw_metadata, {});
+  const commentedAtMs = socialComment.commented_at ? new Date(socialComment.commented_at).getTime() : NaN;
+  const commentAgeHours = Number.isFinite(commentedAtMs) ? Math.max(0, (Date.now() - commentedAtMs) / 3600000) : null;
 
   // Also enrich post caption from scheduled_posts if post_caption isn't yet present
   let postTitle = socialComment.post_title || '';
@@ -203,7 +220,9 @@ async function buildCommentConversationContext({
     })),
     recentAiReplies: recentPublishedDrafts.map((r) => r.reply_text).filter(Boolean),
     dailyRepliesSent: Number(dailyRepliesRow?.count || 0),
-    lastRepliedToUserAt: participantCooldownRow?.last_replied_at || null
+    lastRepliedToUserAt: participantCooldownRow?.last_replied_at || null,
+    commentAgeHours,
+    ownerAlreadyReplied: Boolean(ownerReplyRow?.found) || rawMeta.ownerReplied === true
   };
 }
 

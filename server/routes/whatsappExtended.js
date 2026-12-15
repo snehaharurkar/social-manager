@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const multer = require('multer');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -365,7 +366,7 @@ router.get('/campaigns', async (req, res) => {
   }
 });
 
-router.get('/campaigns/:id/recipients', async (req, res) => {
+router.get('/campaigns/:id/recipients', requireNumericParams('id'), async (req, res) => {
   try {
     const rows = await query('SELECT * FROM whatsapp_campaign_recipients WHERE campaign_id = $1 AND workspace_id = $2 ORDER BY id ASC', [req.params.id, req.user.workspaceId]);
     res.json({ success: true, recipients: rows });

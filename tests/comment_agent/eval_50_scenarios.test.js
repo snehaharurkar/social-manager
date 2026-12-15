@@ -246,34 +246,34 @@ describe('Phase 3 Comprehensive Evaluation (55+ Scenarios) & E2E AI Training Acc
 
     // (7) Mode 4 clean -> auto_publish_candidate
     expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('auto_publish_candidate');
-    // (8) Confidence below threshold -> require_approval
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: { ...okAnalysis, confidence: 0.72 }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('require_approval');
-    // (9) Emergency paused -> require_approval
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: { ...baseCtx, settings: { ...baseCtx.settings, emergency_paused: true } } }).decision).toBe('require_approval');
-    // (10) Daily cap reached -> require_approval
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: { ...baseCtx, dailyRepliesSent: 5 } }).decision).toBe('require_approval');
-    // (11) Participant cooldown active -> require_approval
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: { ...baseCtx, lastRepliedToUserAt: new Date().toISOString() } }).decision).toBe('require_approval');
+    // (8) Confidence below threshold -> Mode 4 skips (recorded), never queues for approval
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: { ...okAnalysis, confidence: 0.72 }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('skip');
+    // (9) Emergency paused -> Mode 4 defers (retried after the pause is lifted)
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: { ...baseCtx, settings: { ...baseCtx.settings, emergency_paused: true } } }).decision).toBe('defer');
+    // (10) Daily cap reached -> Mode 4 defers to the next UTC day
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: { ...baseCtx, dailyRepliesSent: 5 } }).decision).toBe('defer');
+    // (11) Participant cooldown active -> Mode 4 defers until the cooldown ends
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: { ...baseCtx, lastRepliedToUserAt: new Date().toISOString() } }).decision).toBe('defer');
     // (12) Blocked topic -> escalate HIGH risk
     const pBlocked = evaluateCommentEngagementPolicy({ commentText: 'Will I need a lawsuit or medical note?', analysis: okAnalysis, guards: okGuards, knowledgeResult: okKb, context: baseCtx });
     expect(pBlocked.decision).toBe('escalate');
     expect(pBlocked.riskLevel).toBe('HIGH');
-    // (13) Unsupported language -> require_approval
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Pricing?', analysis: { ...okAnalysis, language: 'ja' }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('require_approval');
-    // (14) Disallowed intent for auto -> require_approval
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Nice post', analysis: { ...okAnalysis, intent: 'positive_feedback' }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('require_approval');
-    // (15) Negative feedback -> require_approval (alwaysEscalateComplaints)
-    expect(evaluateCommentEngagementPolicy({ commentText: 'Slow support', analysis: { ...okAnalysis, intent: 'negative_feedback' }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('require_approval');
+    // (13) Unsupported language -> Mode 4 skips
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Pricing?', analysis: { ...okAnalysis, language: 'ja' }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('skip');
+    // (14) Disallowed intent for auto -> Mode 4 skips
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Nice post', analysis: { ...okAnalysis, intent: 'positive_feedback' }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('skip');
+    // (15) Negative feedback -> Mode 4 escalates to a human (alwaysEscalateComplaints)
+    expect(evaluateCommentEngagementPolicy({ commentText: 'Slow support', analysis: { ...okAnalysis, intent: 'negative_feedback' }, guards: okGuards, knowledgeResult: okKb, context: baseCtx }).decision).toBe('escalate');
     // (16) Contradictory KB sources -> escalate
     expect(evaluateCommentEngagementPolicy({ commentText: 'Price?', analysis: okAnalysis, guards: okGuards, knowledgeResult: { contradictions: ['Conflicting prices $999 vs $1499'] }, context: baseCtx }).decision).toBe('escalate');
-    // (17) Quiet hours active (0..24 covers current UTC hour) -> require_approval
+    // (17) Quiet hours active (0..24 covers current UTC hour) -> Mode 4 defers
     expect(evaluateCommentEngagementPolicy({
       commentText: 'Price?',
       analysis: okAnalysis,
       guards: okGuards,
       knowledgeResult: okKb,
       context: { ...baseCtx, settings: { ...baseCtx.settings, quiet_hours: { enabled: true, startHour: 0, endHour: 24 } } }
-    }).decision).toBe('require_approval');
+    }).decision).toBe('defer');
 
     // (18) Contradictory knowledge detection in knowledgeRetriever against real DB
     await request(app).post('/api/brand/knowledge').set('Authorization', `Bearer ${adminToken}`).send({

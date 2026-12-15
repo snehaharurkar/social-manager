@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { queryOne } = require('../config/postgres');
+const { queryOne, execute } = require('../config/postgres');
 const { getCurrentWorkspaceId } = require('./requestContext');
 const { hasPermission } = require('../middleware/auth');
 const { getToolById, getVisibleToolsForActor, serializeToolMetadata } = require('./toolRegistry');
@@ -286,7 +286,18 @@ async function executeTool({
   let reusableExecutionId = null;
   if (cleanIdemKey && resolvedMode !== 'DRY_RUN') {
     const existing = await findByIdempotencyKey(wsId, tool.id, cleanIdemKey);
-    if (existing) {
+    // A previous attempt that FAILED with a confirmed error (the provider rejected it, so nothing was
+    // published) may be re-attempted under the same idempotency key: the audit row is reused.
+    // Timed-out / cancelled attempts have an unknown outcome and are never reused automatically.
+    if (existing && existing.status === 'failed' && authz.action === 'execute') {
+      if (existing.request_hash !== requestHash) {
+        await execute(
+          'UPDATE tool_executions SET request_hash = $1 WHERE id = $2 AND workspace_id = $3',
+          [requestHash, existing.id, wsId]
+        );
+      }
+      reusableExecutionId = existing.id;
+    } else if (existing) {
       if (existing.request_hash !== requestHash) {
         throw new ToolGatewayError(
           `Idempotency key "${cleanIdemKey}" already used with different arguments.`,

@@ -1303,6 +1303,10 @@ export interface SocialCommentItem {
   crm_record_id?: string | null;
   lead_status?: string | null;
   lead_score?: number | null;
+  agent_decision?: string | null;
+  agent_reasons?: string[];
+  next_attempt_at?: string | null;
+  last_error?: string | null;
 }
 
 export interface CommentAgentChannelSettings {
@@ -1313,6 +1317,10 @@ export interface CommentAgentChannelSettings {
   confidence_threshold: number;
   max_daily_replies: number;
   reply_cooldown_seconds: number;
+  max_comment_age_hours?: number;
+  last_synced_at?: string | null;
+  last_sync_status?: string | null;
+  last_sync_error?: string | null;
   allowed_intents: string[];
   blocked_topics: string[];
   supported_languages: string[];
@@ -1339,6 +1347,21 @@ export interface CommentEngagementAnalytics {
   byIntent: Array<{ intent: string; count: number }>;
   bySentiment: Array<{ sentiment: string; count: number }>;
   topKnowledgeGaps: Array<{ gap: string; count: number }>;
+  skipped?: number;
+  deferred?: number;
+  autonomousPublished?: number;
+  topSkipReasons?: Array<{ reason: string; count: number }>;
+  channelHealth?: Array<{
+    channel_id: string;
+    platform: string;
+    display_name: string | null;
+    autonomy_mode: CommentAutonomyMode;
+    emergency_paused: boolean;
+    last_synced_at: string | null;
+    last_sync_status: string | null;
+    last_sync_error: string | null;
+    last_sync_stats: Record<string, number>;
+  }>;
 }
 
 export interface PlatformCommentCapability {

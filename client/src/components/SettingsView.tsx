@@ -27,6 +27,8 @@ export const SettingsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'keys' | 'voice' | 'knowledge'>('keys');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [testingClaude, setTestingClaude] = useState(false);
+  const [claudeTestResult, setClaudeTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeGuideId, setActiveGuideId] = useState<IntegrationGuideId | null>(null);
@@ -77,6 +79,9 @@ export const SettingsView: React.FC = () => {
     META_APP_SECRET: '',
     GEMINI_API_KEY: '',
     OPENAI_API_KEY: '',
+    ANTHROPIC_API_KEY: '',
+    ANTHROPIC_MODEL: 'claude-haiku-5-5',
+    AI_PROVIDER: 'auto',
     UPLIKA_API_KEY: '',
     UPLIKA_MCP_URL: 'https://api.uplika.com/mcp'
   });
@@ -1343,6 +1348,93 @@ export const SettingsView: React.FC = () => {
                   placeholder="sk-..."
                   className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-mono"
                 />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 space-y-2" data-testid="claude-settings">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="anthropic-api-key" className="block text-xs font-semibold text-slate-700">
+                    Anthropic Claude API Key (Optional)
+                  </label>
+                  <a
+                    href="https://console.anthropic.com/settings/keys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[11px] font-semibold text-purple-600 hover:text-purple-800 flex items-center gap-1"
+                  >
+                    Get Claude Key <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <input
+                  id="anthropic-api-key"
+                  type="password"
+                  autoComplete="off"
+                  value={settings.ANTHROPIC_API_KEY || ''}
+                  onChange={(e) => setSettings({ ...settings, ANTHROPIC_API_KEY: e.target.value })}
+                  placeholder="sk-ant-..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 font-mono"
+                />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="anthropic-model" className="block text-[11px] font-semibold text-slate-600 mb-1">Claude model</label>
+                    <select
+                      id="anthropic-model"
+                      value={settings.ANTHROPIC_MODEL || 'claude-haiku-5-5'}
+                      onChange={(e) => setSettings({ ...settings, ANTHROPIC_MODEL: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl"
+                    >
+                      <option value="claude-haiku-5-5">Claude Haiku 5.5 (fast, lowest cost)</option>
+                      <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (balanced)</option>
+                      <option value="claude-opus-5-5">Claude Opus 5.5 (most capable)</option>
+                      {settings.ANTHROPIC_MODEL && !['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'].includes(settings.ANTHROPIC_MODEL) && (
+                        <option value={settings.ANTHROPIC_MODEL}>{settings.ANTHROPIC_MODEL} (current)</option>
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="ai-provider" className="block text-[11px] font-semibold text-slate-600 mb-1">Default AI provider</label>
+                    <select
+                      id="ai-provider"
+                      value={settings.AI_PROVIDER || 'auto'}
+                      onChange={(e) => setSettings({ ...settings, AI_PROVIDER: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl"
+                    >
+                      <option value="auto">Auto (first configured key)</option>
+                      <option value="anthropic">Anthropic Claude</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="openai">OpenAI / Groq compatible</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Used by the Comment Agent to understand comments and write replies grounded in your Knowledge Base.
+                  If the default provider fails, the agent falls back to the other configured keys.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={testingClaude}
+                    onClick={async () => {
+                      setTestingClaude(true);
+                      setClaudeTestResult(null);
+                      try {
+                        const r = await api.testIntegration('anthropic');
+                        setClaudeTestResult({ ok: Boolean(r.success), msg: r.message || r.error || '' });
+                      } catch (err: any) {
+                        setClaudeTestResult({ ok: false, msg: err?.message || 'Test failed' });
+                      } finally {
+                        setTestingClaude(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-xl disabled:opacity-50"
+                  >
+                    {testingClaude ? 'Testing...' : 'Test saved Claude key'}
+                  </button>
+                  {claudeTestResult && (
+                    <span className={`text-[11px] font-semibold ${claudeTestResult.ok ? 'text-emerald-700' : 'text-rose-700'}`}>
+                      {claudeTestResult.msg}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           </div>

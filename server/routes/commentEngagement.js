@@ -985,6 +985,7 @@ router.put('/settings/:channelId', async (req, res) => {
       confidence_threshold: Math.max(0.5, Math.min(0.99, Number(body.confidence_threshold ?? current.confidence_threshold))),
       max_daily_replies: Math.max(0, Math.min(500, Math.round(Number(body.max_daily_replies ?? current.max_daily_replies)))),
       reply_cooldown_seconds: Math.max(0, Math.min(86400, Math.round(Number(body.reply_cooldown_seconds ?? current.reply_cooldown_seconds)))),
+      max_comment_age_hours: Math.max(1, Math.min(24 * 30, Math.round(Number(body.max_comment_age_hours ?? current.max_comment_age_hours ?? 72)))),
       allowed_intents: Array.isArray(body.allowed_intents) ? body.allowed_intents : current.allowed_intents,
       blocked_topics: Array.isArray(body.blocked_topics) ? body.blocked_topics : current.blocked_topics,
       supported_languages: Array.isArray(body.supported_languages) ? body.supported_languages : current.supported_languages,
@@ -999,8 +1000,8 @@ router.put('/settings/:channelId', async (req, res) => {
       `INSERT INTO comment_agent_settings (
         id, workspace_id, channel_id, autonomy_mode, confidence_threshold, max_daily_replies,
         reply_cooldown_seconds, allowed_intents, blocked_topics, supported_languages,
-        brand_voice, quiet_hours, emergency_paused, escalation_rules, updated_by, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12::jsonb,$13,$14::jsonb,$15,NOW())
+        brand_voice, quiet_hours, emergency_paused, escalation_rules, updated_by, max_comment_age_hours, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12::jsonb,$13,$14::jsonb,$15,$16,NOW())
       ON CONFLICT (workspace_id, channel_id) DO UPDATE SET
         autonomy_mode = EXCLUDED.autonomy_mode,
         confidence_threshold = EXCLUDED.confidence_threshold,
@@ -1014,6 +1015,7 @@ router.put('/settings/:channelId', async (req, res) => {
         emergency_paused = EXCLUDED.emergency_paused,
         escalation_rules = EXCLUDED.escalation_rules,
         updated_by = EXCLUDED.updated_by,
+        max_comment_age_hours = EXCLUDED.max_comment_age_hours,
         updated_at = NOW()`,
       [
         settingId,
@@ -1030,7 +1032,8 @@ router.put('/settings/:channelId', async (req, res) => {
         JSON.stringify(next.quiet_hours),
         next.emergency_paused,
         JSON.stringify(next.escalation_rules),
-        req.user.id
+        req.user.id,
+        next.max_comment_age_hours
       ]
     );
 
@@ -1044,7 +1047,7 @@ router.put('/settings/:channelId', async (req, res) => {
 router.get('/analytics', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const [totals, byPlatform, byIntent, bySentiment, leadsRow, avgConfRow, gapsRows] = await Promise.all([
+    const [totals, byPlatform, byIntent, bySentiment, leadsRow, avgConfRow, gapsRows, autoRow, skipReasonRows, channelHealthRows] = await Promise.all([
       queryOne(
         `SELECT
            COUNT(*) FILTER (WHERE is_own_reply = FALSE)::int AS total_comments,
@@ -1052,7 +1055,9 @@ router.get('/analytics', async (req, res) => {
            COUNT(*) FILTER (WHERE status = 'pending_approval')::int AS pending_approvals,
            COUNT(*) FILTER (WHERE status = 'escalated')::int AS escalated,
            COUNT(*) FILTER (WHERE status = 'ignored')::int AS ignored,
-           COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
+           COUNT(*) FILTER (WHERE status = 'failed')::int AS failed,
+           COUNT(*) FILTER (WHERE status = 'skipped')::int AS skipped,
+           COUNT(*) FILTER (WHERE status = 'deferred')::int AS deferred
          FROM social_comments
          WHERE workspace_id = $1`,
         [wsId]
@@ -1089,6 +1094,28 @@ router.get('/analytics', async (req, res) => {
          ORDER BY count DESC
          LIMIT 8`,
         [wsId]
+      ).catch(() => []),
+      queryOne(
+        `SELECT COUNT(*)::int AS autonomous_published
+         FROM comment_events
+         WHERE workspace_id = $1 AND event_type = 'reply_published' AND metadata_json->>'mode' = 'AUTONOMOUS'`,
+        [wsId]
+      ).catch(() => ({ autonomous_published: 0 })),
+      query(
+        `SELECT split_part(reason, ':', 1) AS reason, COUNT(*)::int AS count
+         FROM social_comments sc, jsonb_array_elements_text(sc.agent_reasons) AS reason
+         WHERE sc.workspace_id = $1 AND sc.status IN ('skipped', 'deferred', 'escalated')
+         GROUP BY 1 ORDER BY count DESC LIMIT 10`,
+        [wsId]
+      ).catch(() => []),
+      query(
+        `SELECT c.id AS channel_id, c.platform, c.display_name, cas.autonomy_mode, cas.emergency_paused,
+                cas.last_synced_at, cas.last_sync_status, cas.last_sync_error, cas.last_sync_stats
+         FROM comment_agent_settings cas
+         JOIN channels c ON c.id = cas.channel_id AND c.workspace_id = cas.workspace_id
+         WHERE cas.workspace_id = $1
+         ORDER BY c.platform, c.display_name`,
+        [wsId]
       ).catch(() => [])
     ]);
 
@@ -1101,6 +1128,14 @@ router.get('/analytics', async (req, res) => {
         escalated: Number(totals?.escalated || 0),
         ignored: Number(totals?.ignored || 0),
         failed: Number(totals?.failed || 0),
+        skipped: Number(totals?.skipped || 0),
+        deferred: Number(totals?.deferred || 0),
+        autonomousPublished: Number(autoRow?.autonomous_published || 0),
+        topSkipReasons: skipReasonRows,
+        channelHealth: channelHealthRows.map((r) => ({
+          ...r,
+          last_sync_stats: parseJsonField(r.last_sync_stats, {})
+        })),
         qualifiedLeads: Number(leadsRow?.qualified_leads || 0),
         avgConfidence: Number(avgConfRow?.avg_confidence || 0),
         byPlatform,

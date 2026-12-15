@@ -20,18 +20,42 @@ function classifyDeliveryError(err) {
   const code = String(err?.code || '').toUpperCase();
   const msg = String(err?.message || '').toLowerCase();
 
-  if (code === 'TOOL_BUDGET_EXCEEDED' || code === 'OUTBOUND_BUDGET_EXCEEDED' || code === 'TOOL_RATE_LIMITED') {
-    return { kind: 'policy_or_quota', retryable: true, unconfirmed: false };
+  // Our own limits / provider rate limits / daily API quota: nothing was published, safe to retry later.
+  if (
+    code === 'TOOL_BUDGET_EXCEEDED' ||
+    code === 'OUTBOUND_BUDGET_EXCEEDED' ||
+    code === 'TOOL_RATE_LIMITED' ||
+    code === 'YOUTUBE_QUOTA_EXCEEDED' ||
+    status === 429 ||
+    (status === 403 && /quota|rate ?limit/.test(msg))
+  ) {
+    return { kind: 'rate_limited', retryable: true, unconfirmed: false };
   }
+
+  // Expired / revoked OAuth token. The tool already tried a refresh; the account must be reconnected.
+  if (
+    status === 401 ||
+    code === 'AUTH_EXPIRED' ||
+    code === 'META_TOKEN_EXPIRED' ||
+    /invalid authentication credentials|access token|session has expired|token has expired/.test(msg)
+  ) {
+    return { kind: 'auth_expired', retryable: false, unconfirmed: false };
+  }
+
+  // Provider answered "temporarily unavailable": the request was not processed.
+  if (status === 503) {
+    return { kind: 'provider_unavailable', retryable: true, unconfirmed: false };
+  }
+
   if (
     status === 400 ||
-    status === 401 ||
     status === 403 ||
     status === 404 ||
     code === 'FORBIDDEN' ||
     code === 'INVALID_APPROVAL_REF' ||
     code === 'VALIDATION_ERROR' ||
     code === 'PROMPT_INJECTION_BLOCKED' ||
+    code === 'PRIVATE_DM_UNSUPPORTED' ||
     msg.includes('expired') ||
     msg.includes('permission') ||
     msg.includes('not found') ||
@@ -40,8 +64,16 @@ function classifyDeliveryError(err) {
     return { kind: 'confirmed_rejection', retryable: false, unconfirmed: false };
   }
 
-  // Timeout, socket hangup, connection reset, 502/503/504 after HTTP write could have already published the comment
+  // Timeout, socket hang-up, connection reset, 500/502/504 after the HTTP write could have already
+  // published the comment: never retried automatically (prevents duplicate public replies).
   return { kind: 'delivery_unconfirmed', retryable: false, unconfirmed: true };
+}
+
+function computeDeliveryRetryAt(classification, attempts, now = Date.now()) {
+  if (!classification.retryable) return null;
+  const base = classification.kind === 'rate_limited' ? 15 * 60 * 1000 : 2 * 60 * 1000;
+  const delay = Math.min(base * 2 ** Math.max(0, Number(attempts || 1) - 1), 6 * 60 * 60 * 1000);
+  return new Date(now + delay).toISOString();
 }
 
 async function logCommentEvent({ workspaceId, socialCommentId, draftId = null, eventType, actorId = 'system', message, metadata = {} }) {
@@ -276,6 +308,8 @@ async function executeCommentReplyDraft({
            approval_ref = COALESCE($4, approval_ref),
            verified_at = NOW(),
            failure_reason = NULL,
+           next_retry_at = NULL,
+           last_error_kind = NULL,
            updated_at = NOW()
        WHERE id = $5 AND workspace_id = $6
        RETURNING *`,
@@ -283,7 +317,7 @@ async function executeCommentReplyDraft({
     );
 
     await execute(
-      `UPDATE social_comments SET status = 'published', updated_at = NOW() WHERE id = $1 AND workspace_id = $2`,
+      `UPDATE social_comments SET status = 'published', last_error = NULL, next_attempt_at = NULL, updated_at = NOW() WHERE id = $1 AND workspace_id = $2`,
       [socialComment.id, wsId]
     );
 
@@ -317,17 +351,24 @@ async function executeCommentReplyDraft({
   } catch (err) {
     const classification = classifyDeliveryError(err);
     const nextDraftStatus = classification.unconfirmed ? 'delivery_unconfirmed' : 'failed';
+    // Only autonomous deliveries are retried automatically; manual ones are retried by the human.
+    const nextRetryAt = mode === 'AUTONOMOUS'
+      ? computeDeliveryRetryAt(classification, claimed.delivery_attempts)
+      : null;
+    const failureReason = classification.kind === 'auth_expired'
+      ? `Account authorization expired or was revoked. Reconnect the ${socialComment.platform} account. (${err.message})`
+      : String(err.message || 'Reply delivery failed');
 
     await execute(
       `UPDATE comment_reply_drafts
-       SET status = $1, failure_reason = $2, updated_at = NOW()
+       SET status = $1, failure_reason = $2, next_retry_at = $5, last_error_kind = $6, updated_at = NOW()
        WHERE id = $3 AND workspace_id = $4`,
-      [nextDraftStatus, String(err.message || 'Reply delivery failed').slice(0, 500), draft.id, wsId]
+      [nextDraftStatus, failureReason.slice(0, 500), draft.id, wsId, nextRetryAt, classification.kind]
     );
 
     await execute(
-      `UPDATE social_comments SET status = 'failed', updated_at = NOW() WHERE id = $1 AND workspace_id = $2`,
-      [socialComment.id, wsId]
+      `UPDATE social_comments SET status = 'failed', last_error = $3, updated_at = NOW() WHERE id = $1 AND workspace_id = $2`,
+      [socialComment.id, wsId, failureReason.slice(0, 500)]
     );
 
     await logCommentEvent({
@@ -336,20 +377,22 @@ async function executeCommentReplyDraft({
       draftId: draft.id,
       eventType: nextDraftStatus,
       actorId: actor?.id || 'system',
-      message: `Reply delivery error (${classification.kind}): ${err.message}`,
-      metadata: { classification, statusCode: err.statusCode, code: err.code }
+      message: `Reply delivery error (${classification.kind}): ${err.message}${nextRetryAt ? ` Retry scheduled at ${nextRetryAt}.` : ''}`,
+      metadata: { classification, statusCode: err.statusCode, code: err.code, nextRetryAt }
     });
 
     return {
       ok: false,
       status: nextDraftStatus,
       classification,
-      error: err.message
+      nextRetryAt,
+      error: failureReason
     };
   }
 }
 
 module.exports = {
   classifyDeliveryError,
+  computeDeliveryRetryAt,
   executeCommentReplyDraft
 };

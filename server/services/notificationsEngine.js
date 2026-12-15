@@ -44,11 +44,38 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
     return { triggered: 0, results: [] };
   }
 
-  const botToken = ((await getSetting('TELEGRAM_BOT_TOKEN', wsId)) || '').trim();
-  const defaultChatId = ((await getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID', wsId)) || '').trim();
-
   // Lazy require avoids circular load with telegram.js
-  const { sendRichTelegramMessage } = require('./telegram');
+  const { sendRichTelegramMessage, resolveDefaultTelegramBotId, getLegacyBotToken, getBotAiConfig } = require('./telegram');
+
+  // Alert routing: rule's bot -> workspace default bot (explicit, or the only bot).
+  // With several bots and no choice we skip with a clear reason instead of
+  // sending through whichever bot happens to be oldest.
+  const defaultBotId = await resolveDefaultTelegramBotId(wsId);
+  const legacyToken = defaultBotId ? '' : await getLegacyBotToken(wsId);
+  const workspaceDefaultChatId = ((await getSetting('TELEGRAM_DEFAULT_NOTIFY_CHAT_ID', wsId)) || '').trim();
+  const botCache = new Map();
+  async function routeForRule(rule) {
+    let botId = String(rule.bot_channel_id || '').trim();
+    if (botId) {
+      const exists = await queryOne(
+        "SELECT 1 FROM channels WHERE id = $1 AND workspace_id = $2 AND platform = 'telegram' AND status = 'active'",
+        [botId, wsId]
+      );
+      if (!exists) return { error: `The Telegram bot selected for this alert (${botId}) is not connected or not active.` };
+    } else {
+      botId = defaultBotId || '';
+    }
+    if (!botId && !legacyToken) {
+      return { error: 'No Telegram bot selected for this alert. Choose a bot on the rule or set a default alert bot.' };
+    }
+    let botChatId = '';
+    if (botId) {
+      if (!botCache.has(botId)) botCache.set(botId, await getBotAiConfig(botId, wsId));
+      // getBotAiConfig already falls back from the bot's alert chat to the workspace one.
+      botChatId = String(botCache.get(botId).notifyChatId || '').trim();
+    }
+    return { botId: botId || null, defaultChatId: botChatId || workspaceDefaultChatId };
+  }
 
   const results = [];
   for (const rule of rules) {
@@ -64,11 +91,12 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
       }
     }
 
-    const targetChat = (rule.chat_id || options.chatId || defaultChatId || '').trim();
+    const route = await routeForRule(rule);
+    const targetChat = (rule.chat_id || options.chatId || route.defaultChatId || '').trim();
     const messageText = renderNotificationTemplate(rule.template, eventPayload);
 
-    if (!botToken || !targetChat) {
-      const reason = !botToken ? 'Telegram Bot Token is not configured.' : 'No destination Telegram Chat/Channel ID configured.';
+    if (route.error || !targetChat) {
+      const reason = route.error || 'No destination Telegram Chat/Channel ID configured.';
       await execute(
         `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, error_message, event_dedup_key)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'skipped', $7, $8)`,
@@ -89,6 +117,8 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
     try {
       const sendRes = await sendRichTelegramMessage({
         workspaceId: wsId,
+        botChannelId: route.botId,
+        customToken: route.botId ? null : legacyToken,
         chatId: targetChat,
         messageType: 'text',
         content: messageText,
@@ -99,9 +129,9 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
       });
 
       await execute(
-        `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, telegram_message_id, event_dedup_key)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'sent', $7, $8)`,
-        [wsId, rule.id, eventType, targetChat, messageText, JSON.stringify(eventPayload), sendRes.messageId, dedupKey]
+        `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, telegram_message_id, event_dedup_key, bot_channel_id)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'sent', $7, $8, $9)`,
+        [wsId, rule.id, eventType, targetChat, messageText, JSON.stringify(eventPayload), sendRes.messageId, dedupKey, route.botId]
       );
 
       await execute(
@@ -128,7 +158,7 @@ async function triggerNotificationEvent(eventType, payload = {}, options = {}) {
         status: 'success'
       });
 
-      results.push({ ruleId: rule.id, status: 'sent', messageId: sendRes.messageId });
+      results.push({ ruleId: rule.id, botChannelId: route.botId, status: 'sent', messageId: sendRes.messageId });
     } catch (err) {
       await execute(
         `INSERT INTO telegram_notification_logs (workspace_id, rule_id, event_type, chat_id, message_text, payload_json, status, error_message, event_dedup_key)

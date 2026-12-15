@@ -435,6 +435,18 @@ function formatAnthropicMessages(messages = []) {
   return out;
 }
 
+/**
+ * Older Claude models (3.x and 4.0-4.6) accept `temperature`; Claude 4.7+ and the
+ * 5.x family return HTTP 400 when sampling parameters are sent.
+ */
+function anthropicModelAcceptsSampling(model) {
+  const id = String(model || '').trim().toLowerCase();
+  if (!id) return false;
+  if (/^claude-3/.test(id)) return true;
+  if (/^claude-(opus|sonnet|haiku)-4(-[0-6])?(-\d{8}|$|-latest)/.test(id)) return true;
+  return false;
+}
+
 async function invokeAnthropicAdapter({
   provider = 'anthropic',
   model,
@@ -454,9 +466,17 @@ async function invokeAnthropicAdapter({
   const body = {
     model,
     messages: formattedMessages,
-    max_tokens: maxTokens,
-    temperature
+    max_tokens: maxTokens
   };
+  if (anthropicModelAcceptsSampling(model)) {
+    body.temperature = temperature;
+  } else {
+    // Claude 4.7+ and the 5.x family reject sampling parameters (temperature/top_p/top_k)
+    // and think adaptively by default. Thinking tokens count toward max_tokens, so give
+    // them headroom and keep effort low for short social replies.
+    body.max_tokens = Math.max(Number(maxTokens) || 0, 4096);
+    body.output_config = { effort: 'low' };
+  }
   if (systemPrompt) body.system = systemPrompt;
   if (Array.isArray(tools) && tools.length > 0) {
     body.tools = tools.map((t) => ({

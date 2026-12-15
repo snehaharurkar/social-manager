@@ -49,7 +49,7 @@ const MODE_LABELS: Record<CommentAutonomyMode, { title: string; desc: string; ba
   },
   autonomous: {
     title: 'Mode 4 — Bounded Autonomous',
-    desc: 'Publishes grounded high-confidence replies on allowed intents automatically via Tool Gateway.',
+    desc: 'Publishes eligible grounded replies automatically via the Tool Gateway. Ineligible comments are skipped or retried later with the reason recorded; unsafe ones are escalated. Never asks for approval.',
     badge: 'bg-emerald-100 text-emerald-800'
   }
 };
@@ -355,7 +355,10 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
       case 'failed':
         return 'bg-rose-100 text-rose-800';
       case 'rejected':
+      case 'skipped':
         return 'bg-slate-200 text-slate-700';
+      case 'deferred':
+        return 'bg-sky-100 text-sky-800';
       default:
         return 'bg-indigo-100 text-indigo-800';
     }
@@ -523,6 +526,8 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
               <option value="published">Published</option>
               <option value="analyzed">Suggested Draft</option>
               <option value="ignored">Ignored</option>
+              <option value="skipped">Skipped (Mode 4)</option>
+              <option value="deferred">Deferred (retry scheduled)</option>
               <option value="failed">Failed</option>
             </select>
             <select value={sentimentFilter} onChange={(e) => setSentimentFilter(e.target.value)} className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg">
@@ -651,6 +656,28 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
                     <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Incoming Comment</p>
                     <p className="text-sm text-slate-900">{detail.comment.comment_text}</p>
                   </div>
+
+                  {/* Agent decision: why a comment was published, skipped, deferred or escalated */}
+                  {detail.comment.agent_decision && (
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 space-y-1">
+                      <div>
+                        <span className="font-bold">Agent decision:</span> {detail.comment.agent_decision}
+                        {detail.comment.next_attempt_at && detail.comment.status === 'deferred' && (
+                          <span> · next attempt {new Date(detail.comment.next_attempt_at).toLocaleString()}</span>
+                        )}
+                      </div>
+                      {(detail.comment.agent_reasons || []).length > 0 && (
+                        <div>
+                          <span className="font-bold">Reasons:</span> {(detail.comment.agent_reasons || []).join(', ')}
+                        </div>
+                      )}
+                      {detail.comment.last_error && (
+                        <div className="text-rose-700">
+                          <span className="font-bold">Last error:</span> {detail.comment.last_error}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Semantic Analysis & Grounding Grid */}
                   {detail.analysis && (
@@ -905,6 +932,39 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Mode 4: only reply to comments newer than (hours)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={settingsForm.max_comment_age_hours ?? 72}
+                      onChange={(e) => setSettingsForm({ ...settingsForm, max_comment_age_hours: Number(e.target.value) })}
+                      className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <label className="flex items-start gap-2 text-[11px] text-slate-700 pt-5">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.escalation_rules?.alwaysEscalateMissingKnowledge !== false}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          escalation_rules: { ...settingsForm.escalation_rules, alwaysEscalateMissingKnowledge: e.target.checked }
+                        })
+                      }
+                    />
+                    <span>
+                      <span className="font-bold">Escalate when the Knowledge Hub lacks an answer.</span> Turn off to let
+                      Mode 4 reply to low-risk comments without the missing fact (invented prices, links and promises are
+                      still blocked).
+                    </span>
+                  </label>
+                </div>
+
                 <div>
                   <label className="block text-[11px] font-bold text-slate-600 mb-1">Channel Brand Voice & Tone</label>
                   <input
@@ -967,7 +1027,11 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
               { label: 'Verified Published Replies', value: analytics.publishedReplies },
               { label: 'Pending Approvals', value: analytics.pendingApprovals },
               { label: 'Escalated', value: analytics.escalated },
-              { label: 'Qualified CRM Leads', value: analytics.qualifiedLeads }
+              { label: 'Qualified CRM Leads', value: analytics.qualifiedLeads },
+              { label: 'Auto-Published (Mode 4)', value: analytics.autonomousPublished ?? 0 },
+              { label: 'Skipped (Mode 4)', value: analytics.skipped ?? 0 },
+              { label: 'Deferred (retry scheduled)', value: analytics.deferred ?? 0 },
+              { label: 'Failed', value: analytics.failed }
             ].map((kpi) => (
               <div key={kpi.label} className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
                 <div className="text-[11px] font-semibold text-slate-500">{kpi.label}</div>
@@ -975,6 +1039,40 @@ export const CommentEngagementView: React.FC<CommentEngagementViewProps> = ({
               </div>
             ))}
           </div>
+
+          {(analytics.channelHealth || []).length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
+              <h4 className="text-xs font-bold uppercase text-slate-600">Automatic Comment Sync (worker)</h4>
+              {(analytics.channelHealth || []).map((h) => (
+                <div key={h.channel_id} className="flex flex-wrap items-center justify-between gap-2 text-xs py-1.5 border-b border-slate-50">
+                  <span className="font-medium">
+                    <span className="capitalize">{h.platform}</span> · {h.display_name || h.channel_id} · {h.autonomy_mode}
+                    {h.emergency_paused ? ' · paused' : ''}
+                  </span>
+                  <span className={h.last_sync_status === 'error' ? 'text-rose-700' : 'text-slate-600'}>
+                    {h.last_synced_at
+                      ? `Last sync ${new Date(h.last_synced_at).toLocaleString()} (${h.last_sync_status}${
+                          h.last_sync_stats?.fetched !== undefined ? `, ${h.last_sync_stats.fetched} fetched, ${h.last_sync_stats.published || 0} published` : ''
+                        })`
+                      : 'Never synced: is the worker running (npm run worker)?'}
+                    {h.last_sync_error ? ` · ${h.last_sync_error}` : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(analytics.topSkipReasons || []).length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
+              <h4 className="text-xs font-bold uppercase text-slate-600">Why comments were not auto-published</h4>
+              {(analytics.topSkipReasons || []).map((r) => (
+                <div key={r.reason} className="flex items-center justify-between text-xs py-1 border-b border-slate-50">
+                  <span className="font-medium">{r.reason}</span>
+                  <span className="font-bold">{r.count}</span>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">

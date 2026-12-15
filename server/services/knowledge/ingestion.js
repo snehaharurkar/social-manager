@@ -1120,11 +1120,20 @@ async function retryKnowledgeSource({ workspaceId, sourceId }) {
 
 async function handleKnowledgeIngestionJob(job) {
   const data = job?.data || {};
-  return await processKnowledgeGeneration({
-    workspaceId: data.workspaceId,
-    sourceId: data.sourceId,
-    generation: data.generation
-  });
+  try {
+    return await processKnowledgeGeneration({
+      workspaceId: data.workspaceId,
+      sourceId: data.sourceId,
+      generation: data.generation
+    });
+  } catch (error) {
+    // The document was deleted after the job was queued: nothing is left to ingest, so the
+    // job finishes instead of retrying against a missing source.
+    if (error?.code === 'SOURCE_NOT_FOUND') {
+      return { skipped: true, reason: 'source_deleted', sourceId: data.sourceId };
+    }
+    throw error;
+  }
 }
 
 module.exports = {

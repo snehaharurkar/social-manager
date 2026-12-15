@@ -13,6 +13,7 @@
     "db:migrate": "node server/db/migrator.js",
     "db:migrate:sqlite": "node server/scripts/migrateSqliteToPostgres.js",
     "admin:bootstrap": "node server/scripts/bootstrapAdmin.js",
+    "diagnose:comments": "node server/scripts/diagnoseCommentAgent.js",
     "test": "vitest run"
   },
   "engines": {

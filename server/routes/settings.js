@@ -69,7 +69,7 @@ router.get('/', async (req, res) => {
       AI_BASE_URL: raw.AI_BASE_URL || 'https://api.openai.com/v1',
       AI_MODEL: raw.AI_MODEL || 'gpt-4o-mini',
       GEMINI_MODEL: raw.GEMINI_MODEL || 'gemini-2.5-flash',
-      ANTHROPIC_MODEL: raw.ANTHROPIC_MODEL || 'claude-3-5-haiku-latest',
+      ANTHROPIC_MODEL: raw.ANTHROPIC_MODEL || 'claude-haiku-5-5',
       GROQ_BASE_URL: raw.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
       GROQ_MODEL: raw.GROQ_MODEL || 'llama-3.3-70b-versatile',
       CUSTOM_AI_BASE_URL: raw.CUSTOM_AI_BASE_URL || '',

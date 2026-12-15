@@ -215,9 +215,15 @@ async function replyToYouTubeComment(accessToken, parentCommentId, replyText) {
     })
   });
 
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error?.message || 'Failed to reply to comment');
+    const reason = String(data.error?.errors?.[0]?.reason || '');
+    const err = new Error(data.error?.message || `Failed to reply to comment (${res.status})`);
+    err.statusCode = res.status;
+    err.providerReason = reason || null;
+    if (res.status === 401) err.code = 'AUTH_EXPIRED';
+    else if (/quota|dailylimit|ratelimit/i.test(reason)) err.code = 'YOUTUBE_QUOTA_EXCEEDED';
+    throw err;
   }
 
   return {
