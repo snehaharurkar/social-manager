@@ -6,9 +6,11 @@ const {
 } = require('../db');
 const { runFullSync } = require('../services/scheduler');
 const { getUplikaInstagramAccounts } = require('../services/uplika');
+const { getUplikaFacebookPages, verifyFacebookChannel } = require('../services/facebook');
 const { verifyTelegramBot, verifyTelegramChannel, isHttpPollerEnabled, startBotPolling, stopBotPolling } = require('../services/telegram');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
+const { isMaskedPlaceholder } = require('../services/cryptoVault');
 const { listUnifiedPublishingTargets } = require('../services/targetResolver');
 
 const enableHttpPoller = () => isHttpPollerEnabled() && (Boolean(global.__telegramPollerOwner) || String(process.env.RUN_EMBEDDED_WORKER || 'false').toLowerCase() === 'true');
@@ -194,6 +196,8 @@ router.post('/:id/test', async (req, res) => {
     } else if (channel.platform === 'telegram') {
       const bot = await verifyTelegramBot(channel.access_token);
       message = `Verified Telegram Bot @${bot.username} (${bot.firstName}).`;
+    } else if (channel.platform === 'facebook') {
+      message = await verifyFacebookChannel(channel);
     }
 
     delete meta.lastError;
@@ -240,15 +244,29 @@ router.post('/sync', async (req, res) => {
   }
 });
 
+/** The Uplika key to connect with: the one sent, or the one already saved in Settings. */
+async function resolveUplikaApiKey(sentKey, wsId) {
+  const saved = String((await getSetting('UPLIKA_API_KEY', wsId)) || '').trim();
+  const sent = isMaskedPlaceholder(sentKey) ? '' : String(sentKey || '').trim();
+  return { apiKey: sent || saved, saved };
+}
+
+/** Saves a key that just worked, so it never has to be entered twice. Settings may replace the saved one. */
+async function rememberUplikaApiKey({ apiKey, saved, replaceSaved, wsId }) {
+  if (apiKey !== saved && (!saved || replaceSaved === true)) await setSetting('UPLIKA_API_KEY', apiKey, wsId);
+}
+
 router.post('/connect-uplika', async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
-    const { apiKey, mcpUrl, customUsername, customLabel, connectionId: requestedConnId } = req.body;
-    if (!apiKey && !mcpUrl) return res.status(400).json({ success: false, error: 'Uplika API Key or MCP URL is required.' });
+    const { apiKey: sentKey, saveKey, mcpUrl, customUsername, customLabel, connectionId: requestedConnId } = req.body || {};
+    const { apiKey, saved } = await resolveUplikaApiKey(sentKey, wsId);
+    if (!apiKey) return res.status(400).json({ success: false, error: 'Paste your Uplika API key, or save it in Settings first.' });
 
     const accounts = await getUplikaInstagramAccounts(apiKey);
     const chosenList = requestedConnId ? accounts.filter(a => String(a.connectionId) === String(requestedConnId)) : accounts;
     if (chosenList.length === 0) return res.status(404).json({ success: false, error: 'Requested Instagram connection ID was not found.' });
+    await rememberUplikaApiKey({ apiKey, saved, replaceSaved: saveKey, wsId });
 
     const connected = [];
     for (let idx = 0; idx < chosenList.length; idx++) {
@@ -301,6 +319,64 @@ router.post('/connect-uplika', async (req, res) => {
       displayName: connected[0]?.displayName,
       connectionId: connected[0]?.connectionId
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Connects the Facebook Page(s) linked in Uplika. The API key saved in Settings is used when none
+// is sent, so a workspace that already uses Uplika for Instagram needs no new key.
+router.post('/connect-facebook', async (req, res) => {
+  try {
+    const wsId = req.user.workspaceId;
+    const { apiKey: sentKey, saveKey, customLabel, connectionId: requestedConnId } = req.body || {};
+    const { apiKey, saved } = await resolveUplikaApiKey(sentKey, wsId);
+    if (!apiKey) {
+      return res.status(400).json({ success: false, error: 'Paste your Uplika API key, or save it in Settings first.' });
+    }
+
+    const pages = await getUplikaFacebookPages(apiKey);
+    const chosen = requestedConnId ? pages.filter((p) => p.connectionId === String(requestedConnId)) : pages;
+    if (chosen.length === 0) return res.status(404).json({ success: false, error: 'The requested Facebook Page was not found in Uplika.' });
+    await rememberUplikaApiKey({ apiKey, saved, replaceSaved: saveKey, wsId });
+
+    const connected = [];
+    for (let idx = 0; idx < chosen.length; idx++) {
+      const page = chosen[idx];
+      const label = idx === 0 && customLabel?.trim() ? customLabel.trim() : null;
+      const baseSlug = `fb_uplika_${page.connectionId}`;
+      const channelId = wsId === '00000000-0000-4000-8000-000000000001' ? baseSlug : `${baseSlug}_${wsId.slice(0, 8)}`;
+      const username = `@${page.handle}`;
+      const metadata = JSON.stringify({
+        provider: 'uplika',
+        connectionId: page.connectionId,
+        pageName: page.displayName,
+        replyMissing: page.replyMissing,
+        verifiedAt: new Date().toISOString()
+      });
+
+      await execute(
+        `INSERT INTO channels (
+          id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url,
+          access_token, metadata, status, updated_at
+        ) VALUES ($1, $2, 'facebook', $3, $4, $5, $6, $7, $8, $9::jsonb, 'active', NOW())
+        ON CONFLICT(id) DO UPDATE SET
+          platform_id = excluded.platform_id,
+          display_name = excluded.display_name,
+          custom_label = COALESCE(excluded.custom_label, channels.custom_label),
+          username = excluded.username,
+          avatar_url = excluded.avatar_url,
+          access_token = excluded.access_token,
+          metadata = COALESCE(channels.metadata, '{}'::jsonb) || excluded.metadata,
+          status = 'active',
+          updated_at = NOW()`,
+        [channelId, wsId, page.connectionId, page.displayName, label, username, page.avatarUrl, encryptChannelToken(apiKey), metadata]
+      );
+      await logActivity('facebook', 'channel_connect', 'success', `Connected Facebook Page "${page.displayName}" via Uplika`, wsId);
+      connected.push({ channelId, username, displayName: label || page.displayName, connectionId: page.connectionId });
+    }
+
+    res.json({ success: true, count: connected.length, channels: connected, channelId: connected[0].channelId, displayName: connected[0].displayName });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

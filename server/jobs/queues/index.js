@@ -24,7 +24,9 @@ const QUEUES = {
   COMMENT_ENGAGEMENT: 'comment.engagement',
   COMMENT_ENGAGEMENT_DLQ: 'comment.engagement.dlq',
   KNOWLEDGE_INGESTION: 'knowledge.ingestion',
-  KNOWLEDGE_INGESTION_DLQ: 'knowledge.ingestion.dlq'
+  KNOWLEDGE_INGESTION_DLQ: 'knowledge.ingestion.dlq',
+  DAILY_JOBS: 'content.daily_jobs',
+  DAILY_JOBS_DLQ: 'content.daily_jobs.dlq'
 };
 
 const QUEUE_DEFINITIONS = [
@@ -188,6 +190,18 @@ const QUEUE_DEFINITIONS = [
       expireInSeconds: 900,
       retentionDays: 14,
       deadLetter: QUEUES.KNOWLEDGE_INGESTION_DLQ
+    }
+  },
+  { name: QUEUES.DAILY_JOBS_DLQ, options: { retentionDays: 14 } },
+  {
+    // No automatic retry: a run saves its own errors and is retried from the Daily Jobs page,
+    // resuming from the failed step without posting twice.
+    name: QUEUES.DAILY_JOBS,
+    options: {
+      retryLimit: 0,
+      expireInSeconds: 3600,
+      retentionDays: 14,
+      deadLetter: QUEUES.DAILY_JOBS_DLQ
     }
   }
 ];

@@ -108,6 +108,15 @@ async function resolveInstagramRedirectUri(req, workspaceId = null) {
   });
 }
 
+async function resolveFacebookRedirectUri(req, workspaceId = null) {
+  return await resolveProviderRedirectUri(req, {
+    envKey: 'FACEBOOK_REDIRECT_URI',
+    settingKey: 'FACEBOOK_REDIRECT_URI',
+    callbackPath: '/api/auth/facebook/callback',
+    workspaceId
+  });
+}
+
 async function resolveOutlookRedirectUri(req, workspaceId = null) {
   return await resolveProviderRedirectUri(req, {
     envKey: 'OUTLOOK_REDIRECT_URI',
@@ -1073,6 +1082,7 @@ module.exports = {
   resolveGmailRedirectUri,
   resolveYouTubeRedirectUri,
   resolveInstagramRedirectUri,
+  resolveFacebookRedirectUri,
   resolveOutlookRedirectUri,
   testGmailOAuthConfiguration,
   getGmailAuthUrl,

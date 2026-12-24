@@ -1,6 +1,23 @@
 const express = require('express');
 const crypto = require('node:crypto');
 const router = express.Router();
+
+// Single-admin mode: the app has exactly one login (the admin). Public sign-up and creating or
+// inviting other users are turned off. Set SINGLE_ADMIN_MODE=false in .env to turn it off again.
+// Defaults to ON, except under the automated test suite (vitest) unless a test switches it on explicitly.
+function isSingleAdminMode() {
+  const v = String(process.env.SINGLE_ADMIN_MODE || '').trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  return process.env.NODE_ENV !== 'test' && !process.env.VITEST;
+}
+function rejectInSingleAdminMode(res) {
+  return res.status(403).json({
+    success: false,
+    code: 'single_admin_mode',
+    error: 'Sign-up is turned off. This app has a single admin login; ask the admin for the credentials.'
+  });
+}
 const {
   query, queryOne, execute, withTransaction, logActivity,
   encryptChannelToken, seedWorkspaceDefaults
@@ -8,6 +25,7 @@ const {
 const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
 const { getYouTubeAuthUrl, exchangeYouTubeCode, getYouTubeChannelsInfo } = require('../services/youtube');
 const { getInstagramAuthUrl, exchangeInstagramCode } = require('../services/instagram');
+const { getFacebookAuthUrl, exchangeFacebookCode } = require('../services/facebook');
 const { ensureEmailSchema } = require('../services/emailSchema');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
 const { encryptSecret, hasMasterKey } = require('../services/cryptoVault');
@@ -46,6 +64,7 @@ const {
   resolveGmailRedirectUri,
   resolveYouTubeRedirectUri,
   resolveInstagramRedirectUri,
+  resolveFacebookRedirectUri,
   resolveOutlookRedirectUri,
   getMicrosoftAuthUrl,
   exchangeMicrosoftCode
@@ -275,6 +294,8 @@ router.get('/session', async (req, res) => {
     authenticated: Boolean(req.user),
     authRequired: isAuthRequired(),
     needsSetup: Number(row?.c || 0) === 0,
+    singleAdminMode: isSingleAdminMode(),
+    registrationEnabled: !isSingleAdminMode(),
     emailDeliveryConfigured: isSystemEmailConfigured(),
     user: req.user
       ? {
@@ -389,6 +410,7 @@ router.post('/setup', authAttemptLimiter, async (req, res) => {
 
 // Public User Registration (creates isolated private workspace + workspace owner role; NEVER super-admin)
 router.post('/register', registerLimiter, async (req, res) => {
+  if (isSingleAdminMode()) return rejectInSingleAdminMode(res);
   try {
     await ensureAuthSchema();
 
@@ -1176,6 +1198,67 @@ router.put('/profile', requireAuth, async (req, res) => {
   }
 });
 
+// Change the signed-in user's username (the admin login name). Requires the current password.
+router.post('/change-username', requireAuth, async (req, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newUsername = String(req.body?.newUsername || '').trim().toLowerCase();
+
+    if (!currentPassword || !newUsername) {
+      return res.status(400).json({ success: false, error: 'Current password and new username are required.' });
+    }
+    if (!/^[a-z0-9_.-]{3,40}$/.test(newUsername)) {
+      return res.status(400).json({ success: false, error: 'Username must be 3-40 characters: letters, numbers, dot, dash or underscore.' });
+    }
+
+    const userRow = await queryOne('SELECT * FROM auth_users WHERE id = $1', [req.user.id]);
+    if (!userRow || !(await verifyPassword(currentPassword, userRow.password_hash))) {
+      await logAuthAudit({
+        userId: req.user.id,
+        workspaceId: req.user.workspaceId,
+        eventType: 'username_change_failed',
+        status: 'failed',
+        email: req.user.email,
+        req
+      });
+      return res.status(401).json({ success: false, error: 'Current password is incorrect.' });
+    }
+    if (String(userRow.username || '').toLowerCase() === newUsername) {
+      return res.status(400).json({ success: false, error: 'That is already your username.' });
+    }
+
+    const taken = await queryOne(
+      'SELECT id FROM auth_users WHERE (LOWER(username) = $1 OR LOWER(email) = $1) AND id <> $2 LIMIT 1',
+      [newUsername, userRow.id]
+    );
+    if (taken) {
+      return res.status(409).json({ success: false, error: 'That username is not available.' });
+    }
+
+    const updated = await queryOne(
+      'UPDATE auth_users SET username = $1, updated_at = NOW() WHERE id = $2 RETURNING id, username, email, display_name',
+      [newUsername, userRow.id]
+    );
+    await logAuthAudit({
+      userId: userRow.id,
+      workspaceId: req.user.workspaceId,
+      eventType: 'username_changed',
+      status: 'success',
+      email: userRow.email,
+      req,
+      metadata: { from: userRow.username, to: newUsername }
+    });
+
+    res.json({
+      success: true,
+      user: { id: updated.id, username: updated.username, email: updated.email, displayName: updated.display_name },
+      message: 'Username updated. Use the new username to sign in.'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.post('/change-password', requireAuth, async (req, res) => {
   try {
     const currentPassword = String(req.body?.currentPassword || '');
@@ -1440,6 +1523,7 @@ router.get('/workspaces/:id/members', requireAuth, async (req, res) => {
 });
 
 router.post('/workspaces/:id/members', requireAuth, requireRole('owner', 'admin'), async (req, res) => {
+  if (isSingleAdminMode()) return rejectInSingleAdminMode(res);
   try {
     if (req.params.id !== req.user.workspaceId) {
       return res.status(403).json({ success: false, error: 'Cannot manage another workspace.' });
@@ -1655,6 +1739,7 @@ router.get('/users', requireAuth, requireRole('owner', 'admin'), async (req, res
 });
 
 router.post('/users', requireAuth, requireRole('owner', 'admin'), async (req, res) => {
+  if (isSingleAdminMode()) return rejectInSingleAdminMode(res);
   try {
     const email = req.body?.email ? normalizeEmail(req.body.email) : null;
     const username = String(req.body?.username || (email ? email.split('@')[0] : '')).trim().toLowerCase();
@@ -1848,6 +1933,77 @@ router.get('/instagram/callback', async (req, res) => {
     }
 
     res.redirect(`${returnOrigin}/?connected=instagram&count=${accounts.length}`);
+  } catch (err) {
+    res.redirect(`${returnOrigin}/?error=${encodeURIComponent(err.message)}`);
+  }
+});
+
+// ============================================================================
+// FACEBOOK PAGE OAUTH (Facebook Login with the workspace's own Meta app)
+// ============================================================================
+router.get('/facebook', async (req, res) => {
+  const wsId = req.user?.workspaceId || DEFAULT_WORKSPACE_ID;
+  const returnOrigin = await resolveSafeReturnOrigin(req, wsId);
+  try {
+    const redirectUri = await resolveFacebookRedirectUri(req, wsId);
+    const state = await createSignedOAuthState({ provider: 'facebook_oauth', redirectUri, returnOrigin, workspaceId: wsId });
+    res.redirect(await getFacebookAuthUrl(redirectUri, state, wsId));
+  } catch (err) {
+    // This is a page visit, not an API call: go back to the app, which shows the message.
+    res.redirect(`${returnOrigin}/?error=${encodeURIComponent(`${err.message}. To connect through Uplika, use Add Facebook, then Connect Facebook.`)}`);
+  }
+});
+
+router.get('/facebook/callback', async (req, res) => {
+  const { code, error, error_description, state } = req.query;
+  let returnOrigin = await resolveSafeReturnOrigin(req);
+
+  let stateData;
+  try {
+    stateData = await consumeSignedOAuthState(String(state || ''), 'facebook_oauth');
+    if (stateData.returnOrigin) returnOrigin = stateData.returnOrigin;
+  } catch (stateErr) {
+    return res.status(403).json({ success: false, error: stateErr.message });
+  }
+
+  if (error) return res.redirect(`${returnOrigin}/?error=${encodeURIComponent(String(error_description || error))}`);
+  if (!code) return res.redirect(`${returnOrigin}/?error=no_code_provided`);
+
+  try {
+    const wsId = stateData.workspaceId || DEFAULT_WORKSPACE_ID;
+    const redirectUri = stateData.redirectUri || (await resolveFacebookRedirectUri(req, wsId));
+    const { pages, grantedScopes } = await exchangeFacebookCode(String(code), redirectUri, wsId);
+    if (pages.length === 0) {
+      return res.redirect(`${returnOrigin}/?error=${encodeURIComponent('No Facebook Page was shared. Select at least one Page during login.')}`);
+    }
+
+    for (const page of pages) {
+      const baseId = `fb_${page.pageId}`;
+      const channelId = wsId === DEFAULT_WORKSPACE_ID ? baseId : `${baseId}_${wsId.slice(0, 8)}`;
+      await execute(
+        `INSERT INTO channels (
+          id, workspace_id, platform, platform_id, display_name, custom_label, username, avatar_url,
+          access_token, token_expires_at, metadata, status, updated_at
+        ) VALUES ($1,$2,'facebook',$3,$4,NULL,$5,$6,$7,NULL,$8::jsonb,'active',NOW())
+        ON CONFLICT(id) DO UPDATE SET
+          display_name = excluded.display_name,
+          username = excluded.username,
+          avatar_url = excluded.avatar_url,
+          access_token = excluded.access_token,
+          token_expires_at = NULL,
+          metadata = COALESCE(channels.metadata, '{}'::jsonb) || excluded.metadata,
+          status = 'active',
+          updated_at = NOW()`,
+        [
+          channelId, wsId, page.pageId, page.name, `@${page.username || page.name}`, page.avatarUrl,
+          encryptChannelToken(page.pageAccessToken),
+          JSON.stringify({ provider: 'meta', pageId: page.pageId, pageName: page.name, grantedScopes })
+        ]
+      );
+      await logActivity('facebook', 'channel_connect', 'success', `Connected Facebook Page "${page.name}"`, wsId);
+    }
+
+    res.redirect(`${returnOrigin}/?connected=facebook&count=${pages.length}`);
   } catch (err) {
     res.redirect(`${returnOrigin}/?error=${encodeURIComponent(err.message)}`);
   }

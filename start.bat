@@ -58,7 +58,14 @@ echo Checking PostgreSQL connection...
 node "%PROJECT_DIR%\server\scripts\verifyPostgresConnection.js" >nul 2>&1
 if not errorlevel 1 goto :pg_healthy
 
-REM --- PostgreSQL is not reachable yet: start Docker PostgreSQL only if applicable ---
+REM --- PostgreSQL is not reachable yet: start the local portable PostgreSQL if this PC has one ---
+if "!DB_PORT!"=="5432" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%\server\scripts\startLocalPostgres.ps1" -Port 5432
+    node "%PROJECT_DIR%\server\scripts\verifyPostgresConnection.js" >nul 2>&1
+    if not errorlevel 1 goto :pg_healthy
+)
+
+REM --- Still not reachable: start Docker PostgreSQL only if applicable ---
 set "DOCKER_RUNNING=0"
 where docker >nul 2>&1
 if not errorlevel 1 (

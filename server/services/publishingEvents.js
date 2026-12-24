@@ -30,26 +30,30 @@ function getPublishingFailureStatus(error) {
   return error?.outcomeUnknown ? 'unknown' : 'failed';
 }
 
+// Instagram and Facebook posts keep the provider's IDs (or the failed stage) with the post.
+const PLATFORMS_WITH_PUBLISH_METADATA = ['instagram', 'facebook'];
+
 function buildInstagramPublishMetadata(channel, result) {
-  if (channel.platform !== 'instagram') return null;
+  if (!PLATFORMS_WITH_PUBLISH_METADATA.includes(channel.platform)) return null;
   const channelMeta = parseJsonField(channel.metadata, {});
   return {
-    instagram_publish: {
+    [`${channel.platform}_publish`]: {
       provider: channelMeta.provider || 'meta',
       status: result.status || 'published',
       providerPostId: result.postId || result.id || null,
       providerOperationId: result.providerOperationId || null,
-      mediaId: result.mediaId || null,
-      connectionId: result.connectionId || channel.platform_id || null
+      mediaId: result.mediaId || result.mediaIds?.[0] || null,
+      connectionId: result.connectionId || channel.platform_id || null,
+      ...(result.externalId ? { externalId: result.externalId } : {})
     }
   };
 }
 
 function buildInstagramFailureMetadata(channel, error) {
-  if (channel.platform !== 'instagram' || !error?.stage) return null;
+  if (!PLATFORMS_WITH_PUBLISH_METADATA.includes(channel.platform) || !error?.stage) return null;
   const channelMeta = parseJsonField(channel.metadata, {});
   return {
-    instagram_publish: {
+    [`${channel.platform}_publish`]: {
       provider: channelMeta.provider || 'meta',
       status: getPublishingFailureStatus(error),
       stage: error.stage,

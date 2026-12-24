@@ -148,6 +148,8 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
         return <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded-md border border-rose-200">YouTube</span>;
       case 'instagram':
         return <span className="inline-flex items-center gap-1 text-[11px] font-bold text-pink-700 bg-pink-50 px-2 py-0.5 rounded-md border border-pink-200">Instagram</span>;
+      case 'facebook':
+        return <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200">Facebook</span>;
       case 'telegram':
         return <span className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200">Telegram</span>;
       default:
@@ -162,7 +164,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
         <div>
           <h1 className="text-xl font-bold text-slate-900 tracking-tight">Content &amp; Publishing</h1>
           <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-            Upload finished images or videos, customize captions per platform, publish now, or schedule across YouTube, Instagram, and Telegram.
+            Upload finished images or videos, customize captions per platform, publish now, or schedule across YouTube, Instagram, Facebook, and Telegram.
           </p>
         </div>
 
@@ -243,6 +245,7 @@ export const ContentPublishingView: React.FC<ContentPublishingViewProps> = ({
               <option value="all">All Platforms</option>
               <option value="youtube">YouTube</option>
               <option value="instagram">Instagram</option>
+              <option value="facebook">Facebook</option>
               <option value="telegram">Telegram</option>
             </select>
           </div>

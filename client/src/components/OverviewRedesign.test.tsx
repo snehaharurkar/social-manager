@@ -52,8 +52,8 @@ function buildSampleCommandCentre(overrides: Partial<CommandCentreAnalytics> = {
       }
     },
     publishingPerformance: [
-      { bucket: '2026-12-09', label: 'Dec 9', total: 2, published: 2, failed: 0, pending: 0, youtube: 1, instagram: 1, telegram: 0 },
-      { bucket: '2026-12-10', label: 'Dec 10', total: 3, published: 2, failed: 1, pending: 0, youtube: 1, instagram: 0, telegram: 1 }
+      { bucket: '2026-12-09', label: 'Dec 9', total: 2, published: 2, failed: 0, pending: 0, youtube: 1, instagram: 1, facebook: 0, telegram: 0 },
+      { bucket: '2026-12-10', label: 'Dec 10', total: 3, published: 2, failed: 1, pending: 0, youtube: 1, instagram: 0, facebook: 0, telegram: 1 }
     ],
     platformDistribution: [
       { platform: 'youtube', label: 'YouTube', postsCount: 3, publishedCount: 2, channelsCount: 1, pct: 60 },

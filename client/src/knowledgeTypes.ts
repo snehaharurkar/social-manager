@@ -145,6 +145,8 @@ export interface KnowledgeScope {
   accountId?: string;
   channelId?: string;
   integrationScope?: string[];
+  /** Course category (AWS, GCP, ...) to file the uploaded documents under. */
+  categoryId?: string;
 }
 
 export interface KnowledgeDeleteResult {

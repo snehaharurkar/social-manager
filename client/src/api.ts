@@ -1,4 +1,7 @@
 import type {
+  WhatsAppAccount,
+  WhatsAppBspProvider,
+  WhatsAppBspWebhook,
   Channel,
   Rule,
   ScheduledPost,
@@ -42,6 +45,14 @@ import type {
   KnowledgeDeleteResult,
   KnowledgeDuplicateReport
 } from './knowledgeTypes';
+import type {
+  CatalogCourse,
+  CatalogCourseInput,
+  CourseCatalog,
+  CourseCategory,
+  KnowledgeLink,
+  KnowledgeLinkInput
+} from './courseCatalogTypes';
 
 export const getApiBase = (): string => {
   if (typeof window !== 'undefined') {
@@ -319,13 +330,25 @@ export const api = {
     await fetch(`${getApiBase()}/channels/sync`, { method: 'POST' });
   },
 
-  async connectUplika(data: { apiKey?: string; mcpUrl?: string; customUsername?: string; customLabel?: string; connectionId?: string }): Promise<any> {
+  async connectUplika(data: { apiKey?: string; saveKey?: boolean; mcpUrl?: string; customUsername?: string; customLabel?: string; connectionId?: string }): Promise<any> {
     const res = await fetch(`${getApiBase()}/channels/connect-uplika`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
     const json = await safeJson(res, 'Failed to connect Uplika');
+    if (!json.success) throw new Error(json.error);
+    return json;
+  },
+
+  /** Connects the Facebook Page(s) linked in Uplika; without a key the one saved in Settings is used. */
+  async connectFacebook(data: { apiKey?: string; saveKey?: boolean; customLabel?: string; connectionId?: string } = {}): Promise<{ success: boolean; count: number; displayName: string }> {
+    const res = await fetch(`${getApiBase()}/channels/connect-facebook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    const json = await safeJson(res, 'Failed to connect Facebook');
     if (!json.success) throw new Error(json.error);
     return json;
   },
@@ -484,6 +507,7 @@ export const api = {
     if (scope.integration) formData.append('integration', scope.integration);
     if (scope.accountId) formData.append('accountId', scope.accountId);
     if (scope.channelId) formData.append('channelId', scope.channelId);
+    if (scope.categoryId) formData.append('categoryId', scope.categoryId);
     if (scope.integrationScope) {
       formData.append('integrationScope', JSON.stringify(scope.integrationScope));
     }
@@ -577,6 +601,65 @@ export const api = {
       throw new Error(data.error || `Failed to delete Knowledge documents (HTTP ${res.status})`);
     }
     return data as KnowledgeDeleteResult;
+  },
+
+  // Course catalog (main course categories, courses, category-tagged documents) and links
+  async catalogRequest<T = Record<string, unknown>>(path: string, method = 'GET', body?: unknown): Promise<T> {
+    const res = await fetch(`${getApiBase()}/knowledge-catalog${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const data = await safeJson(res, 'Course catalog request failed');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Course catalog request failed (HTTP ${res.status})`);
+    }
+    return data as T;
+  },
+  async getCourseCatalog(): Promise<CourseCatalog> {
+    return await api.catalogRequest<CourseCatalog>('/');
+  },
+  async addDefaultCourseCategories(): Promise<{ created: number }> {
+    return await api.catalogRequest('/categories/defaults', 'POST', {});
+  },
+  async createCourseCategory(input: { name: string; emoji?: string | null; description?: string | null }) {
+    return await api.catalogRequest<{ category: CourseCategory }>('/categories', 'POST', input);
+  },
+  async updateCourseCategory(id: string, input: { name?: string; emoji?: string | null; description?: string | null; isActive?: boolean; sortOrder?: number }) {
+    return await api.catalogRequest<{ category: CourseCategory }>(`/categories/${encodeURIComponent(id)}`, 'PATCH', input);
+  },
+  async deleteCourseCategory(id: string) {
+    return await api.catalogRequest(`/categories/${encodeURIComponent(id)}`, 'DELETE');
+  },
+  async createCatalogCourse(input: CatalogCourseInput) {
+    return await api.catalogRequest<{ course: CatalogCourse }>('/courses', 'POST', input);
+  },
+  async updateCatalogCourse(id: string, input: CatalogCourseInput) {
+    return await api.catalogRequest<{ course: CatalogCourse }>(`/courses/${encodeURIComponent(id)}`, 'PATCH', input);
+  },
+  async deleteCatalogCourse(id: string) {
+    return await api.catalogRequest(`/courses/${encodeURIComponent(id)}`, 'DELETE');
+  },
+  async importSiteCourses(): Promise<{ created: number; skipped: number; linkedBrochures: number }> {
+    return await api.catalogRequest('/import-site-courses', 'POST', {});
+  },
+  async setDocumentCategory(sourceIds: string[], categoryId: string | null): Promise<{ updated: number }> {
+    return await api.catalogRequest('/document-categories', 'POST', { sourceIds, categoryId });
+  },
+  async autoFileDocuments(): Promise<{ tagged: number; untouched: number }> {
+    return await api.catalogRequest('/document-categories/auto', 'POST', {});
+  },
+  async createKnowledgeLink(input: KnowledgeLinkInput) {
+    return await api.catalogRequest<{ link: KnowledgeLink }>('/links', 'POST', input);
+  },
+  async updateKnowledgeLink(id: string, input: KnowledgeLinkInput) {
+    return await api.catalogRequest<{ link: KnowledgeLink }>(`/links/${encodeURIComponent(id)}`, 'PATCH', input);
+  },
+  async deleteKnowledgeLink(id: string) {
+    return await api.catalogRequest(`/links/${encodeURIComponent(id)}`, 'DELETE');
+  },
+  async previewKnowledgeLinks(text: string, platform: 'comments' | 'telegram'): Promise<{ links: Array<KnowledgeLink & { score: number }> }> {
+    return await api.catalogRequest('/links/preview', 'POST', { text, platform });
   },
 
   async getKnowledgeDuplicates(): Promise<KnowledgeDuplicateReport> {
@@ -1747,7 +1830,7 @@ export const api = {
   async getCommandCentreAnalytics(params?: {
     range?: '7d' | '30d' | '90d';
     granularity?: 'daily' | 'weekly' | 'monthly';
-    platform?: 'all' | 'youtube' | 'instagram' | 'telegram';
+    platform?: 'all' | 'youtube' | 'instagram' | 'facebook' | 'telegram';
   }): Promise<import('./types').CommandCentreAnalytics> {
     const q = new URLSearchParams();
     if (params?.range) q.set('range', params.range);
@@ -1995,6 +2078,7 @@ export const api = {
     baseOrigin: string;
     youtubeRedirectUri: string;
     instagramRedirectUri: string;
+    facebookRedirectUri?: string;
     gmailRedirectUri?: string;
     outlookRedirectUri?: string;
     instagramWebhookUrl: string;
@@ -2062,6 +2146,10 @@ export const api = {
     }
     const query = qs.toString();
     return `${base}/auth/youtube${query ? `?${query}` : ''}`;
+  },
+  getFacebookConnectHref(): string {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    return `${getApiBase()}/auth/facebook${origin ? `?${new URLSearchParams({ returnOrigin: origin })}` : ''}`;
   },
   getInstagramConnectHref(): string {
     const base = getApiBase();
@@ -2324,6 +2412,55 @@ export const api = {
     );
     if (status >= 400 && status !== 207) throw new Error(data?.error || 'Batch contact import failed');
     options.onProgress?.(100);
+    return data;
+  },
+  // ----------------------------------------------------
+  // Daily jobs pipeline
+  // ----------------------------------------------------
+  async getDailyJobsSettings(): Promise<any> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/settings`);
+    const data = await safeJson(res, 'Failed to load Daily Jobs settings');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to load Daily Jobs settings');
+    return data;
+  },
+  async saveDailyJobsSettings(payload: { enabled: boolean; timezone: string; config: any }): Promise<any> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res, 'Failed to save Daily Jobs settings');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to save Daily Jobs settings');
+    return data.settings;
+  },
+  async testDailyJobsFolder(): Promise<{ file: string | null; jobCount: number; sent: boolean }> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/folder-test`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to check the jobs folder');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to check the jobs folder');
+    return data;
+  },
+  async getDailyJobsRuns(limit = 20): Promise<any[]> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/runs?limit=${limit}`);
+    const data = await safeJson(res, 'Failed to load Daily Jobs runs');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to load Daily Jobs runs');
+    return data.runs || [];
+  },
+  async getDailyJobsRun(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/runs/${id}`);
+    const data = await safeJson(res, 'Failed to load the run');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to load the run');
+    return data.run;
+  },
+  async runDailyJobsNow(): Promise<{ runId: number }> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/run-now`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to start a run');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to start a run');
+    return { runId: data.runId };
+  },
+  async retryDailyJobsRun(id: number): Promise<any> {
+    const res = await fetch(`${getApiBase()}/daily-jobs/runs/${id}/retry`, { method: 'POST' });
+    const data = await safeJson(res, 'Failed to retry the run');
+    if (!res.ok || data.success === false) throw new Error(data.error || 'Failed to retry the run');
     return data;
   },
   async getEmailLists(): Promise<any[]> {
@@ -2652,6 +2789,32 @@ export const api = {
     });
     const data = await safeJson(res, 'Failed to update WhatsApp account');
     return data.account;
+  },
+  async getWhatsAppBspProviders(): Promise<WhatsAppBspProvider[]> {
+    const res = await fetch(`${getApiBase()}/whatsapp/bsp/providers`);
+    const data = await safeJson(res, 'Failed to load WhatsApp partner services');
+    return data.providers || [];
+  },
+  async saveWhatsAppBspAccount(
+    payload: Record<string, any>,
+    id?: string
+  ): Promise<{ account: WhatsAppAccount; webhook: WhatsAppBspWebhook; check: { ok: boolean; message: string } | null }> {
+    const path = id ? `/whatsapp/accounts/${encodeURIComponent(id)}/bsp` : '/whatsapp/accounts/bsp';
+    const res = await fetch(`${getApiBase()}${path}`, {
+      method: id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to save the WhatsApp partner connection');
+  },
+  async getWhatsAppBspWebhookAddress(id: string, regenerate = false): Promise<WhatsAppBspWebhook> {
+    const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/bsp/webhook-address`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ regenerate })
+    });
+    const data = await safeJson(res, 'Failed to load the webhook address');
+    return data.webhook;
   },
   async testWhatsAppAccount(id: string): Promise<any> {
     const res = await fetch(`${getApiBase()}/whatsapp/accounts/${encodeURIComponent(id)}/test`, { method: 'POST' });
@@ -3157,6 +3320,17 @@ export const api = {
       body: JSON.stringify(payload)
     });
     return await safeJson(res, 'Failed to update password');
+  },
+  async changeUsername(payload: {
+    currentPassword: string;
+    newUsername: string;
+  }): Promise<{ success: boolean; message?: string; error?: string; user?: any }> {
+    const res = await fetch(`${getApiBase()}/auth/change-username`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await safeJson(res, 'Failed to update username');
   },
   async getSessions(): Promise<any[]> {
     const res = await fetch(`${getApiBase()}/auth/sessions`);

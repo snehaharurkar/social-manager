@@ -16,14 +16,20 @@ import {
   Mail,
   Save,
   Loader2,
-  MessageCircle
+  MessageCircle,
+  ThumbsUp
 } from 'lucide-react';
 import { api, checkBackendHealth, getApiBase } from '../api';
 import type { BrandKnowledgeItem, BrandVoiceSettings, GmailOAuthConfig, WhatsAppAccount } from '../types';
 import { HowToConnectButton, SetupGuideDrawer } from './SetupGuideDrawer';
 import type { IntegrationGuideId } from '../data/integrationGuides';
+import { UplikaConnectRow } from './UplikaConnectRow';
 
-export const SettingsView: React.FC = () => {
+interface SettingsViewProps {
+  onAccountsChanged?: () => void | Promise<void>;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({ onAccountsChanged }) => {
   const [activeTab, setActiveTab] = useState<'keys' | 'voice' | 'knowledge'>('keys');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -164,7 +170,8 @@ export const SettingsView: React.FC = () => {
         setGmailConfig(gmailCfgRes);
         setGmailClientId(gmailCfgRes.clientId || '');
       }
-      const fetchedWa = Array.isArray(waRes?.accounts) ? waRes.accounts : [];
+      // Partner-service numbers have their own form under WhatsApp > Settings.
+      const fetchedWa = Array.isArray(waRes?.accounts) ? waRes.accounts.filter((a: WhatsAppAccount) => !a.bsp) : [];
       setWaAccounts(fetchedWa);
       if (fetchedWa.length > 0) {
         const target = fetchedWa.find((a: WhatsAppAccount) => a.id === selectedWaAccountId)
@@ -278,7 +285,7 @@ export const SettingsView: React.FC = () => {
 
   const reloadWhatsAppAccounts = async (preferId?: string) => {
     const res = await api.getWhatsAppAccounts().catch(() => ({ accounts: [] }));
-    const list = Array.isArray(res?.accounts) ? res.accounts : [];
+    const list = Array.isArray(res?.accounts) ? res.accounts.filter((a: WhatsAppAccount) => !a.bsp) : [];
     setWaAccounts(list);
     if (preferId) {
       const matched = list.find((a: WhatsAppAccount) => a.id === preferId) || null;
@@ -980,6 +987,49 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
             </div>
+
+            <UplikaConnectRow platform="instagram" apiKey={settings.UPLIKA_API_KEY || ''} onConnected={onAccountsChanged} />
+          </div>
+
+          {/* Section 2.55: Facebook Page (through the same Uplika key as Instagram) */}
+          <div data-testid="settings-facebook-card" className="bg-white border border-blue-200 rounded-2xl p-6 shadow-xs space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                  <ThumbsUp className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h3 className="font-semibold text-slate-900 text-sm">Facebook Page</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('facebook_uplika')} />
+                  </div>
+                  <p className="text-[11px] text-slate-400">Posting, scheduling and comments for your Page. Uses the same Uplika key as Instagram.</p>
+                </div>
+              </div>
+              <a
+                href="https://uplika.com/en/dashboard/connections"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs font-semibold text-blue-600 hover:text-blue-800 flex items-center gap-1"
+              >
+                Uplika Connections <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+
+            <div>
+              <label htmlFor="settings-facebook-uplika-key" className="block text-xs font-semibold text-slate-700 mb-1">Uplika API Key / Token</label>
+              <input
+                id="settings-facebook-uplika-key"
+                type="password"
+                autoComplete="off"
+                value={settings.UPLIKA_API_KEY || ''}
+                onChange={(e) => setSettings({ ...settings, UPLIKA_API_KEY: e.target.value })}
+                placeholder="Paste your Uplika API key"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
+              />
+            </div>
+
+            <UplikaConnectRow platform="facebook" apiKey={settings.UPLIKA_API_KEY || ''} onConnected={onAccountsChanged} />
           </div>
 
           {/* Section 2.6: WhatsApp Business (Official Meta Cloud API) */}
@@ -1025,6 +1075,7 @@ export const SettingsView: React.FC = () => {
                   </div>
                   <p className="text-[11px] text-slate-400">
                     Centralized Official Meta Business Cloud API configuration for two-way WhatsApp messaging, AI support, CRM, and campaigns.
+                    Using AiSensy, Interakt, WATI or Gupshup? Set it up under WhatsApp, in its Settings tab.
                   </p>
                 </div>
               </div>

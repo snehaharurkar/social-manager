@@ -261,6 +261,19 @@ export const WhatsAppAiAndMenuTab: React.FC<WhatsAppAiAndMenuTabProps> = ({
             </label>
           </div>
 
+          <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={typeof aiCfg.courseMenuEnabled === 'boolean' ? aiCfg.courseMenuEnabled : Boolean(targetAcct?.bsp)}
+              onChange={(e) => setAiCfg({ ...aiCfg, courseMenuEnabled: e.target.checked })}
+            />
+            <span>
+              <span className="font-bold text-slate-800">Course menu</span>
+              <span className="block text-slate-500">Shows the same course categories, buttons, links and PDFs as the Telegram bot.</span>
+            </span>
+          </label>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <label className="text-[11px] font-semibold text-slate-600">Bot Name</label>

@@ -174,7 +174,8 @@ async function writeObjectsToXlsxBuffer(rows, sheetName = 'Sheet1', defaultHeade
 
   const sheetData = [headerRow, ...dataRows];
   return await writeXlsxFile(sheetData, {
-    sheet: sanitizeSheetName(sheetName)
+    sheet: sanitizeSheetName(sheetName),
+    dateFormat: 'yyyy-mm-dd hh:mm:ss' // required as soon as any cell is a Date
   }).toBuffer();
 }
 

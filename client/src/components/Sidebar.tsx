@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Briefcase,
   LayoutDashboard,
   Share2,
   Calendar,
@@ -94,6 +95,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'knowledge',
       label: 'Knowledge Hub',
       icon: Database
+    },
+    {
+      id: 'daily-jobs',
+      label: 'Daily Jobs',
+      icon: Briefcase
     },
     {
       id: 'telegram',
@@ -280,7 +286,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
               <span className="text-[10px] text-slate-400 font-mono">v1.3</span>
             </div>
-            <p className="text-[10px] text-slate-400 mt-0.5 truncate">YouTube · Instagram · Telegram · Email</p>
+            <p className="text-[10px] text-slate-400 mt-0.5 truncate">YouTube · Instagram · Facebook · Telegram · Email</p>
           </div>
         </div>
       )}

@@ -49,7 +49,7 @@ const RAW_TOOLS = [
     id: 'social.channels.list',
     name: 'List Social Media Channels',
     category: 'social',
-    description: 'Lists connected YouTube, Instagram, and Telegram channels in the active workspace without exposing OAuth tokens.',
+    description: 'Lists connected YouTube, Instagram, Facebook, and Telegram channels in the active workspace without exposing OAuth tokens.',
     riskLevel: 'READ',
     requiredPermissions: ['read:content'],
     supportedModes: ['DRY_RUN', 'MANUAL', 'APPROVAL_REQUIRED', 'AUTONOMOUS'],
@@ -58,7 +58,7 @@ const RAW_TOOLS = [
     retryable: true,
     timeoutMs: 10000,
     inputSchema: z.object({
-      platform: z.enum(['all', 'youtube', 'instagram', 'telegram']).optional().default('all'),
+      platform: z.enum(['all', 'youtube', 'instagram', 'facebook', 'telegram']).optional().default('all'),
       limit: optionalLimit
     }).strict(),
     outputSchema: z.object({
@@ -92,7 +92,7 @@ const RAW_TOOLS = [
     retryable: true,
     timeoutMs: 10000,
     inputSchema: z.object({
-      platform: z.enum(['all', 'youtube', 'instagram', 'telegram']).optional().default('all'),
+      platform: z.enum(['all', 'youtube', 'instagram', 'facebook', 'telegram']).optional().default('all'),
       status: z.enum(['all', 'draft', 'pending', 'publishing', 'published', 'failed']).optional().default('all'),
       limit: optionalLimit
     }).strict(),
@@ -242,7 +242,7 @@ const RAW_TOOLS = [
     id: 'social.posts.publish',
     name: 'Publish Approved Social Post',
     category: 'social',
-    description: 'Publishes an approved workspace post immediately to YouTube, Instagram, or Telegram.',
+    description: 'Publishes an approved workspace post immediately to YouTube, Instagram, Facebook, or Telegram.',
     riskLevel: 'OUTBOUND_MESSAGE',
     requiredPermissions: ['write:content'],
     supportedModes: ['DRY_RUN', 'MANUAL', 'APPROVAL_REQUIRED', 'AUTONOMOUS'],
@@ -394,13 +394,20 @@ const RAW_TOOLS = [
         });
         replyId = igRes?.replyId || null;
       } else if (channel.platform === 'facebook') {
-        const { postFacebookCommentReply } = require('./commentAgent/platforms/facebookAdapter');
-        const fbRes = await postFacebookCommentReply({
-          accessToken: channel.access_token,
+        const { replyToFacebookComment } = require('./commentAgent/platforms/facebookAdapter');
+        const fbRes = await replyToFacebookComment({
+          channel,
+          postId: comment.post_id || comment.video_or_post_id,
           platformCommentId,
           replyText: input.replyText
         });
         replyId = fbRes?.replyId || null;
+        if (!replyId) {
+          throw Object.assign(new Error('Facebook has not confirmed the reply yet. Check the post before replying again.'), {
+            statusCode: 502,
+            code: 'DELIVERY_UNCONFIRMED'
+          });
+        }
       }
 
       await execute('UPDATE comments SET replied = 1, reply_text = $1 WHERE id = $2 AND workspace_id = $3', [

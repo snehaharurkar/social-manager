@@ -32,6 +32,7 @@ vi.mock('../api', () => ({
     verifyWhatsAppWebhook: vi.fn(),
     deleteWhatsAppAccount: vi.fn(),
     getWhatsAppTemplates: vi.fn().mockResolvedValue([]),
+    getWhatsAppBspProviders: vi.fn().mockResolvedValue([]),
     triggerSync: vi.fn(),
     deleteChannel: vi.fn()
   }

@@ -608,7 +608,7 @@ router.post('/send', async (req, res) => {
   }
 });
 
-router.patch('/messages/:id', async (req, res) => {
+router.patch('/messages/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -723,7 +723,7 @@ router.post('/messages/:id/convert', async (req, res) => {
   }
 });
 
-router.delete('/messages/:id', async (req, res) => {
+router.delete('/messages/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);

@@ -134,6 +134,7 @@ export const InboxView: React.FC<InboxViewProps> = ({
             <option value="all">All Platforms</option>
             <option value="youtube">YouTube</option>
             <option value="instagram">Instagram</option>
+            <option value="facebook">Facebook</option>
             <option value="telegram">Telegram</option>
           </select>
 
@@ -202,7 +203,8 @@ export const InboxView: React.FC<InboxViewProps> = ({
                       <div className="flex items-center gap-2 pt-0.5">
                         <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
                           c.platform === 'youtube' ? 'bg-rose-100 text-rose-700' :
-                          c.platform === 'instagram' ? 'bg-pink-100 text-pink-700' : 'bg-sky-100 text-sky-700'
+                          c.platform === 'instagram' ? 'bg-pink-100 text-pink-700' :
+                          c.platform === 'facebook' ? 'bg-blue-100 text-blue-700' : 'bg-sky-100 text-sky-700'
                         }`}>
                           {c.platform}
                         </span>

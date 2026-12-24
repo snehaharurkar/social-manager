@@ -80,6 +80,10 @@ async function syncFacebookChannelComments({ workspaceId, channel, limitPosts = 
   getCurrentWorkspaceId(workspaceId || channel.workspace_id);
   const decrypted = decryptChannelRow(channel);
   const meta = parseJsonField(decrypted.metadata, {});
+  if (meta.provider === 'uplika') {
+    const { listFacebookCommentsViaUplika } = require('../../facebook');
+    return await listFacebookCommentsViaUplika(decrypted, { limitPosts });
+  }
   const pageId = meta.pageId || decrypted.platform_id;
   if (!decrypted.access_token || !pageId) {
     throw new Error('Facebook channel is missing Page access token or Page ID.');
@@ -153,6 +157,15 @@ async function postFacebookCommentReply({ accessToken, platformCommentId, replyT
   };
 }
 
+/** Answers a comment with whichever provider the Page is connected through. `channel` is decrypted. */
+async function replyToFacebookComment({ channel, postId, platformCommentId, replyText }) {
+  if (parseJsonField(channel.metadata, {}).provider === 'uplika') {
+    const { replyToFacebookCommentViaUplika } = require('../../facebook');
+    return await replyToFacebookCommentViaUplika(channel, { postId, platformCommentId, replyText });
+  }
+  return await postFacebookCommentReply({ accessToken: channel.access_token, platformCommentId, replyText });
+}
+
 /**
  * Sends a Private Reply DM to a Facebook Page commenter (`POST /{pageId}/messages`).
  * Requires `pages_messaging` permission.
@@ -193,5 +206,6 @@ module.exports = {
   extractFacebookWebhookComments,
   syncFacebookChannelComments,
   postFacebookCommentReply,
+  replyToFacebookComment,
   sendFacebookPrivateReply
 };

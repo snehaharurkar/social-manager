@@ -24,18 +24,19 @@ function isTransientError(err) {
 function createInstagramStageError(stage, cause, {
   outcomeUnknown = false,
   providerOperationId = null,
-  retryable = isTransientError(cause)
+  retryable = isTransientError(cause),
+  platform = 'Instagram'
 } = {}) {
   const timedOut = isTimeoutError(cause);
   const details = String(cause?.message || cause || 'Unknown provider error');
   const message = outcomeUnknown
-    ? `Instagram ${stage} outcome is unknown${timedOut ? ' after a timeout' : ''}. The provider may have completed the post; verify it before retrying.`
+    ? `${platform} ${stage} outcome is unknown${timedOut ? ' after a timeout' : ''}. The provider may have completed the post; verify it before retrying.`
     : timedOut
-      ? `Instagram ${stage} timed out. Retry after checking the operation status.`
-      : `Instagram ${stage} failed: ${details}`;
+      ? `${platform} ${stage} timed out. Retry after checking the operation status.`
+      : `${platform} ${stage} failed: ${details}`;
   const error = new Error(message);
-  error.name = 'InstagramPublishError';
-  error.code = 'INSTAGRAM_PUBLISH_STAGE_FAILED';
+  error.name = `${platform}PublishError`;
+  error.code = `${platform.toUpperCase()}_PUBLISH_STAGE_FAILED`;
   error.stage = stage;
   error.outcomeUnknown = outcomeUnknown;
   error.retryable = !outcomeUnknown && Boolean(retryable);
@@ -44,11 +45,11 @@ function createInstagramStageError(stage, cause, {
   return error;
 }
 
-async function safeFetchForStage(stage, url, options, timeoutMs) {
+async function safeFetchForStage(stage, url, options, timeoutMs, platform = 'Instagram') {
   try {
     return await safeFetch(url, options, { timeoutMs });
   } catch (err) {
-    throw createInstagramStageError(stage, err, { retryable: isTransientError(err) });
+    throw createInstagramStageError(stage, err, { retryable: isTransientError(err), platform });
   }
 }
 
@@ -100,7 +101,7 @@ async function getUplikaInstagramAccount(apiKey) {
 }
 
 // Upload a local file to Uplika Media Storage
-async function uploadMediaToUplika(apiKey, localFilePath) {
+async function uploadMediaToUplika(apiKey, localFilePath, { platform = 'Instagram' } = {}) {
   if (!fs.existsSync(localFilePath)) {
     throw new Error(`Media file not found at: ${localFilePath}`);
   }
@@ -120,10 +121,10 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
   };
   const contentType = contentTypes[ext];
   if (!contentType) {
-    throw new Error(`Instagram media format "${ext || 'unknown'}" is not supported. Use JPG, PNG, WebP, MP4, or MOV.`);
+    throw new Error(`${platform} media format "${ext || 'unknown'}" is not supported. Use JPG, PNG, WebP, MP4, or MOV.`);
   }
   if (bytes <= 0) {
-    throw new Error('Instagram media file is empty.');
+    throw new Error(`${platform} media file is empty.`);
   }
   const uploadTimeoutMs = Math.max(
     MEDIA_UPLOAD_MIN_TIMEOUT_MS,
@@ -147,19 +148,19 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
       contentType,
       bytes
     })
-  }, UPLIKA_API_TIMEOUT_MS);
+  }, UPLIKA_API_TIMEOUT_MS, platform);
 
   const presignData = await presignRes.json().catch(() => ({}));
   if (!presignRes.ok) {
     throw createInstagramStageError('media presign', new Error(
       presignData.error?.message || `Uplika returned HTTP ${presignRes.status}`
-    ), { retryable: presignRes.status === 429 || presignRes.status >= 500 });
+    ), { platform, retryable: presignRes.status === 429 || presignRes.status >= 500 });
   }
 
   const mediaId = presignData.id;
   const uploadUrl = presignData.uploadUrl;
   if (!mediaId || !uploadUrl) {
-    throw createInstagramStageError('media presign', new Error('Uplika did not return a media ID and upload URL.'));
+    throw createInstagramStageError('media presign', new Error('Uplika did not return a media ID and upload URL.'), { platform });
   }
 
   console.log(`[Uplika Upload] Uploading bytes to S3/B2 storage...`);
@@ -173,10 +174,11 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
       'Content-Length': bytes.toString()
     },
     body: fileBuffer
-  }, uploadTimeoutMs);
+  }, uploadTimeoutMs, platform);
 
   if (!uploadRes.ok) {
     throw createInstagramStageError('media upload', new Error(`Storage returned HTTP ${uploadRes.status}`), {
+      platform,
       retryable: uploadRes.status === 429 || uploadRes.status >= 500
     });
   }
@@ -189,13 +191,13 @@ async function uploadMediaToUplika(apiKey, localFilePath) {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json'
     }
-  }, UPLIKA_API_TIMEOUT_MS);
+  }, UPLIKA_API_TIMEOUT_MS, platform);
 
   const completeData = await completeRes.json().catch(() => ({}));
   if (!completeRes.ok) {
     throw createInstagramStageError('media completion', new Error(
       completeData.error?.message || `Uplika returned HTTP ${completeRes.status}`
-    ), { retryable: completeRes.status === 429 || completeRes.status >= 500 });
+    ), { platform, retryable: completeRes.status === 429 || completeRes.status >= 500 });
   }
 
   console.log(`[Uplika Upload] Media ready: ${mediaId}`);
@@ -341,5 +343,9 @@ module.exports = {
   uploadMediaToUplika,
   publishPostViaUplika,
   replyCommentViaUplika,
-  createInstagramStageError
+  createInstagramStageError,
+  safeFetchForStage,
+  UPLIKA_API_BASE,
+  UPLIKA_API_TIMEOUT_MS,
+  UPLIKA_PUBLISH_TIMEOUT_MS
 };

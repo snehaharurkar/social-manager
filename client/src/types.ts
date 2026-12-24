@@ -1,6 +1,6 @@
 export interface Channel {
   id: string;
-  platform: 'youtube' | 'instagram' | 'telegram';
+  platform: 'youtube' | 'instagram' | 'facebook' | 'telegram';
   platform_id: string;
   display_name: string;
   custom_label?: string | null;
@@ -130,7 +130,7 @@ export interface TelegramMessageDraft {
 export interface Rule {
   id: number;
   name: string;
-  platform: 'all' | 'youtube' | 'instagram' | 'telegram';
+  platform: 'all' | 'youtube' | 'instagram' | 'facebook' | 'telegram';
   trigger_type: 'contains' | 'exact' | 'starts_with' | 'regex';
   keywords: string;
   reply_template: string;
@@ -144,7 +144,7 @@ export interface Rule {
 
 export interface ScheduledPost {
   id: number;
-  platform: 'youtube' | 'instagram' | 'telegram';
+  platform: 'youtube' | 'instagram' | 'facebook' | 'telegram';
   channel_id: string | number;
   channel_name?: string;
   channel_avatar?: string;
@@ -172,7 +172,7 @@ export interface ScheduledPost {
 
 export interface CommentItem {
   id: string;
-  platform: 'youtube' | 'instagram' | 'telegram';
+  platform: 'youtube' | 'instagram' | 'facebook' | 'telegram';
   channel_id: string;
   video_or_post_id: string;
   post_title?: string;
@@ -207,7 +207,16 @@ export interface WhatsAppAccount {
   account_name: string;
   business_name: string;
   phone_number: string;
-  connection_type: 'cloud_api';
+  connection_type: 'cloud_api' | `bsp_${string}`;
+  /** Present only when the number is connected through a partner service. */
+  bsp?: {
+    provider: string;
+    label: string;
+    config: Record<string, string>;
+    savedSecrets: string[];
+    hasWebhookSecret: boolean;
+    webhookHint: string;
+  };
   meta_app_id?: string;
   embedded_signup_config_id?: string;
   phone_number_id: string;
@@ -237,6 +246,22 @@ export interface WhatsAppAccount {
   ecommerceConfig: Record<string, any>;
   created_at: string;
   updated_at: string;
+}
+
+export interface WhatsAppBspProvider {
+  id: string;
+  label: string;
+  docsUrl: string;
+  webhookHint: string;
+  supportsWebhookSecret: boolean;
+  fields: { key: string; label: string; secret: boolean; required?: boolean; help?: string; placeholder?: string }[];
+}
+
+export interface WhatsAppBspWebhook {
+  path: string;
+  url: string | null;
+  publicAddressReady: boolean;
+  hint: string;
 }
 
 export interface WhatsAppContact {
@@ -724,7 +749,7 @@ export interface AutomationTemplate {
   id: string;
   name: string;
   description: string;
-  platform: 'all' | 'youtube' | 'instagram' | 'telegram';
+  platform: 'all' | 'youtube' | 'instagram' | 'facebook' | 'telegram';
   trigger_type: 'contains' | 'exact' | 'starts_with' | 'regex';
   keywords: string;
   reply_template: string;
@@ -1440,7 +1465,7 @@ export interface CommandCentreAnalytics {
   success: boolean;
   range: '7d' | '30d' | '90d';
   granularity: 'daily' | 'weekly' | 'monthly';
-  platform: 'all' | 'youtube' | 'instagram' | 'telegram';
+  platform: 'all' | 'youtube' | 'instagram' | 'facebook' | 'telegram';
   kpis: {
     connectedAccounts: {
       total: number;
@@ -1485,6 +1510,7 @@ export interface CommandCentreAnalytics {
     pending: number;
     youtube: number;
     instagram: number;
+    facebook: number;
     telegram: number;
   }>;
   platformDistribution: Array<{

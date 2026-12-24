@@ -15,6 +15,7 @@ import {
   Send,
   Video,
   Camera,
+  ThumbsUp,
   Share2,
   Zap,
   Sparkles,
@@ -65,7 +66,7 @@ interface OverviewViewProps {
 
 type DateRangeOption = '7d' | '30d' | '90d';
 type GranularityOption = 'daily' | 'weekly' | 'monthly';
-type PlatformOption = 'all' | 'youtube' | 'instagram' | 'telegram';
+type PlatformOption = 'all' | 'youtube' | 'instagram' | 'facebook' | 'telegram';
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   stats,
@@ -212,6 +213,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   // Top KPI computations (prefer backend command-centre response, gracefully fall back to loaded state)
   const ytChannelsCount = centreData?.kpis.connectedAccounts.byPlatform?.youtube ?? channels.filter(c => c.platform === 'youtube').length;
   const igChannelsCount = centreData?.kpis.connectedAccounts.byPlatform?.instagram ?? channels.filter(c => c.platform === 'instagram').length;
+  const fbChannelsCount = centreData?.kpis.connectedAccounts.byPlatform?.facebook ?? channels.filter(c => c.platform === 'facebook').length;
   const tgChannelsCount = centreData?.kpis.connectedAccounts.byPlatform?.telegram ?? channels.filter(c => c.platform === 'telegram').length;
   const connectedTotal = centreData?.kpis.connectedAccounts.total ?? channels.length;
   const needsReauthCount = centreData?.kpis.connectedAccounts.needsReauth ?? channels.filter(c => c.status === 'needs_reauth').length;
@@ -253,6 +255,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       pending: 0,
       youtube: 0,
       instagram: 0,
+      facebook: 0,
       telegram: 0
     }));
   }, [centreData, timeseries]);
@@ -263,6 +266,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         { key: 'total', label: 'All Posts', color: '#4f46e5', fillColor: '#6366f1' },
         { key: 'youtube', label: 'YouTube', color: '#e11d48' },
         { key: 'instagram', label: 'Instagram', color: '#c026d3' },
+        { key: 'facebook', label: 'Facebook', color: '#1e40af' },
         { key: 'telegram', label: 'Telegram', color: '#0284c7' }
       ];
     }
@@ -278,6 +282,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     const colorMap: Record<string, string> = {
       youtube: '#e11d48',
       instagram: '#c026d3',
+      facebook: '#1e40af',
       telegram: '#0284c7'
     };
     if (centreData?.platformDistribution?.length) {
@@ -290,10 +295,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     }
     const yt = posts.filter(p => !p.is_draft && p.platform === 'youtube').length;
     const ig = posts.filter(p => !p.is_draft && p.platform === 'instagram').length;
+    const fb = posts.filter(p => !p.is_draft && p.platform === 'facebook').length;
     const tg = posts.filter(p => !p.is_draft && p.platform === 'telegram').length;
     return [
       { id: 'youtube', label: 'YouTube', value: yt, color: colorMap.youtube },
       { id: 'instagram', label: 'Instagram', value: ig, color: colorMap.instagram },
+      { id: 'facebook', label: 'Facebook', value: fb, color: colorMap.facebook },
       { id: 'telegram', label: 'Telegram', value: tg, color: colorMap.telegram }
     ];
   }, [centreData, posts]);
@@ -401,9 +408,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   // Platform comparison fallback
   const platformComparisonRows = useMemo(() => {
     if (centreData?.platformComparison?.length) return centreData.platformComparison;
-    const base = ['youtube', 'instagram', 'telegram'] as const;
+    const base = ['youtube', 'instagram', 'facebook', 'telegram'] as const;
     return base.map(pk => {
-      const label = pk === 'youtube' ? 'YouTube' : pk === 'instagram' ? 'Instagram' : 'Telegram';
+      const label = pk === 'youtube' ? 'YouTube' : pk === 'instagram' ? 'Instagram' : pk === 'facebook' ? 'Facebook' : 'Telegram';
       const chs = channels.filter(c => c.platform === pk);
       const platPosts = posts.filter(p => !p.is_draft && p.platform === pk);
       const unifiedRow = unifiedAnalytics?.comparisonTable?.find(r => r.platform.toLowerCase() === pk);
@@ -521,6 +528,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <Camera className="w-3 h-3" /> Instagram
           </span>
         );
+      case 'facebook':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 ring-1 ring-inset ring-blue-200/70 text-[10px] font-semibold">
+            <ThumbsUp className="w-3 h-3" /> Facebook
+          </span>
+        );
       case 'telegram':
         return (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200/70 text-[10px] font-semibold">
@@ -549,6 +562,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         return (
           <div className="w-8 h-8 rounded-lg bg-fuchsia-50 text-fuchsia-600 ring-1 ring-inset ring-fuchsia-200/70 flex items-center justify-center shrink-0">
             <Camera className="w-4 h-4" />
+          </div>
+        );
+      case 'facebook':
+        return (
+          <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-200/70 flex items-center justify-center shrink-0">
+            <ThumbsUp className="w-4 h-4" />
           </div>
         );
       case 'telegram':
@@ -658,6 +677,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 { id: 'all', label: 'All Platforms' },
                 { id: 'youtube', label: 'YouTube' },
                 { id: 'instagram', label: 'Instagram' },
+                { id: 'facebook', label: 'Facebook' },
                 { id: 'telegram', label: 'Telegram' }
               ] as const
             ).map(p => (
@@ -711,7 +731,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             ) : null}
           </div>
           <p className="text-[11px] text-slate-500 mt-1.5 truncate">
-            {ytChannelsCount} YT · {igChannelsCount} IG · {tgChannelsCount} TG
+            {ytChannelsCount} YT · {igChannelsCount} IG · {fbChannelsCount} FB · {tgChannelsCount} TG
           </p>
         </button>
 

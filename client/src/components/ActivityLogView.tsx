@@ -79,6 +79,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
             <option value="all">All Platforms</option>
             <option value="youtube">YouTube</option>
             <option value="instagram">Instagram</option>
+            <option value="facebook">Facebook</option>
             <option value="whatsapp">WhatsApp</option>
             <option value="telegram">Telegram</option>
             <option value="calling">Calling</option>
@@ -129,6 +130,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                         <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                           log.platform === 'youtube' ? 'bg-rose-100 text-rose-800' :
                           log.platform === 'instagram' ? 'bg-pink-100 text-pink-800' :
+                          log.platform === 'facebook' ? 'bg-blue-100 text-blue-800' :
                           log.platform === 'whatsapp' ? 'bg-emerald-100 text-emerald-800' :
                           log.platform === 'telegram' ? 'bg-sky-100 text-sky-800' : 'bg-slate-100 text-slate-800'
                         }`}>

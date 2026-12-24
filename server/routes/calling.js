@@ -240,7 +240,7 @@ router.post('/leads/:id/retry', async (req, res) => {
 });
 
 // Suppress a lead (Mark as Do Not Contact)
-router.post('/leads/:id/dnc', async (req, res) => {
+router.post('/leads/:id/dnc', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const leadId = Number(req.params.id);
@@ -386,7 +386,7 @@ router.post('/leads', async (req, res) => {
 });
 
 // Update lead
-router.put('/leads/:id', async (req, res) => {
+router.put('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { name, phone_number, email, company, interest, notes, call_status, follow_up_date, follow_up_notes } = req.body;
@@ -428,7 +428,7 @@ router.put('/leads/:id', async (req, res) => {
 });
 
 // Delete lead
-router.delete('/leads/:id', async (req, res) => {
+router.delete('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const resDel = await execute('DELETE FROM calling_leads WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
@@ -624,7 +624,7 @@ router.post('/campaigns/:id/stop', async (req, res) => {
   }
 });
 
-router.delete('/campaigns/:id', async (req, res) => {
+router.delete('/campaigns/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const campaignId = Number(req.params.id);
@@ -760,7 +760,7 @@ router.get('/follow-ups', async (req, res) => {
   }
 });
 
-router.post('/leads/:id/follow-up', async (req, res) => {
+router.post('/leads/:id/follow-up', requireNumericParams('id'), async (req, res) => {
   try {
     const { follow_up_date, notes } = req.body;
     await execute(
@@ -779,7 +779,7 @@ router.post('/leads/:id/follow-up', async (req, res) => {
   }
 });
 
-router.post('/follow-ups/:leadId/complete', async (req, res) => {
+router.post('/follow-ups/:leadId/complete', requireNumericParams('leadId'), async (req, res) => {
   try {
     await execute(
       `UPDATE calling_leads
@@ -794,7 +794,7 @@ router.post('/follow-ups/:leadId/complete', async (req, res) => {
   }
 });
 
-router.post('/follow-ups/:leadId/cancel', async (req, res) => {
+router.post('/follow-ups/:leadId/cancel', requireNumericParams('leadId'), async (req, res) => {
   try {
     await execute(
       `UPDATE calling_leads
@@ -833,7 +833,7 @@ router.post('/dnc', async (req, res) => {
   }
 });
 
-router.delete('/dnc/:id', async (req, res) => {
+router.delete('/dnc/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const row = await queryOne('SELECT phone_number FROM do_not_contact WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);

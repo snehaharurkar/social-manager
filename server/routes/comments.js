@@ -3,6 +3,7 @@ const router = express.Router();
 const { query, queryOne, execute, logActivity, decryptChannelRow } = require('../db');
 const { replyToYouTubeComment } = require('../services/youtube');
 const { replyToInstagramComment } = require('../services/instagram');
+const { replyToFacebookComment } = require('../services/commentAgent/platforms/facebookAdapter');
 
 router.get('/', async (req, res) => {
   try {
@@ -57,6 +58,18 @@ router.post('/:id/reply', async (req, res) => {
       await replyToYouTubeComment(channel.access_token, comment.id, text.trim());
     } else if (channel.platform === 'instagram') {
       await replyToInstagramComment(channel.access_token, comment.id, text.trim());
+    } else if (channel.platform === 'facebook') {
+      const reply = await replyToFacebookComment({
+        channel,
+        postId: comment.video_or_post_id,
+        platformCommentId: comment.id,
+        replyText: text.trim()
+      });
+      if (!reply.replied) {
+        return res.status(502).json({ success: false, error: 'Facebook has not confirmed the reply yet. Check the post before replying again.' });
+      }
+    } else {
+      return res.status(400).json({ success: false, error: `Replying to comments is not supported on ${channel.platform}.` });
     }
 
     await execute(

@@ -17,6 +17,7 @@ import {
   Save,
   Send,
   Sparkles,
+  ThumbsUp,
   Trash2,
   Upload,
   Video,
@@ -304,6 +305,32 @@ function validateChannelDraft(ch: Channel, draft: PlatformDraftState): { valid: 
     if (tagCount > 30) {
       errors.push(`Instagram allows max 30 hashtags (${tagCount}/30).`);
     }
+  } else if (ch.platform === 'facebook') {
+    const videoCount = mediaItems.filter(m => m.media_type === 'video').length;
+    const photoCount = mediaItems.length - videoCount;
+    if (!fullText.trim() && mediaItems.length === 0) {
+      errors.push('Facebook needs text, a link, photos or a video (a title alone is not posted).');
+    }
+    if (fullText.length > 63206) {
+      errors.push(`Facebook text exceeds 63,206 characters (${fullText.length}/63206).`);
+    }
+    if (videoCount > 0 && photoCount > 0) {
+      errors.push('Facebook cannot mix photos and a video in one post. Customize this tab to keep one kind.');
+    }
+    if (videoCount > 1) {
+      errors.push(`Facebook supports only 1 video per post (${videoCount} attached).`);
+    }
+    if (photoCount > 10) {
+      errors.push(`Facebook supports at most 10 photos per post (${photoCount}/10).`);
+    }
+    for (const item of mediaItems) {
+      const ext = /\.([a-z0-9]+)$/i.exec(item.name || item.url.split(/[?#]/)[0])?.[1]?.toLowerCase();
+      const allowed = item.media_type === 'video' ? ['mp4', 'mov'] : ['jpg', 'jpeg', 'png', 'webp'];
+      if (ext && !allowed.includes(ext)) {
+        errors.push(`Facebook accepts only ${allowed.join(', ').toUpperCase()} for a ${item.media_type === 'video' ? 'video' : 'photo'} (.${ext} attached).`);
+        break;
+      }
+    }
   } else if (ch.platform === 'telegram') {
     const hasMedia = mediaItems.length > 0 || Boolean(draft.media_url.trim());
     const limit = hasMedia ? 1024 : 4096;
@@ -324,6 +351,7 @@ function validateChannelDraft(ch: Channel, draft: PlatformDraftState): { valid: 
 function getPlatformIcon(platform: string, className = 'w-4 h-4') {
   if (platform === 'youtube') return <Video className={`${className} text-red-600`} />;
   if (platform === 'instagram') return <Camera className={`${className} text-pink-600`} />;
+  if (platform === 'facebook') return <ThumbsUp className={`${className} text-blue-600`} />;
   return <Send className={`${className} text-sky-600`} />;
 }
 
@@ -938,16 +966,16 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
 
               {channels.length === 0 ? (
                 <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800">
-                  No connected accounts or destinations found. Connect YouTube, Instagram, or Telegram in Connected Accounts first.
+                  No connected accounts or destinations found. Connect YouTube, Instagram, Facebook, or Telegram in Connected Accounts first.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  {(['instagram', 'youtube', 'telegram'] as const).map(plat => {
+                  {(['instagram', 'facebook', 'youtube', 'telegram'] as const).map(plat => {
                     const group = channels.filter(c => c.platform === plat);
                     if (group.length === 0) return null;
                     const groupSelectedCount = group.filter(c => selectedIds.includes(String(c.id))).length;
                     const allGroupSelected = groupSelectedCount === group.length;
-                    const platLabel = plat === 'youtube' ? 'YouTube Channels' : plat === 'instagram' ? 'Instagram Accounts' : 'Telegram Destinations';
+                    const platLabel = plat === 'youtube' ? 'YouTube Channels' : plat === 'instagram' ? 'Instagram Accounts' : plat === 'facebook' ? 'Facebook Pages' : 'Telegram Destinations';
 
                     return (
                       <div key={plat} className="p-3 bg-slate-50/90 border border-slate-200 rounded-xl space-y-2">
@@ -1166,12 +1194,12 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                     </div>
                   )}
 
-                  {/* Title (Shared, YouTube, Telegram) */}
-                  {(activePlatform === 'shared' || activePlatform === 'youtube' || activePlatform === 'telegram') && (
+                  {/* Title (every platform but Instagram; on Facebook it is only the video title) */}
+                  {(activePlatform === 'shared' || activePlatform === 'youtube' || activePlatform === 'telegram' || activePlatform === 'facebook') && (
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <label className="text-xs font-semibold text-slate-700">
-                          {activePlatform === 'youtube' ? 'Video Title *' : 'Headline / Title (optional)'}
+                          {activePlatform === 'youtube' ? 'Video Title *' : activePlatform === 'facebook' ? 'Video Title (used only when a video is attached)' : 'Headline / Title (optional)'}
                         </label>
                         {activePlatform === 'youtube' && (
                           <span className={`text-[11px] font-mono ${currentDraft.title.length > 100 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}>
@@ -1186,7 +1214,9 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                         placeholder={
                           activePlatform === 'youtube'
                             ? 'Enter a catchy YouTube video title...'
-                            : 'Optional headline shown bold on Telegram & YouTube'
+                            : activePlatform === 'facebook'
+                              ? 'Optional title for a Facebook video'
+                              : 'Optional headline shown bold on Telegram & YouTube'
                         }
                         className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none"
                       />
@@ -1203,7 +1233,9 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                             ? 'Instagram Caption'
                             : activePlatform === 'telegram'
                               ? 'Telegram Message / Media Caption'
-                              : 'Post Caption / Body'}
+                              : activePlatform === 'facebook'
+                                ? 'Facebook Post Text'
+                                : 'Post Caption / Body'}
                       </label>
                       <span className="text-[11px] font-mono text-slate-400">
                         {previewFullText.length}
@@ -1213,7 +1245,9 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                             ? ' / 2200'
                             : activePlatform === 'telegram'
                               ? ` / ${currentDraft.media_url ? '1024' : '4096'}`
-                              : ' chars'}
+                              : activePlatform === 'facebook'
+                                ? ' / 63206'
+                                : ' chars'}
                       </span>
                     </div>
                     <textarea
@@ -1277,7 +1311,7 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                         Media Attachment
                         {activePlatform === 'youtube' && <span className="text-[10px] text-rose-600 font-bold">(Video Required)</span>}
                         {activePlatform === 'instagram' && <span className="text-[10px] text-rose-600 font-bold">(Image/Video Required)</span>}
-                        {activePlatform === 'telegram' && <span className="text-[10px] text-slate-400">(Optional)</span>}
+                        {(activePlatform === 'telegram' || activePlatform === 'facebook') && <span className="text-[10px] text-slate-400">(Optional)</span>}
                         {!editingPost && activeTab !== 'shared' && currentCustomFlags.media && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
                             Custom for {activePlatform}
@@ -1332,7 +1366,9 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                           ? 'YouTube accepts 1 video file per post (.mp4, .mov, .webm)'
                           : activePlatform === 'instagram'
                             ? 'Select 1 file or 2–10 images/videos for an Instagram Carousel'
-                            : 'Select 1 video for YouTube, or multiple images/videos for Instagram Carousels & Telegram albums'
+                            : activePlatform === 'facebook'
+                              ? 'Up to 10 photos (.jpg, .png, .webp), or 1 video (.mp4, .mov) of 3 to 90 seconds'
+                              : 'Select 1 video for YouTube, or multiple images/videos for Instagram Carousels, Facebook & Telegram albums'
                       }
                       platformWarnings={[
                         ...(activePlatform === 'shared' && selectedChannels.some(c => c.platform === 'youtube') && (currentDraft.media_items?.length || 0) > 1
@@ -1672,6 +1708,35 @@ export const MultiPlatformComposerModal: React.FC<MultiPlatformComposerModalProp
                           <span className="font-bold mr-1.5">{activeChannel?.username || 'account'}</span>
                           {previewFullText || 'Write an Instagram caption...'}
                         </div>
+                      </div>
+                    ) : activePlatform === 'facebook' ? (
+                      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+                        <div className="px-3 py-2 flex items-center gap-2">
+                          <div className="w-7 h-7 rounded-full bg-blue-600 text-white flex items-center justify-center">
+                            <ThumbsUp className="w-3.5 h-3.5" />
+                          </div>
+                          <span className="text-xs font-bold text-slate-900">{activeChannel?.display_name || 'Your Page'}</span>
+                        </div>
+                        <p className="px-3 pb-3 text-xs text-slate-800 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                          {previewFullText || 'Your Facebook post will appear here...'}
+                        </p>
+                        {currentDraft.media_url && currentDraft.media_type === 'video' ? (
+                          <video src={resolvedPreviewSrc} controls className="w-full max-h-64 object-contain bg-black" />
+                        ) : currentDraft.media_url ? (
+                          <div className="relative bg-slate-100">
+                            <img
+                              src={resolvedPreviewSrc}
+                              alt="Facebook preview"
+                              className="w-full max-h-64 object-cover"
+                              onError={() => setMediaLoadErrorUrl(resolvedPreviewSrc)}
+                            />
+                            {(currentDraft.media_items?.length || 0) > 1 && (
+                              <span className="absolute bottom-2 right-2 rounded-md bg-slate-900/70 px-2 py-0.5 text-[11px] font-semibold text-white">
+                                +{(currentDraft.media_items?.length || 1) - 1} more
+                              </span>
+                            )}
+                          </div>
+                        ) : null}
                       </div>
                     ) : (
                       <div className="bg-gradient-to-br from-sky-50 to-slate-100 border border-sky-200 rounded-xl p-3 space-y-2">

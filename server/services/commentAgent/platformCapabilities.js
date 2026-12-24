@@ -94,6 +94,22 @@ function getPlatformCommentCapabilities(channelRow) {
   }
 
   if (platform === 'facebook') {
+    if (provider === 'uplika') {
+      const missing = Array.isArray(meta.replyMissing) ? meta.replyMissing : [];
+      const allowed = missing.length === 0;
+      const reason = allowed ? null : `Uplika is missing comment permission for this Page (${missing.join(', ')}). Reconnect the Page in Uplika.`;
+      return {
+        platform,
+        provider: 'uplika',
+        monitoring: allowed,
+        publicReply: allowed,
+        privateDm: false,
+        monitoringReason: reason,
+        publicReplyReason: reason,
+        privateDmReason: 'Private DMs from comments are not available for Pages connected through Uplika; public replies are used.'
+      };
+    }
+
     const hasCommentsScope =
       scopes.size === 0 ||
       scopes.has('pages_read_engagement') ||

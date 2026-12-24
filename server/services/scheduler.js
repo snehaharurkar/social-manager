@@ -12,8 +12,10 @@ const {
 } = require('../db');
 const { resolvePublishingTarget } = require('./targetResolver');
 const { getChannelComments, replyToYouTubeComment, refreshYouTubeAccessToken, uploadYouTubeVideo } = require('./youtube');
-const { replyToInstagramComment, publishInstagramPost } = require('./instagram');
+const { replyToInstagramComment, publishInstagramPost, publishInstagramReelFromFile } = require('./instagram');
 const { publishPostViaUplika } = require('./uplika');
+const facebook = require('./facebook');
+const { normalizePostMediaItems } = require('./postMedia');
 const { publishToTelegram } = require('./telegram');
 const { polishReplyWithAi } = require('./ai');
 const { resolveWorkspaceMediaFile } = require('./pathSecurity');
@@ -256,7 +258,7 @@ async function publishScheduledPostById(postId, workspaceId = null, jobMeta = nu
 
   try {
     let publishedUrl = null;
-    let instagramResult = null;
+    let providerResult = null;
     const composedCaption = [
       post.content || '',
       post.link_url && !(post.content || '').includes(post.link_url) ? post.link_url : '',
@@ -276,13 +278,16 @@ async function publishScheduledPostById(postId, workspaceId = null, jobMeta = nu
           connectionId: meta.connectionId,
           workspaceId: wsId
         });
-        instagramResult = result;
+        providerResult = result;
         publishedUrl = result.postUrl;
       } else {
         if (!post.media_url) {
           throw new Error('Instagram posts require an image URL (media_url)');
         }
-        instagramResult = await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
+        const videoFile = post.media_type === 'video' ? await resolveVideoFilePath(post.media_url, wsId) : null;
+        providerResult = videoFile
+          ? await publishInstagramReelFromFile(channel.access_token, channel.platform_id, videoFile, composedCaption)
+          : await publishInstagramPost(channel.access_token, channel.platform_id, post.media_url, composedCaption);
       }
     } else if (channel.platform === 'youtube') {
       if (!post.media_url) {
@@ -330,9 +335,21 @@ async function publishScheduledPostById(postId, workspaceId = null, jobMeta = nu
         wsId
       );
       publishedUrl = result.postUrl;
+    } else if (channel.platform === 'facebook') {
+      providerResult = await facebook.publishFacebookPost(channel, {
+        content: post.content,
+        hashtags: post.hashtags,
+        linkUrl: post.link_url,
+        title: post.title,
+        mediaItems: normalizePostMediaItems(parseJsonField(post.media_items_json, []), post.media_url, post.media_type),
+        workspaceId: wsId
+      });
+      publishedUrl = providerResult.postUrl;
+    } else {
+      throw Object.assign(new Error(`Publishing to "${channel.platform}" is not supported.`), { retryable: false });
     }
 
-    const instagramMetadata = buildInstagramPublishMetadata(channel, instagramResult);
+    const publishMetadata = buildInstagramPublishMetadata(channel, providerResult);
     let statusUpdate;
     try {
       statusUpdate = await execute(
@@ -344,7 +361,7 @@ async function publishScheduledPostById(postId, workspaceId = null, jobMeta = nu
              END,
              updated_at = NOW()
          WHERE id = $2 AND workspace_id = $3 AND platform = $5`,
-        [publishedUrl, post.id, wsId, instagramMetadata ? JSON.stringify(instagramMetadata) : null, channel.platform]
+        [publishedUrl, post.id, wsId, publishMetadata ? JSON.stringify(publishMetadata) : null, channel.platform]
       );
     } catch (err) {
       err.outcomeUnknown = true;

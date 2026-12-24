@@ -9,6 +9,7 @@ const {
 const { PROTECTED_SYSTEM_SETTINGS, isMaskedPlaceholder } = require('../services/cryptoVault');
 const { verifyTelegramBot, verifyTelegramChannel } = require('../services/telegram');
 const { getUplikaInstagramAccount } = require('../services/uplika');
+const { getUplikaFacebookPages } = require('../services/facebook');
 const { refreshYouTubeAccessToken } = require('../services/youtube');
 const { listWhatsAppAccounts, testWhatsAppAccount } = require('../services/whatsappAccounts');
 const providerManager = require('../services/calling/providerManager');
@@ -17,6 +18,7 @@ const {
   resolveGmailRedirectUri,
   resolveYouTubeRedirectUri,
   resolveInstagramRedirectUri,
+  resolveFacebookRedirectUri,
   resolveOutlookRedirectUri,
   testGmailOAuthConfiguration
 } = require('../services/emailProviders');
@@ -266,12 +268,14 @@ router.get('/integration-urls', async (req, res) => {
       baseOrigin,
       youtubeRedirectUri,
       instagramRedirectUri,
+      facebookRedirectUri,
       gmailRedirectUri,
       outlookRedirectUri
     ] = await Promise.all([
       resolveBackendOrigin(req, wsId),
       resolveYouTubeRedirectUri(req, wsId),
       resolveInstagramRedirectUri(req, wsId),
+      resolveFacebookRedirectUri(req, wsId),
       resolveGmailRedirectUri(req, wsId),
       resolveOutlookRedirectUri(req, wsId)
     ]);
@@ -280,6 +284,7 @@ router.get('/integration-urls', async (req, res) => {
       baseOrigin,
       youtubeRedirectUri,
       instagramRedirectUri,
+      facebookRedirectUri,
       gmailRedirectUri,
       outlookRedirectUri,
       instagramWebhookUrl: `${baseOrigin}/api/instagram/webhook`,
@@ -367,6 +372,13 @@ router.post('/test-integration', async (req, res) => {
         if (!apiKey) return res.json({ success: false, message: 'Missing UPLIKA_API_KEY.' });
         const account = await getUplikaInstagramAccount(apiKey);
         return res.json({ success: true, message: `Verified Uplika connection for @${account.handle} (${account.displayName}).` });
+      }
+
+      case 'facebook_uplika': {
+        const apiKey = await getSetting('UPLIKA_API_KEY', wsId);
+        if (!apiKey) return res.json({ success: false, message: 'Missing UPLIKA_API_KEY.' });
+        const pages = await getUplikaFacebookPages(apiKey);
+        return res.json({ success: true, message: `Verified Facebook Page${pages.length > 1 ? 's' : ''} in Uplika: ${pages.map((p) => p.displayName).join(', ')}.` });
       }
 
       case 'telegram': {

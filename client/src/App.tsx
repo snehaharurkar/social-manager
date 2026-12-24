@@ -1,27 +1,40 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
-import { OverviewView } from './components/OverviewView';
-import { ChannelsView } from './components/ChannelsView';
-import { ContentPublishingView } from './components/ContentPublishingView';
-import { CalendarQueueView } from './components/CalendarQueueView';
-import { InboxView } from './components/InboxView';
-import { CommentEngagementView } from './components/CommentEngagementView';
-import { CallingAgentView } from './components/CallingAgentView';
-import { SettingsView } from './components/SettingsView';
-import { CrmView } from './components/CrmView';
-import { AutomationsView } from './components/AutomationsView';
-import { MissionsView } from './components/MissionsView';
-import { TelegramView } from './components/TelegramView';
-import { EmailView, type LegacyOrCurrentEmailTab } from './components/email/EmailView';
-import { WhatsAppView } from './components/WhatsAppView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { ActivityLogView } from './components/ActivityLogView';
-import { NotificationsView } from './components/NotificationsView';
-import { KnowledgeHubView } from './components/KnowledgeHubView';
+import type { LegacyOrCurrentEmailTab } from './components/email/EmailView';
 import { CopilotDrawer } from './components/CopilotDrawer';
+import { AskClaudePanel } from './components/AskClaudePanel';
 import { AuthPages } from './components/auth/AuthPages';
-import { AccountSettingsView, type AccountSectionTab } from './components/auth/AccountSettingsView';
+import type { AccountSectionTab } from './components/auth/AccountSettingsView';
+
+// Performance: each page is loaded on demand instead of shipping every page in one
+// 1.6 MB bundle that the browser has to download and parse before anything shows.
+const OverviewView = lazy(() => import('./components/OverviewView').then((m) => ({ default: m.OverviewView })));
+const ChannelsView = lazy(() => import('./components/ChannelsView').then((m) => ({ default: m.ChannelsView })));
+const ContentPublishingView = lazy(() => import('./components/ContentPublishingView').then((m) => ({ default: m.ContentPublishingView })));
+const CalendarQueueView = lazy(() => import('./components/CalendarQueueView').then((m) => ({ default: m.CalendarQueueView })));
+const InboxView = lazy(() => import('./components/InboxView').then((m) => ({ default: m.InboxView })));
+const CommentEngagementView = lazy(() => import('./components/CommentEngagementView').then((m) => ({ default: m.CommentEngagementView })));
+const CallingAgentView = lazy(() => import('./components/CallingAgentView').then((m) => ({ default: m.CallingAgentView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const CrmView = lazy(() => import('./components/CrmView').then((m) => ({ default: m.CrmView })));
+const AutomationsView = lazy(() => import('./components/AutomationsView').then((m) => ({ default: m.AutomationsView })));
+const MissionsView = lazy(() => import('./components/MissionsView').then((m) => ({ default: m.MissionsView })));
+const TelegramView = lazy(() => import('./components/TelegramView').then((m) => ({ default: m.TelegramView })));
+const EmailView = lazy(() => import('./components/email/EmailView').then((m) => ({ default: m.EmailView })));
+const WhatsAppView = lazy(() => import('./components/WhatsAppView').then((m) => ({ default: m.WhatsAppView })));
+const AnalyticsView = lazy(() => import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
+const ActivityLogView = lazy(() => import('./components/ActivityLogView').then((m) => ({ default: m.ActivityLogView })));
+const NotificationsView = lazy(() => import('./components/NotificationsView').then((m) => ({ default: m.NotificationsView })));
+const DailyJobsView = lazy(() => import('./components/DailyJobsView').then((m) => ({ default: m.DailyJobsView })));
+const KnowledgeHubView = lazy(() => import('./components/KnowledgeHubView').then((m) => ({ default: m.KnowledgeHubView })));
+const AccountSettingsView = lazy(() => import('./components/auth/AccountSettingsView').then((m) => ({ default: m.AccountSettingsView })));
+
+// Keep the previous state object when a background refresh returns identical data,
+// so React does not re-render the whole app every poll when nothing changed.
+const sameJson = (a: unknown, b: unknown) => {
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+};
 import { api, checkBackendHealth } from './api';
 import type { BackendHealthState } from './api';
 import type { DashboardStats, ActivityLog, Channel, Rule, ScheduledPost, CommentItem } from './types';
@@ -34,6 +47,7 @@ export const App: React.FC = () => {
   const [backendHealth, setBackendHealth] = useState<BackendHealthState | 'checking'>('checking');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [askClaudeOpen, setAskClaudeOpen] = useState(false);
 
   // Global State
   const [stats, setStats] = useState<DashboardStats>({
@@ -81,14 +95,15 @@ export const App: React.FC = () => {
       ]);
 
       if (statsData) {
-        setStats(statsData.stats);
-        setLogs(statsData.recentLogs);
+        setStats((prev) => (sameJson(prev, statsData.stats) ? prev : statsData.stats));
+        setLogs((prev) => (sameJson(prev, statsData.recentLogs) ? prev : statsData.recentLogs));
       }
-      setChannels(channelsData);
-      setPublishingTargets(targetsData.length > 0 ? targetsData : channelsData);
-      setRules(rulesData);
-      setPosts(postsData);
-      setComments(commentsData);
+      const nextTargets = targetsData.length > 0 ? targetsData : channelsData;
+      setChannels((prev) => (sameJson(prev, channelsData) ? prev : channelsData));
+      setPublishingTargets((prev) => (sameJson(prev, nextTargets) ? prev : nextTargets));
+      setRules((prev) => (sameJson(prev, rulesData) ? prev : rulesData));
+      setPosts((prev) => (sameJson(prev, postsData) ? prev : postsData));
+      setComments((prev) => (sameJson(prev, commentsData) ? prev : commentsData));
       if (notifsData) {
         setUnreadNotificationsCount(notifsData.unreadCount || 0);
       }
@@ -195,17 +210,26 @@ export const App: React.FC = () => {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    // Auto-refresh stats every 30 seconds when authenticated
+    // Auto-refresh stats every 30 seconds when authenticated.
+    // Skipped while the browser tab is hidden; refreshed once when it becomes visible again.
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void checkBackendConnection();
       if (sessionReady) {
         refreshAllData();
       }
     }, 30000);
+    const onVisibilityChange = () => {
+      if (document.hidden || !sessionReady) return;
+      void checkBackendConnection();
+      refreshAllData();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       active = false;
       window.removeEventListener('sm:auth-required', onAuthRequired);
       window.removeEventListener('sm:navigate-tab', onNavigateTab as EventListener);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       clearInterval(interval);
     };
   }, []);
@@ -254,6 +278,8 @@ export const App: React.FC = () => {
         return { title: 'Social Media Automation', subtitle: 'AI comment automation, link rules, publishing alerts, and rule workflows' };
       case 'analytics':
         return { title: 'Analytics', subtitle: 'Platform performance, combined metrics, post delivery, and engagement analytics' };
+      case 'daily-jobs':
+        return { title: 'Daily Jobs', subtitle: 'New openings arrive in a folder every few hours and the app posts them for you' };
       case 'knowledge':
         return { title: 'Knowledge Hub', subtitle: 'Manage the verified documents and knowledge your AI agents use across platforms' };
       case 'telegram':
@@ -269,7 +295,7 @@ export const App: React.FC = () => {
       case 'missions':
         return { title: 'Mission Control', subtitle: 'Objective planning, tool-gated DAG execution, approvals, and verified reports' };
       case 'channels':
-        return { title: 'Connected Accounts', subtitle: 'YouTube, Instagram, Telegram, Gmail, and WhatsApp integrations' };
+        return { title: 'Connected Accounts', subtitle: 'YouTube, Instagram, Facebook, Telegram, Gmail, and WhatsApp integrations' };
       case 'notifications':
         return { title: 'Notifications', subtitle: 'Real-time delivery status, call outcomes, and automated alert logs' };
       case 'activity':
@@ -363,6 +389,7 @@ export const App: React.FC = () => {
             setShowCreatePostModal(true);
           }}
           onOpenCopilot={() => setCopilotOpen(true)}
+          onOpenAskClaude={() => setAskClaudeOpen(true)}
           onRefresh={refreshAllData}
           onToggleMobileMenu={() => setMobileMenuOpen(prev => !prev)}
           onNavigate={navigateToTab}
@@ -407,7 +434,13 @@ export const App: React.FC = () => {
               Loading workspace...
             </div>
           ) : (
-            <>
+            <Suspense
+              fallback={
+                <div className="h-full flex items-center justify-center text-slate-400 text-xs">
+                  Loading...
+                </div>
+              }
+            >
               {currentTab === 'overview' && (
                 <OverviewView
                   stats={stats}
@@ -474,6 +507,10 @@ export const App: React.FC = () => {
                 <KnowledgeHubView />
               )}
 
+              {currentTab === 'daily-jobs' && (
+                <DailyJobsView />
+              )}
+
               {currentTab === 'telegram' && (
                 <TelegramView />
               )}
@@ -522,7 +559,7 @@ export const App: React.FC = () => {
               )}
 
               {currentTab === 'settings' && (
-                <SettingsView />
+                <SettingsView onAccountsChanged={refreshAllData} />
               )}
 
               {currentTab === 'account' && (
@@ -540,10 +577,21 @@ export const App: React.FC = () => {
                   onSignedOut={handleLogout}
                 />
               )}
-            </>
+            </Suspense>
           )}
         </main>
       </div>
+
+      {/* Ask Claude chat panel (Claude API with app tools; asks before posting) */}
+      <AskClaudePanel
+        open={askClaudeOpen}
+        onClose={() => setAskClaudeOpen(false)}
+        canManage={Boolean(currentUser?.isSuperAdmin) || ['owner', 'admin'].includes(String(currentUser?.role || '').toLowerCase())}
+        onNavigate={(tab) => {
+          navigateToTab(tab);
+          setAskClaudeOpen(false);
+        }}
+      />
 
       {/* Grounded AI Copilot Slide-Over Drawer */}
       <CopilotDrawer

@@ -156,11 +156,13 @@ export const CalendarQueueView: React.FC<CalendarQueueViewProps> = ({
     const styles: Record<string, string> = {
       youtube: 'text-rose-700 bg-rose-50 border-rose-200',
       instagram: 'text-pink-700 bg-pink-50 border-pink-200',
+      facebook: 'text-blue-700 bg-blue-50 border-blue-200',
       telegram: 'text-sky-700 bg-sky-50 border-sky-200'
     };
     const label: Record<string, string> = {
       youtube: 'YouTube',
       instagram: 'Instagram',
+      facebook: 'Facebook',
       telegram: 'Telegram'
     };
     return (
@@ -260,6 +262,7 @@ export const CalendarQueueView: React.FC<CalendarQueueViewProps> = ({
               <option value="all">All Platforms</option>
               <option value="youtube">YouTube</option>
               <option value="instagram">Instagram</option>
+              <option value="facebook">Facebook</option>
               <option value="telegram">Telegram</option>
             </select>
             <button

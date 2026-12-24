@@ -23,7 +23,8 @@ import {
   Play,
   Radio,
   Mail,
-  RotateCcw
+  RotateCcw,
+  ThumbsUp
 } from 'lucide-react';
 import type { Channel, TelegramDestination, EmailAccount, GmailOAuthConfig, WhatsAppAccount } from '../types';
 import { api, getApiBase } from '../api';
@@ -51,6 +52,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   const [uplikaUsername, setUplikaUsername] = useState('');
   const [uplikaLabel, setUplikaLabel] = useState('');
   const [connectingUplika, setConnectingUplika] = useState(false);
+
+  const [facebookModalOpen, setFacebookModalOpen] = useState(false);
+  const [facebookKey, setFacebookKey] = useState('');
+  const [facebookLabel, setFacebookLabel] = useState('');
+  const [facebookError, setFacebookError] = useState<string | null>(null);
+  const [connectingFacebook, setConnectingFacebook] = useState(false);
 
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [telegramToken, setTelegramToken] = useState('');
@@ -377,15 +384,10 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
   const handleConnectUplika = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!uplikaKey.trim()) {
-      alert('Please enter your Uplika API Key or MCP Token.');
-      return;
-    }
-
     setConnectingUplika(true);
     try {
       const res = await api.connectUplika({
-        apiKey: uplikaKey.trim(),
+        apiKey: uplikaKey.trim() || undefined,
         customUsername: uplikaUsername.trim() || undefined,
         customLabel: uplikaLabel.trim() || undefined
       });
@@ -399,6 +401,27 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       alert(`Uplika connection error: ${err.message}`);
     } finally {
       setConnectingUplika(false);
+    }
+  };
+
+  const handleConnectFacebook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setConnectingFacebook(true);
+    setFacebookError(null);
+    try {
+      const res = await api.connectFacebook({
+        apiKey: facebookKey.trim() || undefined,
+        customLabel: facebookLabel.trim() || undefined
+      });
+      setFacebookModalOpen(false);
+      setFacebookKey('');
+      setFacebookLabel('');
+      showAccountToast('ok', res.count > 1 ? `Connected ${res.count} Facebook Pages.` : `Connected Facebook Page "${res.displayName}".`);
+      onRefresh();
+    } catch (err: any) {
+      setFacebookError(err.message);
+    } finally {
+      setConnectingFacebook(false);
     }
   };
 
@@ -461,6 +484,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
   const ytChannels = channels.filter(c => c.platform === 'youtube');
   const igChannels = channels.filter(c => c.platform === 'instagram');
+  const fbChannels = channels.filter(c => c.platform === 'facebook');
   const tgChannels = channels.filter(c => c.platform === 'telegram');
   const gmailAccounts = emailAccounts.filter(a => a.provider === 'gmail_oauth');
   const gmailOAuthConfigured = gmailConfig?.status === 'configured';
@@ -474,7 +498,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         <div>
           <h2 className="text-xl font-bold text-slate-800 tracking-tight">Connected Accounts</h2>
           <p className="text-xs text-slate-500 mt-1">
-            Manage your connected YouTube channels, Instagram profiles, Telegram bots, Gmail mailboxes, and WhatsApp accounts.
+            Manage your connected YouTube channels, Instagram profiles, Facebook Pages, Telegram bots, Gmail mailboxes, and WhatsApp accounts.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -501,6 +525,14 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add Instagram</span>
+          </button>
+
+          <button
+            onClick={() => setFacebookModalOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-all shadow-xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Facebook</span>
           </button>
 
           <button
@@ -554,7 +586,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           <div>
             <h3 className="text-base font-semibold text-slate-800">No channels connected yet</h3>
             <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-              Connect your YouTube channel, Instagram account, or Telegram bot to start auto-replying to viewer comments and scheduling updates.
+              Connect your YouTube channel, Instagram account, Facebook Page, or Telegram bot to start auto-replying to viewer comments and scheduling updates.
             </p>
           </div>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
@@ -570,6 +602,13 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Connect Instagram</span>
+            </button>
+            <button
+              onClick={() => setFacebookModalOpen(true)}
+              className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-xs flex items-center gap-1.5"
+            >
+              <ThumbsUp className="w-3.5 h-3.5" />
+              <span>Connect Facebook</span>
             </button>
             <button
               onClick={() => setTelegramModalOpen(true)}
@@ -807,6 +846,114 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                       onClick={() => handleOpenEdit(ch)}
                       className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
                       title="Edit Instagram Configuration"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span className="text-[11px] font-semibold">Edit</span>
+                    </button>
+                    <button
+                      onClick={() => handleDelete(ch.id, ch.display_name)}
+                      className="flex items-center gap-1 text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg hover:bg-rose-50 transition-colors"
+                      title="Disconnect account"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Section 2b: Facebook Pages */}
+      {fbChannels.length > 0 && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
+              <h3 className="font-bold text-slate-800 text-sm tracking-tight">Facebook Pages ({fbChannels.length})</h3>
+              <HowToConnectButton onClick={() => setActiveGuideId('facebook_uplika')} />
+            </div>
+            <button
+              onClick={() => setFacebookModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition"
+            >
+              <Plus className="w-3 h-3" /> Add Facebook Page
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {fbChannels.map((ch) => (
+              <div 
+                key={ch.id} 
+                className="bg-white border border-slate-200/90 rounded-2xl p-5 shadow-xs flex flex-col justify-between hover:border-slate-300 transition-all"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-3 mb-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {ch.avatar_url ? (
+                        <img src={ch.avatar_url} alt={ch.display_name} className="w-10 h-10 rounded-xl object-cover border border-slate-100 shadow-2xs shrink-0" />
+                      ) : (
+                        <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+                          <ThumbsUp className="w-5 h-5" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <h4 className="font-bold text-slate-900 text-sm truncate">{ch.display_name}</h4>
+                        <p className="text-xs text-slate-400 font-mono truncate">{ch.username || 'Facebook'}</p>
+                      </div>
+                    </div>
+                    
+                    <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+                      ch.status === 'active'
+                        ? 'text-emerald-700 bg-emerald-50 border-emerald-200/60'
+                        : 'text-amber-700 bg-amber-50 border-amber-200'
+                    }`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${ch.status === 'active' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+                      {ch.status === 'active' ? 'Active' : ch.status}
+                    </span>
+                  </div>
+
+                  {ch.meta?.lastError && (
+                    <div className="mb-2.5 p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 break-words">
+                      {ch.meta.lastError}
+                    </div>
+                  )}
+
+                  <div className="p-2.5 bg-slate-50/70 rounded-xl text-[11px] text-slate-600 mb-3 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-slate-500">Provider:</span>
+                      <span className="font-semibold text-slate-800">{ch.meta?.provider === 'uplika' ? 'Uplika' : 'Meta Graph API'}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-slate-500">Page ID:</span>
+                      <span className="font-mono text-slate-700 truncate max-w-[150px]">{ch.platform_id}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-slate-500">Capabilities:</span>
+                      <span className="text-emerald-700 font-medium">Posts, Scheduling & Comment Replies</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs">
+                  <span className="text-[11px] text-slate-400">
+                    Connected {new Date(ch.created_at).toLocaleDateString()}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => handleTestAccount(ch)}
+                      disabled={testingAccountId === ch.id}
+                      className="flex items-center gap-1 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-lg border border-emerald-200 transition-colors disabled:opacity-50"
+                      title="Test Facebook connection"
+                    >
+                      {testingAccountId === ch.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                      <span className="text-[11px] font-semibold">Test</span>
+                    </button>
+                    <button
+                      onClick={() => handleOpenEdit(ch)}
+                      className="flex items-center gap-1 text-slate-600 hover:text-indigo-600 px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-200 hover:bg-indigo-50/50 transition-colors"
+                      title="Edit Facebook Configuration"
                     >
                       <Edit3 className="w-3.5 h-3.5" />
                       <span className="text-[11px] font-semibold">Edit</span>
@@ -1331,10 +1478,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
               <div className="flex items-center gap-2.5">
                 <div className={`w-9 h-9 rounded-xl flex items-center justify-center text-white font-bold text-xs ${
                   editingChannel.platform === 'youtube' ? 'bg-rose-600' :
-                  editingChannel.platform === 'instagram' ? 'bg-pink-600' : 'bg-sky-600'
+                  editingChannel.platform === 'instagram' ? 'bg-pink-600' :
+                  editingChannel.platform === 'facebook' ? 'bg-blue-600' : 'bg-sky-600'
                 }`}>
                   {editingChannel.platform === 'youtube' && <Tv2 className="w-5 h-5" />}
                   {editingChannel.platform === 'instagram' && <Sparkles className="w-5 h-5" />}
+                  {editingChannel.platform === 'facebook' && <ThumbsUp className="w-5 h-5" />}
                   {editingChannel.platform === 'telegram' && <Bot className="w-5 h-5" />}
                 </div>
                 <div>
@@ -1422,7 +1571,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-xs font-semibold text-slate-700">
                     {editingChannel.platform === 'telegram' ? 'Bot API Token' : 
-                     editingChannel.platform === 'instagram' ? 'Uplika API Key / MCP Token' : 'OAuth Access Token'}
+                     editingChannel.platform === 'instagram' ? 'Uplika API Key / MCP Token' :
+                     editingChannel.platform === 'facebook' && editingChannel.meta?.provider === 'uplika' ? 'Uplika API Key' : 'OAuth Access Token'}
                   </label>
                   <button
                     type="button"
@@ -1649,11 +1799,11 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             <form onSubmit={handleConnectUplika} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Uplika API Key <span className="text-rose-500">*</span>
+                  Uplika API Key <span className="font-normal text-slate-400">(leave empty to use the key saved in Settings)</span>
                 </label>
                 <input
-                  type="text"
-                  required
+                  type="password"
+                  autoComplete="off"
                   value={uplikaKey}
                   onChange={(e) => setUplikaKey(e.target.value)}
                   placeholder="sk_..."
@@ -1715,6 +1865,99 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 >
                   {connectingUplika && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>{connectingUplika ? 'Connecting...' : 'Connect Instagram'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 1B: CONNECT FACEBOOK PAGE */}
+      {facebookModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/30 backdrop-blur-xs flex items-center justify-center p-4">
+          <div role="dialog" aria-label="Connect Facebook Page" className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl border border-slate-100 space-y-5 animate-in fade-in duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center font-bold">
+                  <ThumbsUp className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-slate-800 text-base">Connect Facebook Page</h3>
+                    <HowToConnectButton onClick={() => setActiveGuideId('facebook_uplika')} />
+                  </div>
+                  <p className="text-[11px] text-slate-400">Uses the Page you linked in Uplika. No Meta Developer app needed.</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setFacebookModalOpen(false)}
+                aria-label="Close"
+                className="text-slate-400 hover:text-slate-600 font-semibold p-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleConnectFacebook} className="space-y-4">
+              <div>
+                <label htmlFor="facebook-uplika-key" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Uplika API Key <span className="font-normal text-slate-400">(leave empty to use the key saved in Settings)</span>
+                </label>
+                <input
+                  id="facebook-uplika-key"
+                  type="password"
+                  autoComplete="off"
+                  value={facebookKey}
+                  onChange={(e) => setFacebookKey(e.target.value)}
+                  placeholder="sk_..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none font-mono"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="facebook-label" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Custom Page Label <span className="font-normal text-slate-400">(Optional)</span>
+                </label>
+                <input
+                  id="facebook-label"
+                  type="text"
+                  value={facebookLabel}
+                  onChange={(e) => setFacebookLabel(e.target.value)}
+                  placeholder="e.g. Main Facebook Page"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              {facebookError && (
+                <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{facebookError}</span>
+                </div>
+              )}
+
+              <details className="text-[11px] text-slate-500">
+                <summary className="cursor-pointer">Advanced: use my own Meta developer app instead of Uplika</summary>
+                <p className="mt-1.5">
+                  Save the Meta App ID and Secret in Settings first, then{' '}
+                  <a href={api.getFacebookConnectHref()} className="font-semibold text-indigo-700 underline">log in with Facebook</a>.
+                </p>
+              </details>
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setFacebookModalOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 border border-slate-200 rounded-xl"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={connectingFacebook}
+                  className="px-5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-xs flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  {connectingFacebook && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{connectingFacebook ? 'Connecting...' : 'Connect Facebook'}</span>
                 </button>
               </div>
             </form>

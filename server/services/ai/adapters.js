@@ -560,6 +560,100 @@ async function invokeAnthropicAdapter({
   };
 }
 
+/**
+ * Models that accept the server-side refusal fallback (`fallbacks: "default"`,
+ * beta server-side-fallback-2026-07-01).
+ */
+function anthropicModelSupportsServerFallback(model) {
+  return /^claude-(fable-5-[12]|mythos-5-[12]|opus-5-5|opus-5$|sonnet-5-5)/.test(String(model || '').trim().toLowerCase());
+}
+
+function createAnthropicSdkClient(apiKey) {
+  const Anthropic = require('@anthropic-ai/sdk');
+  const Ctor = Anthropic.default || Anthropic;
+  return new Ctor({ apiKey, maxRetries: 2, timeout: 10 * 60 * 1000 });
+}
+
+/**
+ * Streaming Messages call for chat UIs (used by the Ask Claude panel).
+ *
+ * Unlike invokeAnthropicAdapter, `messages` are passed through as raw Anthropic
+ * content blocks, so thinking / tool_use / fallback blocks go back to the API
+ * unchanged on the next turn (required by Claude 5.x preserved thinking).
+ * The host is always api.anthropic.com through the official SDK.
+ *
+ * onText(delta) is called for each streamed text fragment; onToolStart({id,name})
+ * when Claude starts a tool call. Returns the final Message object.
+ */
+async function streamAnthropicChat({
+  apiKey,
+  model,
+  systemPrompt = '',
+  messages = [],
+  tools = [],
+  maxTokens = 16000,
+  effort = 'medium',
+  signal = null,
+  onText = null,
+  onToolStart = null,
+  clientImpl = null
+}) {
+  if (!apiKey && !clientImpl) {
+    throw new AiProviderError('Add your Anthropic API key in Settings > AI first.', {
+      provider: 'anthropic',
+      statusCode: 400,
+      code: 'AUTH_ERROR'
+    });
+  }
+  const client = clientImpl || createAnthropicSdkClient(apiKey);
+  const params = {
+    model,
+    max_tokens: maxTokens,
+    messages,
+    output_config: { effort }
+  };
+  if (systemPrompt) {
+    params.system = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
+  }
+  if (Array.isArray(tools) && tools.length > 0) {
+    params.tools = tools.map((t) => ({
+      name: t.name,
+      description: t.description || '',
+      input_schema: t.input_schema || t.parameters || { type: 'object', properties: {} }
+    }));
+  }
+  if (/^claude-(3|haiku-4|(sonnet|opus)-4(-[0-5])?($|-\d{8}))/.test(String(model || '').toLowerCase())) {
+    // Older models reject the effort parameter.
+    delete params.output_config;
+  }
+
+  const useFallback = anthropicModelSupportsServerFallback(model);
+  let stream;
+  try {
+    stream = useFallback
+      ? client.beta.messages.stream(
+          { ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' },
+          signal ? { signal } : undefined
+        )
+      : client.messages.stream(params, signal ? { signal } : undefined);
+
+    for await (const event of stream) {
+      if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use' && onToolStart) {
+        onToolStart({ id: event.content_block.id, name: event.content_block.name });
+      } else if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta' && onText) {
+        onText(event.delta.text);
+      }
+    }
+    return await stream.finalMessage();
+  } catch (err) {
+    const status = Number(err?.status || 0);
+    if (status) {
+      throw classifyHttpError('anthropic', status, err?.error?.error?.message || err.message || `Anthropic HTTP ${status}`);
+    }
+    throw mapAbortOrNetworkError('anthropic', err);
+  }
+}
+
 async function invokeProviderAdapter(params) {
   const provider = String(params.provider || '').toLowerCase();
   switch (provider) {
@@ -644,5 +738,7 @@ module.exports = {
   AiProviderError,
   stripReasoningArtifacts,
   invokeProviderAdapter,
-  probeProviderHealth
+  probeProviderHealth,
+  streamAnthropicChat,
+  anthropicModelSupportsServerFallback
 };

@@ -18,6 +18,8 @@ const {
 const { resolveWorkspaceMediaFile } = require('./pathSecurity');
 const { getCourseTopicQuery } = require('./knowledge/messagingKnowledge');
 const { publishWhatsAppRealtimeEvent } = require('./whatsappRealtime');
+const { isBspAccount, sendViaBsp } = require('./whatsappBsp');
+const { UNAVAILABLE_MESSAGE, isCourseMenuEnabled, resolveReplyId, answerWithNavigation, handleCourseMenuMessage } = require('./whatsappCourseMenu');
 const { logger } = require('./logger');
 
 function renderWhatsAppTemplate(template, vars = {}) {
@@ -331,7 +333,28 @@ async function sendRichWhatsAppMessage({
   let deliveryError = null;
   const localFilePath = mediaUrl ? await resolveLocalUploadPath(mediaUrl, wsId) : null;
 
-  if (account.phone_number_id && account.accessToken) {
+  if (isBspAccount(account) && !allowSimulated) {
+    try {
+      const cloudInteractive = messageType === 'interactive' && interactive ? buildInteractiveCloudPayload(interactive, renderedText) : null;
+      if (messageType === 'interactive' && !cloudInteractive) throw new Error('Invalid interactive message configuration.');
+      ({ externalMessageId } = await sendViaBsp(account, {
+        to: cleanPhone,
+        messageType,
+        text: renderedText,
+        mediaUrl,
+        mediaMime,
+        mediaFilename,
+        localFilePath,
+        cloudInteractive,
+        template,
+        recipientName: contact?.name || null,
+        workspaceId: wsId
+      }));
+    } catch (err) {
+      deliveryStatus = 'failed';
+      deliveryError = err.message;
+    }
+  } else if (account.phone_number_id && account.accessToken) {
     try {
       const apiPayload = {
         messaging_product: 'whatsapp',
@@ -634,7 +657,7 @@ async function handleIncomingWhatsAppMessage({
   const cleanPhone = formatPhoneNumber(from);
   if (!cleanPhone) return null;
   const selectedTopic = getCourseTopicQuery(interactiveReplyId);
-  const effectiveText = (selectedTopic || text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
+  let effectiveText = (selectedTopic || text || interactiveReplyTitle || (flowResponseJson ? '[WhatsApp Flow Form Submitted]' : '')).trim();
   if (!effectiveText && !mediaUrl && !mediaId) return null;
 
   let account = await resolveWhatsAppAccount(accountId, phoneNumberId, workspaceId);
@@ -676,6 +699,18 @@ async function handleIncomingWhatsAppMessage({
         messageId
       });
       return { status: 'duplicate_skipped', messageId };
+    }
+  }
+
+  const courseMenuOn = isCourseMenuEnabled(account);
+  const tappedOption = Boolean(interactiveReplyId || interactiveReplyTitle);
+  if (courseMenuOn && !interactiveReplyId && effectiveText) {
+    // Some partners report only the title of a tapped button or list row.
+    const resolvedId = await resolveReplyId({ account, phone: cleanPhone, workspaceId: wsId, title: interactiveReplyTitle || effectiveText });
+    if (resolvedId) {
+      interactiveReplyId = resolvedId;
+      interactiveReplyTitle = interactiveReplyTitle || effectiveText;
+      effectiveText = getCourseTopicQuery(resolvedId) || effectiveText;
     }
   }
 
@@ -897,6 +932,52 @@ async function handleIncomingWhatsAppMessage({
     return { type: 'received_no_autoreply', contactId: contact.id, reply: null };
   }
 
+  if (courseMenuOn) {
+    const pausedNow = Boolean(contact.ai_paused) && !(contact.ai_paused_until && Date.now() >= Date.parse(contact.ai_paused_until));
+    const sendMenu = (message) => sendRichWhatsAppMessage({
+      accountId: account.id,
+      toPhone: cleanPhone,
+      allowSimulated: isSimulation,
+      senderName: aiCfg.botName || account.account_name,
+      workspaceId: wsId,
+      ...message
+    });
+    const menuResult = await handleCourseMenuMessage({
+      account,
+      workspaceId: wsId,
+      text: effectiveText,
+      replyId: interactiveReplyId,
+      tapped: tappedOption,
+      contactName: contact.name,
+      isNewContact,
+      paused: pausedNow,
+      send: sendMenu,
+      resume: () => execute('UPDATE whatsapp_contacts SET ai_paused = 0, ai_paused_until = NULL, updated_at = NOW() WHERE id = $1', [contact.id]),
+      answerWithAi: async (question, topicId) => {
+        const ai = await generateWhatsAppAiReply({ account, contact, conversationHistory: [], incomingText: question, workspaceId: wsId, courseMenu: true, topicId });
+        return !ai.escalate && ai.answer ? ai : null;
+      },
+      handOff: async ({ buttons }) => {
+        const reply = await getHumanEscalationMessage(contact.name, account, wsId);
+        const pauseUntil = aiCfg.resumeAfterMinutes ? new Date(Date.now() + Number(aiCfg.resumeAfterMinutes) * 60000).toISOString() : null;
+        await execute(
+          "UPDATE whatsapp_contacts SET status = 'escalated', ai_paused = $1, ai_paused_until = $2, updated_at = NOW() WHERE id = $3",
+          [aiCfg.pauseOnHumanTakeover !== false ? 1 : 0, pauseUntil, contact.id]
+        );
+        await sendMenu({ messageType: 'interactive', content: reply, interactive: { type: 'button', body: reply, buttons } });
+        await execute('UPDATE whatsapp_messages SET is_escalated = 1 WHERE id = $1', [rawMsgId]);
+        await createNotification('WhatsApp Human Handoff', `${contact.name || cleanPhone} requested human assistance on ${account.account_name}`, 'whatsapp', 'warning', 'whatsapp_inbox', contact.id, null, wsId);
+        return { type: 'interactive_handoff', reply };
+      }
+    });
+    if (menuResult) {
+      if (menuResult.type !== 'interactive_handoff') {
+        await execute("UPDATE whatsapp_contacts SET status = 'engaged', updated_at = NOW() WHERE id = $1", [contact.id]);
+      }
+      return { ...menuResult, contact };
+    }
+  }
+
   if (contact.ai_paused) {
     const pauseExpired = contact.ai_paused_until && Date.now() >= Date.parse(contact.ai_paused_until);
     if (pauseExpired) {
@@ -912,7 +993,8 @@ async function handleIncomingWhatsAppMessage({
     }
   }
 
-  const matchedOption = matchWelcomeOption(account.welcomeConfig, effectiveText, interactiveReplyId);
+  // The course menu replaces the generic welcome options.
+  const matchedOption = courseMenuOn ? null : matchWelcomeOption(account.welcomeConfig, effectiveText, interactiveReplyId);
   if (matchedOption) {
     if (matchedOption.tag) {
       const existingTags = String(contact.tags || '')
@@ -943,7 +1025,7 @@ async function handleIncomingWhatsAppMessage({
     }
   }
 
-  if (isNewContact && account.welcomeConfig?.enabled && account.welcomeConfig?.sendOnFirstInbound) {
+  if (!courseMenuOn && isNewContact && account.welcomeConfig?.enabled && account.welcomeConfig?.sendOnFirstInbound) {
     const welcomePayload = buildWelcomeInteractivePayload(account, contact);
     try {
       const sentWelcome = await sendRichWhatsAppMessage({
@@ -1027,16 +1109,21 @@ async function handleIncomingWhatsAppMessage({
     contact,
     conversationHistory: history,
     incomingText: effectiveText,
-    workspaceId: wsId
+    workspaceId: wsId,
+    courseMenu: courseMenuOn
   });
 
   if (!aiResult.escalate && aiResult.answer) {
     await sendRichWhatsAppMessage({
       accountId: account.id,
       toPhone: cleanPhone,
-      messageType: aiResult.interactive ? 'interactive' : 'text',
-      content: aiResult.answer,
-      interactive: aiResult.interactive || null,
+      ...(courseMenuOn
+        ? answerWithNavigation(aiResult.answer)
+        : {
+            messageType: aiResult.interactive ? 'interactive' : 'text',
+            content: aiResult.answer,
+            interactive: aiResult.interactive || null
+          }),
       allowSimulated: isSimulation,
       aiGenerated: true,
       modelUsed: `${aiResult.provider}:${aiResult.model}`,
@@ -1077,14 +1164,16 @@ async function handleIncomingWhatsAppMessage({
     ? aiCfg.businessHours.outOfHoursMessage
     : aiCfg.fallbackMessage && aiCfg.handoffEnabled === false
       ? renderWhatsAppTemplate(aiCfg.fallbackMessage, { name: contact.name })
-      : await getHumanEscalationMessage(senderName || contact.name, account, wsId);
+      : courseMenuOn
+        ? UNAVAILABLE_MESSAGE
+        : await getHumanEscalationMessage(senderName || contact.name, account, wsId);
 
   await execute("UPDATE whatsapp_contacts SET status = 'escalated', updated_at = NOW() WHERE id = $1", [contact.id]);
 
   await sendRichWhatsAppMessage({
     accountId: account.id,
     toPhone: cleanPhone,
-    content: fallbackReply,
+    ...(courseMenuOn ? answerWithNavigation(fallbackReply) : { content: fallbackReply }),
     allowSimulated: isSimulation,
     senderName: aiCfg.botName || account.account_name,
     workspaceId: wsId
@@ -1096,9 +1185,22 @@ async function handleIncomingWhatsAppMessage({
 }
 
 async function handleWhatsAppStatusWebhook(statusObj = {}) {
-  const extId = statusObj.id;
+  let extId = statusObj.id;
   const st = statusObj.status;
   if (!extId || !st) return false;
+
+  if (statusObj.bspAccountId) {
+    // Partners send several ids for one message, and their events can arrive out of order.
+    const known = await queryOne(
+      `SELECT external_message_id AS id, status FROM whatsapp_messages WHERE account_id = $1 AND external_message_id = ANY($2::text[]) LIMIT 1`,
+      [statusObj.bspAccountId, [extId, ...(statusObj.altIds || [])]]
+    );
+    if (!known) return false;
+    const rank = { sent: 1, delivered: 2, read: 3 };
+    if (rank[known.status] && rank[st] && rank[st] <= rank[known.status]) return false;
+    if (st === 'failed' && ['delivered', 'read'].includes(known.status)) return false;
+    extId = known.id;
+  }
 
   const errorText =
     Array.isArray(statusObj.errors) && statusObj.errors.length > 0

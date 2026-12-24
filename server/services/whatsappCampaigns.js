@@ -2,6 +2,8 @@ const { query, queryOne, execute, parseJsonField, logActivity } = require('../db
 const { getCurrentWorkspaceId } = require('./requestContext');
 const { readSpreadsheetMatrix } = require('./spreadsheet');
 const { GRAPH_BASE, formatPhoneNumber, resolveWhatsAppAccount } = require('./whatsappAccounts');
+const { isBspAccount } = require('./whatsappBsp');
+const { syncBspTemplates } = require('./whatsappBsp/accounts');
 const { sendRichWhatsAppMessage, isWithinCustomerServiceWindow, renderWhatsAppTemplate } = require('./whatsapp');
 
 async function importWhatsAppContactsFromFile(filePath, { accountId = '', source = 'import', listId = null, defaultOptIn = 'opted_in', workspaceId = null } = {}) {
@@ -196,6 +198,9 @@ async function syncTemplatesFromMeta(accountId, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const acct = await resolveWhatsAppAccount(accountId, null, wsId);
   if (!acct) throw new Error('WhatsApp account not found.');
+  if (isBspAccount(acct)) {
+    return await syncBspTemplates(acct, wsId, { extractVariables: extractTemplateVariables });
+  }
   if (acct.connection_type !== 'cloud_api' || !acct.waba_id || !acct.accessToken) {
     throw new Error('Syncing Meta templates requires a Cloud API account with WABA ID and Access Token configured.');
   }
@@ -267,6 +272,9 @@ async function submitTemplateToMeta(templateId, workspaceId = null) {
   const tpl = await queryOne('SELECT * FROM whatsapp_templates WHERE id = $1 AND workspace_id = $2', [templateId, wsId]);
   if (!tpl) throw new Error('Template not found.');
   const acct = await resolveWhatsAppAccount(tpl.account_id, null, wsId);
+  if (isBspAccount(acct)) {
+    throw new Error(`Create and submit templates in your ${acct.bsp.label} dashboard, then use Sync here to bring them in.`);
+  }
   if (!acct || acct.connection_type !== 'cloud_api' || !acct.waba_id || !acct.accessToken) {
     throw new Error('Submitting templates to Meta requires Cloud API credentials including WABA ID.');
   }

@@ -641,7 +641,7 @@ function isPublicApiEndpoint(req) {
     return true;
   }
 
-  if (method === 'GET' && /^\/auth\/(youtube|instagram|gmail|outlook)\/callback$/.test(reqPath)) {
+  if (method === 'GET' && /^\/auth\/(youtube|instagram|facebook|gmail|outlook)\/callback$/.test(reqPath)) {
     return true;
   }
 
@@ -651,6 +651,8 @@ function isPublicApiEndpoint(req) {
   }
 
   if (reqPath === '/whatsapp/webhook' && (method === 'GET' || method === 'POST')) return true;
+  // Partner (BSP) webhooks carry a random per-account token that the route checks.
+  if (method === 'POST' && /^\/whatsapp\/webhook\/bsp\/[^/]+\/[^/]+$/.test(reqPath)) return true;
   if (reqPath === '/instagram/webhook' && (method === 'GET' || method === 'POST')) return true;
   if (reqPath === '/comment-engagement/webhook/meta' && (method === 'GET' || method === 'POST')) return true;
   if (/^\/telegram\/webhook(\/[^/]+)?$/.test(reqPath) && method === 'POST') return true;
@@ -793,7 +795,7 @@ function resolveRequiredPermission(method, reqPath) {
   if (p.startsWith('/automations') || p.startsWith('/rules')) {
     return isRead ? 'read:automations' : 'write:automations';
   }
-  if (p.startsWith('/copilot') || p.startsWith('/ai')) {
+  if (p.startsWith('/copilot') || p.startsWith('/ai') || p.startsWith('/assistant')) {
     return isRead ? 'read:copilot' : 'run:copilot';
   }
   if (p.startsWith('/analytics')) {

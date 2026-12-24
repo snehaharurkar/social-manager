@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const { query, queryOne, execute, createNotification } = require('../db');
 
@@ -33,7 +34,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-router.patch('/:id/read', async (req, res) => {
+router.patch('/:id/read', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -62,7 +63,7 @@ router.post('/mark-all-read', async (req, res) => {
   }
 });
 
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const info = await execute('DELETE FROM notifications WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);

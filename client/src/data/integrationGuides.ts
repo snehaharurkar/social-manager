@@ -3,6 +3,7 @@ export type IntegrationGuideId =
   | 'youtube'
   | 'instagram_meta'
   | 'instagram_uplika'
+  | 'facebook_uplika'
   | 'telegram'
   | 'whatsapp'
   | 'gmail_email'
@@ -393,6 +394,65 @@ export const INTEGRATION_GUIDES: Record<IntegrationGuideId, IntegrationGuide> = 
       }
     ],
     testButtonLabel: 'Test Uplika Connection'
+  },
+
+  facebook_uplika: {
+    id: 'facebook_uplika',
+    name: 'Facebook Page',
+    shortLabel: 'Facebook Page',
+    tagline: 'Post, schedule and answer comments on your Facebook Page through Uplika, without a Meta Developer App.',
+    category: 'Social Platforms',
+    badge: 'API Key',
+    accentBg: 'bg-blue-50',
+    accentText: 'text-blue-700',
+    dashboardUrl: 'https://uplika.com/en/dashboard/connections',
+    dashboardLabel: 'Uplika Connections',
+    docsUrl: 'https://uplika.com/en/docs/quickstart',
+    docsLabel: 'Uplika Docs',
+    steps: [
+      {
+        id: 'fb_1',
+        phase: 'Step 1 — Link the Page',
+        title: 'Connect your Facebook Page in Uplika',
+        summary: 'Only Pages work. Facebook does not let apps post to personal profiles or groups.',
+        bullets: [
+          'Open Uplika -> Connections, choose Facebook and allow every permission it asks for, including comments.',
+          'Use the same Uplika workspace as your API key.'
+        ]
+      },
+      {
+        id: 'fb_2',
+        phase: 'Step 2 — Connect SocialManager',
+        title: 'Add the Page in Connected Accounts',
+        summary: 'The Uplika API key saved in Settings is used automatically.',
+        bullets: [
+          'Go to Connected Accounts -> Add Facebook -> Connect Facebook. Paste a key only if none is saved yet.',
+          'Alternative: Facebook Login with your own Meta app. Save the Meta App ID and Secret in Settings and add `/api/auth/facebook/callback` on your SocialManager address as a valid redirect URI in the Meta app.'
+        ],
+        targetFields: ['Uplika API Key / Token']
+      },
+      {
+        id: 'fb_3',
+        phase: 'Step 3 — Comments',
+        title: 'Choose how comments are answered',
+        summary: 'Comment replies stay off until you turn them on for the Page.',
+        bullets: [
+          'Open the AI comment agent, pick the Facebook Page, and choose suggestions, approval or autonomous mode.',
+          'Replies are public. Private messages from comments are not available through Uplika.'
+        ]
+      }
+    ],
+    troubleshooting: [
+      {
+        issue: 'No Facebook Page is connected in your Uplika workspace',
+        fix: 'Finish linking the Page in Uplika -> Connections and check that the API key belongs to that workspace.'
+      },
+      {
+        issue: 'A post shows as "unknown"',
+        fix: 'Facebook may have published it although no confirmation arrived. Look at the Page before posting it again.'
+      }
+    ],
+    testButtonLabel: 'Test Facebook Page'
   },
 
   telegram: {

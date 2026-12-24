@@ -6,8 +6,10 @@ const {
   isCourseQuestion,
   isBroadCourseQuestion,
   getCourseMenuItems,
-  retrieveMessagingKnowledge
+  retrieveMessagingKnowledge,
+  retrieveTopicKnowledge
 } = require('./knowledge/messagingKnowledge');
+const courseCatalog = require('./knowledge/courseCatalog');
 const { logger } = require('./logger');
 
 function isHumanEscalationRequested(text, customKeywordsCsv = '') {
@@ -98,7 +100,36 @@ async function getKnowledgeContext(accountId, workspaceId = null) {
   return sections.join('\n\n').trim();
 }
 
-async function generateWhatsAppAiReply({ account, contact, conversationHistory = [], incomingText, workspaceId = null }) {
+/** Knowledge shared with the Telegram bot: its documents, the course catalog and the saved links. */
+async function loadCourseMenuContext({ text, topicId, workspaceId }) {
+  const search = topicId ? retrieveTopicKnowledge : retrieveMessagingKnowledge;
+  const [found, catalogFacts, links] = await Promise.all([
+    search({ topicId, query: text, integration: 'telegram', workspaceId, limit: topicId ? 12 : 8 }).catch(() => ({ chunks: [] })),
+    courseCatalog.buildCatalogFacts({ workspaceId, text }).catch(() => ''),
+    courseCatalog.findRelevantLinks({ workspaceId, text, platform: 'whatsapp', limit: 3 }).catch(() => [])
+  ]);
+  return {
+    chunks: found?.chunks || [],
+    hasCatalogMatch: links.length > 0 || /\n- /.test(catalogFacts),
+    context: [
+      catalogFacts ? `COURSE CATALOG:\n${catalogFacts}` : '',
+      links.length > 0 ? `SHAREABLE LINKS:\n${courseCatalog.formatLinksBlock(links)}` : ''
+    ].filter(Boolean).join('\n\n')
+  };
+}
+
+const COURSE_MENU_RULES = [
+  'COURSE ENQUIRY RULES:',
+  '- Understand follow-up questions from the conversation history.',
+  '- Use plain WhatsApp text: short paragraphs or bullets, *single asterisks* for bold, no markdown headings.',
+  '- Never mention the knowledge base, documents, PDFs or how the information was found.',
+  '- Never invent fees, schedules, discounts, certifications or placement guarantees.',
+  '- If exact fees are asked for but not stated, answer ONLY: "For course fee details, please connect with our admissions team. Our team will help you with the latest fee structure and available payment options."',
+  '- If exact class timings are asked for but not stated, answer ONLY: "For the latest batch schedules and class timings, please contact our admissions team."',
+  '- When a link, website, registration page, demo or brochure is asked for, include the matching URL from SHAREABLE LINKS or a course page from COURSE CATALOG exactly as written. Never invent or change a URL.'
+].join('\n');
+
+async function generateWhatsAppAiReply({ account, contact, conversationHistory = [], incomingText, workspaceId = null, courseMenu = false, topicId = null }) {
   const wsId = getCurrentWorkspaceId(workspaceId || account?.workspace_id);
   const aiConfig = account?.aiConfig || {};
   const injection = detectPromptInjection(incomingText);
@@ -127,7 +158,18 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     });
   }
 
-  if (isCourseQuestion(incomingText) && retrievedChunks.length === 0) {
+  let sharedContext = '';
+  let hasCatalogMatch = false;
+  if (courseMenu) {
+    const shared = await loadCourseMenuContext({ text: incomingText, topicId, workspaceId: wsId });
+    const chunkKey = (chunk) => chunk.id || chunk.citation?.chunkId || chunk.content;
+    const seen = new Set(retrievedChunks.map(chunkKey));
+    retrievedChunks = [...retrievedChunks, ...shared.chunks.filter((chunk) => !seen.has(chunkKey(chunk)))].slice(0, 14);
+    sharedContext = shared.context;
+    hasCatalogMatch = shared.hasCatalogMatch;
+  }
+
+  if (isCourseQuestion(incomingText) && retrievedChunks.length === 0 && !hasCatalogMatch) {
     return {
       escalate: true,
       reason: 'course_knowledge_unavailable',
@@ -135,7 +177,7 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     };
   }
 
-  if (isBroadCourseQuestion(incomingText) && retrievedChunks.length > 0) {
+  if (!courseMenu && isBroadCourseQuestion(incomingText) && retrievedChunks.length > 0) {
     const menuItems = getCourseMenuItems(retrievedChunks);
     if (menuItems.length > 0) {
       return {
@@ -171,6 +213,7 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     });
   }
   const kbContext = [
+    sharedContext ? wrapUntrustedData('course_catalog', sharedContext, { maxLength: 4000 }) : '',
     hubContext ? wrapUntrustedData('whatsapp_knowledge_hub', hubContext, { maxLength: 6000 }) : '',
     legacyContext ? wrapUntrustedData('whatsapp_legacy_knowledge', legacyContext, { maxLength: 5000 }) : ''
   ].filter(Boolean).join('\n\n');
@@ -205,6 +248,7 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     kbContext
       ? `BUSINESS KNOWLEDGE BASE (Use ONLY verified facts from here; NEVER invent prices, policies, stock, or dates):\n${kbContext}`
       : 'No knowledge base documents are loaded. Only greet politely or answer general conversational prompts; do NOT invent business-specific prices, dates, or policies.',
+    courseMenu ? COURSE_MENU_RULES : '',
     `CUSTOMER CONTEXT: Name="${contact?.name || 'Customer'}", Status="${contact?.status || 'new'}", Lead Quality="${contact?.lead_quality || 'warm'}", Tags="${contact?.tags || ''}".`,
     `CRITICAL RULE: If the customer asks a factual business question whose answer is NOT in the Business Knowledge Base above, or explicitly needs human assistance/refunds/complex account action, respond ONLY with exact token "[ESCALATE]".`
   ]
@@ -257,7 +301,7 @@ async function generateWhatsAppAiReply({ account, contact, conversationHistory =
     };
   }
 
-  const menuItems = isCourseQuestion(incomingText) ? getCourseMenuItems(retrievedChunks) : [];
+  const menuItems = !courseMenu && isCourseQuestion(incomingText) ? getCourseMenuItems(retrievedChunks) : [];
   return {
     escalate: false,
     answer: replyText,

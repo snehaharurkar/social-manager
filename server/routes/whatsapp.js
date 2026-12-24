@@ -31,6 +31,10 @@ const {
 } = require('../services/whatsappRealtime');
 const { suggestReplyForConversation, qualifyLeadFromConversation } = require('../services/whatsappAi');
 const { getAvailableAiProviders } = require('../services/ai');
+const { isBspAccount } = require('../services/whatsappBsp');
+
+// WhatsApp through partner services (AiSensy, Interakt, WATI, Gupshup)
+router.use('/', require('./whatsappBsp'));
 
 // ============================================================================
 // 1. MULTI-ACCOUNT WHATSAPP BUSINESS MANAGEMENT
@@ -845,9 +849,17 @@ router.post('/broadcast', async (req, res) => {
     const contacts = await query(sql, params);
     let sentCount = 0;
     let failedCount = 0;
+    let outsideWindowCount = 0;
+    // Partners reject free text more than 24 hours after the customer's last message.
+    const bspAccountIds = new Set((await listWhatsAppAccounts(wsId)).filter(isBspAccount).map((a) => a.id));
 
     for (const c of contacts) {
       const personalized = message_template.replace(/\{\{?name\}?\}/gi, c.name || 'Friend');
+      if (bspAccountIds.has(accountId || c.account_id) && !allow_simulated && !isWithinCustomerServiceWindow(c)) {
+        outsideWindowCount++;
+        failedCount++;
+        continue;
+      }
       try {
         await sendWhatsAppMessage(c.phone_number, personalized, { accountId: accountId || c.account_id, allowSimulated: Boolean(allow_simulated) }, wsId);
         sentCount++;
@@ -857,7 +869,7 @@ router.post('/broadcast', async (req, res) => {
     }
 
     await logActivity('whatsapp', 'broadcast_sent', 'success', `Sent automated broadcast to ${sentCount} leads (${failedCount} failed)`, wsId);
-    res.json({ success: true, sentCount, failedCount, total: contacts.length });
+    res.json({ success: true, sentCount, failedCount, outsideWindowCount, total: contacts.length });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

@@ -182,6 +182,45 @@ async function publishInstagramPost(accessToken, igUserId, imageUrl, caption) {
   return publishData; // { id: "media_id" }
 }
 
+/**
+ * Publishes a video as a Reel by uploading the file itself (Meta's resumable upload), so no public
+ * web address is needed. Meta offers this for videos only; images still need a public URL.
+ */
+async function publishInstagramReelFromFile(accessToken, igUserId, filePath, caption, { pollMs = 5000, maxPolls = 60 } = {}) {
+  const auth = { Authorization: `OAuth ${accessToken}` };
+  const call = async (url, options, step) => {
+    const res = await fetch(url, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(`Instagram ${step} failed: ${data.error?.message || data.debug_info?.message || `HTTP ${res.status}`}`);
+    return data;
+  };
+  const container = await call(`https://graph.facebook.com/v21.0/${igUserId}/media`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ media_type: 'REELS', upload_type: 'resumable', caption })
+  }, 'Reel setup');
+
+  const bytes = await require('node:fs/promises').readFile(filePath);
+  await call(`https://rupload.facebook.com/ig-api-upload/v21.0/${container.id}`, {
+    method: 'POST',
+    headers: { ...auth, offset: '0', file_size: String(bytes.length) },
+    body: bytes
+  }, 'video upload');
+
+  for (let i = 0; ; i++) {
+    const state = await call(`https://graph.facebook.com/v21.0/${container.id}?fields=status_code,status`, { headers: auth }, 'video check');
+    if (state.status_code === 'FINISHED') break;
+    if (['ERROR', 'EXPIRED'].includes(state.status_code)) throw new Error(`Instagram could not process the video: ${state.status || state.status_code}`);
+    if (i >= maxPolls) throw new Error('Instagram did not finish processing the video in time.');
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+  return await call(`https://graph.facebook.com/v21.0/${igUserId}/media_publish`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ creation_id: container.id })
+  }, 'publish');
+}
+
 async function waitForInstagramContainerReady(accessToken, containerId, maxAttempts = 6) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const statusRes = await fetch(
@@ -269,5 +308,6 @@ module.exports = {
   getInstagramComments,
   replyToInstagramComment,
   publishInstagramPost,
+  publishInstagramReelFromFile,
   publishInstagramCarouselPost
 };

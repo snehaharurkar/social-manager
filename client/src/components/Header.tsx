@@ -21,7 +21,8 @@ import {
   LogOut,
   ChevronDown,
   Building2,
-  CheckCircle
+  CheckCircle,
+  Sparkles
 } from 'lucide-react';
 import { api } from '../api';
 import type { AppNotification } from '../types';
@@ -35,6 +36,7 @@ interface HeaderProps {
   onOpenNewPost?: () => void;
   onOpenAddLead?: () => void;
   onOpenCopilot?: () => void;
+  onOpenAskClaude?: () => void;
   onRefresh?: () => void;
   onToggleMobileMenu?: () => void;
   onNavigate?: (tab: string) => void;
@@ -53,6 +55,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenNewPost,
   onOpenAddLead,
   onOpenCopilot,
+  onOpenAskClaude,
   onRefresh,
   onToggleMobileMenu,
   onNavigate,
@@ -85,7 +88,11 @@ export const Header: React.FC<HeaderProps> = ({
 
   useEffect(() => {
     fetchNotifications();
-    const interval = setInterval(fetchNotifications, 20000);
+    // Skip background polling while the browser tab is hidden.
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void fetchNotifications();
+    }, 20000);
     return () => clearInterval(interval);
   }, []);
 
@@ -428,6 +435,18 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           )}
         </div>
+
+        {/* Ask Claude chat panel */}
+        {onOpenAskClaude && (
+          <button
+            onClick={onOpenAskClaude}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-orange-700 bg-orange-50/80 hover:bg-orange-100/80 border border-orange-200/70 rounded-xl transition shadow-xs"
+            title="Chat with Claude about your channels, comments, knowledge base, Daily Jobs and missions"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-orange-600" />
+            <span className="hidden sm:inline">Ask Claude</span>
+          </button>
+        )}
 
         {/* AI Copilot Button */}
         {onOpenCopilot && (

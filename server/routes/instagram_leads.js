@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const { query, queryOne, execute, getSetting, setSetting, logActivity } = require('../db');
 const { formatInstagramUsername, sendInstagramDirectMessage, handleIncomingInstagramMessage } = require('../services/instagram_leads');
@@ -156,7 +157,7 @@ router.post('/leads', async (req, res) => {
   }
 });
 
-router.put('/leads/:id', async (req, res) => {
+router.put('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { full_name, status, tags, notes } = req.body;
@@ -172,7 +173,7 @@ router.put('/leads/:id', async (req, res) => {
   }
 });
 
-router.delete('/leads/:id', async (req, res) => {
+router.delete('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const lead = await queryOne('SELECT ig_username FROM instagram_leads WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);

@@ -54,6 +54,17 @@ export const AuthPages: React.FC<AuthPagesProps> = ({ initialView, initialToken,
   const [infoNotice, setInfoNotice] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  // Single-admin mode: when the server says sign-up is off, hide "Create your workspace".
+  // null = not known yet (the link stays hidden until the server answers).
+  const [singleAdminMode, setSingleAdminMode] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    Promise.resolve(api.getAuthSession?.())
+      .then((s: any) => { if (alive && s) setSingleAdminMode(Boolean(s.singleAdminMode)); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
   // Login state
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -576,6 +587,14 @@ export const AuthPages: React.FC<AuthPagesProps> = ({ initialView, initialToken,
               </div>
             )}
 
+            {singleAdminMode === true && (
+              <div className="mt-6 pt-5 border-t border-slate-100 text-center">
+                <p className="text-xs text-slate-500">
+                  This app has a single admin login. Ask the admin for the sign-in details.
+                </p>
+              </div>
+            )}
+            {singleAdminMode === false && (
             <div className="mt-6 pt-5 border-t border-slate-100 text-center">
               <p className="text-xs text-slate-600">
                 Don&apos;t have an account?{' '}
@@ -588,11 +607,27 @@ export const AuthPages: React.FC<AuthPagesProps> = ({ initialView, initialToken,
                 </button>
               </p>
             </div>
+            )}
           </div>
         )}
 
-        {/* REGISTER VIEW */}
-        {view === 'register' && (
+        {/* REGISTER VIEW (turned off in single-admin mode) */}
+        {view === 'register' && singleAdminMode === true && (
+          <div className="text-center space-y-4">
+            <h2 className="text-xl font-bold text-slate-900 tracking-tight">Sign-up is turned off</h2>
+            <p className="text-xs text-slate-500">
+              This app has a single admin login. Ask the admin for the sign-in details.
+            </p>
+            <button
+              type="button"
+              onClick={() => navigateView('login')}
+              className="font-semibold text-xs text-indigo-600 hover:text-indigo-700 hover:underline"
+            >
+              Back to sign in
+            </button>
+          </div>
+        )}
+        {view === 'register' && singleAdminMode !== true && (
           <div>
             <div className="mb-6">
               <h2 className="text-xl font-bold text-slate-900 tracking-tight">Create your account</h2>

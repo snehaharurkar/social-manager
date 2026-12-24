@@ -2,6 +2,7 @@ const dns = require('node:dns');
 try { dns.setDefaultResultOrder('ipv4first'); } catch {}
 
 const express = require('express');
+require('./middleware/asyncErrors');
 const path = require('node:path');
 const fs = require('node:fs');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
@@ -48,6 +49,9 @@ function createApp() {
   const missionsRoutes = require('./routes/missions');
   const commentEngagementRoutes = require('./routes/commentEngagement');
   const knowledgeRoutes = require('./routes/knowledge');
+  const knowledgeCatalogRoutes = require('./routes/knowledgeCatalog');
+  const dailyJobsRoutes = require('./routes/dailyJobs');
+  const assistantRoutes = require('./routes/assistant');
 
   const app = express();
   app.set('trust proxy', 1);
@@ -103,7 +107,7 @@ function createApp() {
     webhookLimiter
   );
   app.use(['/api/upload', '/api/knowledge/documents'], uploadLimiter);
-  app.use(['/api/copilot', '/api/email/ai', '/api/whatsapp/ai'], aiLimiter);
+  app.use(['/api/copilot', '/api/email/ai', '/api/whatsapp/ai', '/api/assistant/chat'], aiLimiter);
   app.use('/api', enforceApiAuthPolicy);
 
   // Healthcheck (PostgreSQL, storage driver, process status)
@@ -153,6 +157,9 @@ function createApp() {
   app.use('/api/missions', missionsRoutes);
   app.use('/api/comment-engagement', commentEngagementRoutes);
   app.use('/api/knowledge', knowledgeRoutes);
+  app.use('/api/knowledge-catalog', knowledgeCatalogRoutes);
+  app.use('/api/daily-jobs', dailyJobsRoutes);
+  app.use('/api/assistant', assistantRoutes);
 
   // Global JSON & Express Error Handler (sanitized against accidental secret leakage)
   app.use((err, req, res, next) => {
@@ -183,8 +190,20 @@ function createApp() {
   // Serve Vite frontend in production if built
   const clientDist = path.join(__dirname, '..', 'client', 'dist');
   if (fs.existsSync(clientDist)) {
-    app.use(express.static(clientDist));
+    // Performance: Vite gives assets content-hashed file names, so the browser can keep
+    // them for a year instead of re-checking them on every page load. index.html stays
+    // uncached so a rebuilt app is picked up straight away.
+    app.use(express.static(clientDist, {
+      setHeaders(res, filePath) {
+        if (/[\\/]assets[\\/]/.test(filePath)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (filePath.endsWith('.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      }
+    }));
     app.use((req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(clientDist, 'index.html'));
     });
   }

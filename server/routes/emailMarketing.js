@@ -292,7 +292,7 @@ router.post('/contacts/bulk-list', async (req, res) => {
   }
 });
 
-router.delete('/contacts/:id', async (req, res) => {
+router.delete('/contacts/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -491,7 +491,7 @@ router.post('/lists', async (req, res) => {
   }
 });
 
-router.delete('/lists/:id', async (req, res) => {
+router.delete('/lists/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     await execute('DELETE FROM email_contact_list_members WHERE list_id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -533,7 +533,7 @@ router.post('/segments', async (req, res) => {
   }
 });
 
-router.delete('/segments/:id', async (req, res) => {
+router.delete('/segments/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM email_segments WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });
@@ -616,7 +616,7 @@ router.post('/templates', async (req, res) => {
   }
 });
 
-router.put('/templates/:id', async (req, res) => {
+router.put('/templates/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM email_templates WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -646,7 +646,7 @@ router.put('/templates/:id', async (req, res) => {
   }
 });
 
-router.delete('/templates/:id', async (req, res) => {
+router.delete('/templates/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM email_templates WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });
@@ -767,7 +767,7 @@ router.post('/campaigns', async (req, res) => {
   }
 });
 
-router.put('/campaigns/:id', async (req, res) => {
+router.put('/campaigns/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -814,7 +814,7 @@ router.put('/campaigns/:id', async (req, res) => {
   }
 });
 
-router.post('/campaigns/:id/duplicate', async (req, res) => {
+router.post('/campaigns/:id/duplicate', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const c = await queryOne('SELECT * FROM email_campaigns WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -935,7 +935,7 @@ router.post('/campaigns/:id/send', async (req, res) => {
   }
 });
 
-router.post('/campaigns/:id/pause', async (req, res) => {
+router.post('/campaigns/:id/pause', requireNumericParams('id'), async (req, res) => {
   try {
     await execute("UPDATE email_campaigns SET status = 'paused', updated_at = NOW() WHERE id = $1 AND workspace_id = $2", [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });
@@ -993,7 +993,7 @@ router.get('/campaigns/:id/recipients', requireNumericParams('id'), async (req, 
   }
 });
 
-router.delete('/campaigns/:id', async (req, res) => {
+router.delete('/campaigns/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -1042,7 +1042,7 @@ router.post('/automations', async (req, res) => {
   }
 });
 
-router.put('/automations/:id', async (req, res) => {
+router.put('/automations/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM email_automations WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -1073,7 +1073,7 @@ router.put('/automations/:id', async (req, res) => {
   }
 });
 
-router.post('/automations/:id/toggle', async (req, res) => {
+router.post('/automations/:id/toggle', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM email_automations WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -1097,7 +1097,7 @@ router.post('/automations/:id/trigger', async (req, res) => {
   }
 });
 
-router.delete('/automations/:id', async (req, res) => {
+router.delete('/automations/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -1217,7 +1217,7 @@ router.post('/sequences/:id/enroll', async (req, res) => {
   }
 });
 
-router.post('/sequences/:id/toggle', async (req, res) => {
+router.post('/sequences/:id/toggle', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM email_sequences WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -1230,7 +1230,7 @@ router.post('/sequences/:id/toggle', async (req, res) => {
   }
 });
 
-router.delete('/sequences/:id', async (req, res) => {
+router.delete('/sequences/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -1283,7 +1283,7 @@ router.post('/followups/run', async (req, res) => {
   }
 });
 
-router.delete('/followups/:id', async (req, res) => {
+router.delete('/followups/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM email_followup_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });
@@ -1323,7 +1323,7 @@ router.post('/event-rules', async (req, res) => {
   }
 });
 
-router.put('/event-rules/:id', async (req, res) => {
+router.put('/event-rules/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM email_event_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -1364,7 +1364,7 @@ router.post('/event-rules/trigger', async (req, res) => {
   }
 });
 
-router.delete('/event-rules/:id', async (req, res) => {
+router.delete('/event-rules/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM email_event_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });
@@ -1407,7 +1407,7 @@ router.post('/tasks', async (req, res) => {
   }
 });
 
-router.patch('/tasks/:id', async (req, res) => {
+router.patch('/tasks/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const { status, priority, assigned_to } = req.body;
     await execute(
@@ -1422,7 +1422,7 @@ router.patch('/tasks/:id', async (req, res) => {
   }
 });
 
-router.delete('/tasks/:id', async (req, res) => {
+router.delete('/tasks/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM email_tasks WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });

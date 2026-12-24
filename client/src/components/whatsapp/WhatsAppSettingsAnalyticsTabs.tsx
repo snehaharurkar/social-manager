@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { api, getApiBase } from '../../api';
 import type { WhatsAppAccount } from '../../types';
+import { WhatsAppPartnerPanel } from './WhatsAppPartnerPanel';
 
 interface OverviewProps {
   accounts: WhatsAppAccount[];
@@ -89,7 +90,7 @@ export const WhatsAppOverviewTab: React.FC<OverviewProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-600 font-mono">{a.phone_number ? `+${a.phone_number}` : a.phone_number_id || 'Pending Phone ID'}</p>
-                  <p className="text-[10px] text-slate-400">Mode: Official Meta Cloud API</p>
+                  <p className="text-[10px] text-slate-400">Mode: {a.bsp ? `${a.bsp.label} (partner service)` : 'Official Meta Cloud API'}</p>
                 </div>
               ))}
             </div>
@@ -321,7 +322,7 @@ export const WhatsAppSettingsTab: React.FC<{
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {a.business_name ? `${a.business_name} · ` : ''}
-                      {a.phone_number ? `+${a.phone_number}` : (a.phone_number_id || 'Unlinked')} · Mode: Official Meta Cloud API
+                      {a.phone_number ? `+${a.phone_number}` : (a.phone_number_id || 'Unlinked')} · Mode: {a.bsp ? `${a.bsp.label} (partner service)` : 'Official Meta Cloud API'}
                     </p>
                   </div>
 
@@ -370,7 +371,9 @@ export const WhatsAppSettingsTab: React.FC<{
             ))}
           </div>
 
-          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 space-y-4 text-xs h-fit">
+          <div className="lg:col-span-5 space-y-4">
+          <WhatsAppPartnerPanel accounts={accounts} onReloadAccounts={onReloadAccounts} onNotify={onNotify} />
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4 text-xs h-fit">
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-emerald-600" /> Centralized Meta Cloud API Settings
             </h3>
@@ -391,6 +394,7 @@ export const WhatsAppSettingsTab: React.FC<{
             >
               <Plus className="w-4 h-4" /> Configure / Add Business Number in Main Settings
             </button>
+          </div>
           </div>
         </div>
       )}
@@ -415,8 +419,8 @@ export const WhatsAppSettingsTab: React.FC<{
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900">Create / Edit Template</h3>
               {activeAcct && (
-                <button type="button" onClick={() => api.syncWhatsAppTemplates(activeAcct.id).then((r) => { onNotify('ok', `Synced ${r.syncedCount} Meta templates.`); loadTemplates(); }).catch((e) => onNotify('err', e.message))} className="px-2.5 py-1 border border-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1">
-                  <RefreshCw className="w-3 h-3" /> Sync from Meta
+                <button type="button" onClick={() => api.syncWhatsAppTemplates(activeAcct.id).then((r) => { onNotify('ok', `Synced ${r.syncedCount} ${activeAcct.bsp?.label || 'Meta'} templates.`); loadTemplates(); }).catch((e) => onNotify('err', e.message))} className="px-2.5 py-1 border border-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1">
+                  <RefreshCw className="w-3 h-3" /> Sync from {activeAcct.bsp?.label || 'Meta'}
                 </button>
               )}
             </div>
@@ -448,7 +452,7 @@ export const WhatsAppSettingsTab: React.FC<{
                 </div>
                 <p className="text-xs text-slate-700 bg-slate-50 p-2.5 rounded-xl">{t.body_text}</p>
                 <div className="flex justify-end gap-2">
-                  {t.status === 'LOCAL_DRAFT' && (
+                  {t.status === 'LOCAL_DRAFT' && !accounts.find((a) => a.id === t.account_id)?.bsp && (
                     <button type="button" onClick={() => api.submitWhatsAppTemplate(t.id).then(loadTemplates).catch((e) => onNotify('err', e.message))} className="px-2.5 py-1 bg-indigo-600 text-white rounded-lg text-[11px] font-semibold">
                       Submit to Meta
                     </button>

@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const { query, queryOne, execute, parseJsonField, decryptChannelRow, getSetting, setSetting, logActivity } = require('../db');
 const { DEFAULT_WORKSPACE_ID } = require('../services/requestContext');
@@ -357,7 +358,7 @@ router.post('/destinations', async (req, res) => {
   }
 });
 
-router.put('/destinations/:id', async (req, res) => {
+router.put('/destinations/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM telegram_destinations WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
@@ -391,7 +392,7 @@ router.put('/destinations/:id', async (req, res) => {
   }
 });
 
-router.post('/destinations/:id/test', async (req, res) => {
+router.post('/destinations/:id/test', requireNumericParams('id'), async (req, res) => {
   const wsId = req.user.workspaceId;
   try {
     const dest = await queryOne('SELECT * FROM telegram_destinations WHERE id = $1 AND workspace_id = $2', [req.params.id, wsId]);
@@ -421,7 +422,7 @@ router.post('/destinations/:id/test', async (req, res) => {
   }
 });
 
-router.delete('/destinations/:id', async (req, res) => {
+router.delete('/destinations/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM telegram_destinations WHERE id = $1 AND workspace_id = $2', [req.params.id, req.user.workspaceId]);
     res.json({ success: true });
@@ -647,7 +648,7 @@ router.post('/leads', async (req, res) => {
   }
 });
 
-router.put('/leads/:id', async (req, res) => {
+router.put('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const { id } = req.params;
     const { first_name, status, tags, notes } = req.body;
@@ -667,7 +668,7 @@ router.put('/leads/:id', async (req, res) => {
   }
 });
 
-router.delete('/leads/:id', async (req, res) => {
+router.delete('/leads/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { id } = req.params;
@@ -1147,7 +1148,7 @@ router.post('/commands', async (req, res) => {
   }
 });
 
-router.put('/commands/:id', async (req, res) => {
+router.put('/commands/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { id } = req.params;
@@ -1170,7 +1171,7 @@ router.put('/commands/:id', async (req, res) => {
   }
 });
 
-router.delete('/commands/:id', async (req, res) => {
+router.delete('/commands/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM telegram_commands WHERE id = $1 AND workspace_id = $2', [req.params.id, req.user.workspaceId]);
     res.json({ success: true });
@@ -1292,7 +1293,7 @@ router.post('/scheduled', async (req, res) => {
   }
 });
 
-router.delete('/scheduled/:id', async (req, res) => {
+router.delete('/scheduled/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM telegram_scheduled_messages WHERE id = $1 AND workspace_id = $2', [req.params.id, req.user.workspaceId]);
     res.json({ success: true });
@@ -1301,7 +1302,7 @@ router.delete('/scheduled/:id', async (req, res) => {
   }
 });
 
-router.post('/scheduled/:id/run-now', async (req, res) => {
+router.post('/scheduled/:id/run-now', requireNumericParams('id'), async (req, res) => {
   try {
     const out = await dispatchScheduledTelegramMessageById(req.params.id, { force: true, workspaceId: req.user.workspaceId });
     res.json({ success: true, ...out });
@@ -1568,7 +1569,7 @@ router.post('/drafts', async (req, res) => {
   }
 });
 
-router.put('/drafts/:id', async (req, res) => {
+router.put('/drafts/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const draftId = Number(req.params.id);
@@ -1604,7 +1605,7 @@ router.put('/drafts/:id', async (req, res) => {
   }
 });
 
-router.delete('/drafts/:id', async (req, res) => {
+router.delete('/drafts/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM telegram_message_drafts WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });

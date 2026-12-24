@@ -8,6 +8,7 @@ const {
   buildDefaultMessagingSettings,
   buildDefaultEcommerceConfig
 } = require('./whatsappSchema');
+const { isBspAccount, describeAccountRow, readSecrets } = require('./whatsappBsp');
 
 const GRAPH_BASE = 'https://graph.facebook.com/v20.0';
 const REQUIRED_WHATSAPP_PERMISSIONS = [
@@ -21,11 +22,27 @@ function formatPhoneNumber(rawPhone) {
   return String(rawPhone).replace(/[^0-9]/g, '');
 }
 
+/** Decrypted secrets of a row. Partner (BSP) secrets are kept apart so they never reach a Meta call. */
+function decryptAccountSecrets(row) {
+  if (isBspAccount(row)) {
+    return {
+      accessToken: '',
+      appSecret: '',
+      bspSecrets: readSecrets(row),
+      bspWebhookSecret: decryptSecret(row.app_secret_enc),
+      bspWebhookToken: row.verify_token
+    };
+  }
+  return { accessToken: decryptSecret(row.access_token_enc), appSecret: decryptSecret(row.app_secret_enc) };
+}
+
 function sanitizeAccount(row) {
   if (!row) return null;
+  const bsp = describeAccountRow(row);
   const aiConfig = { ...buildDefaultAiConfig(), ...parseJsonField(row.ai_config_json, {}) };
   const welcomeConfig = { ...buildDefaultWelcomeConfig(), ...parseJsonField(row.welcome_config_json, {}) };
-  const messagingSettings = { ...buildDefaultMessagingSettings(), ...parseJsonField(row.messaging_settings_json, {}) };
+  const { bsp: _bspSettings, ...storedMessaging } = parseJsonField(row.messaging_settings_json, {});
+  const messagingSettings = { ...buildDefaultMessagingSettings(), ...storedMessaging };
   const ecommerceConfig = { ...buildDefaultEcommerceConfig(), ...parseJsonField(row.ecommerce_config_json, {}) };
   const businessProfile = parseJsonField(row.business_profile_json, {});
   const permissions = parseJsonField(row.permissions_json, []);
@@ -37,12 +54,14 @@ function sanitizeAccount(row) {
     account_name: row.account_name,
     business_name: row.business_name || '',
     phone_number: row.phone_number || '',
-    connection_type: 'cloud_api',
+    connection_type: bsp ? row.connection_type : 'cloud_api',
+    ...(bsp ? { bsp } : {}),
     meta_app_id: row.meta_app_id || '',
     embedded_signup_config_id: row.embedded_signup_config_id || '',
     phone_number_id: row.phone_number_id || '',
     waba_id: row.waba_id || '',
-    verify_token: row.verify_token || 'social_manager_wa_token',
+    // A partner account's token is part of its webhook address, so it is only given out on request.
+    verify_token: bsp ? '' : row.verify_token || 'social_manager_wa_token',
     hasAccessToken: Boolean(row.access_token_enc),
     hasAppSecret: Boolean(row.app_secret_enc),
     maskedAccessToken: row.access_token_enc ? '••••••••••••••••' : '',
@@ -82,11 +101,7 @@ async function getWhatsAppAccount(id, { includeSecrets = false, workspaceId = nu
     : await queryOne('SELECT * FROM whatsapp_accounts WHERE id = $1', [id]);
   if (!row) return null;
   if (!includeSecrets) return sanitizeAccount(row);
-  return {
-    ...sanitizeAccount(row),
-    accessToken: decryptSecret(row.access_token_enc),
-    appSecret: decryptSecret(row.app_secret_enc)
-  };
+  return { ...sanitizeAccount(row), ...decryptAccountSecrets(row) };
 }
 
 async function resolveWhatsAppAccount(accountId = null, phoneNumberId = null, workspaceId = null) {
@@ -120,11 +135,7 @@ async function resolveWhatsAppAccount(accountId = null, phoneNumberId = null, wo
     );
   }
   if (!row) return null;
-  return {
-    ...sanitizeAccount(row),
-    accessToken: decryptSecret(row.access_token_enc),
-    appSecret: decryptSecret(row.app_secret_enc)
-  };
+  return { ...sanitizeAccount(row), ...decryptAccountSecrets(row) };
 }
 
 async function saveWhatsAppAccount(payload = {}, workspaceId = null) {
@@ -165,6 +176,9 @@ async function saveWhatsAppAccount(payload = {}, workspaceId = null) {
     : null;
   if (existing && existing.workspace_id !== wsId) {
     throw new Error('Account belongs to another workspace.');
+  }
+  if (isBspAccount(existing)) {
+    throw new Error('This account is connected through a partner service. Edit it in the partner settings.');
   }
 
   const effectivePhoneId = cleanPhoneId || existing?.phone_number_id || '';
@@ -288,7 +302,8 @@ async function updateAccountConfigs(accountId, updates = {}, workspaceId = null)
   const existing = await queryOne('SELECT * FROM whatsapp_accounts WHERE id = $1 AND workspace_id = $2', [accountId, wsId]);
   if (!existing) throw new Error('WhatsApp account not found.');
 
-  if (updates.connection_type && updates.connection_type !== 'cloud_api') {
+  const isBsp = isBspAccount(existing);
+  if (updates.connection_type && updates.connection_type !== (isBsp ? existing.connection_type : 'cloud_api')) {
     throw new Error('Unofficial WhatsApp Web QR connections are disabled. Use Official Meta Business Cloud API.');
   }
 
@@ -306,10 +321,12 @@ async function updateAccountConfigs(accountId, updates = {}, workspaceId = null)
     ...parseJsonField(existing.welcome_config_json, {}),
     ...(updates.welcomeConfig || {})
   });
+  const existingMessaging = parseJsonField(existing.messaging_settings_json, {});
+  const { bsp: _ignoredBsp, ...messagingUpdates } = updates.messagingSettings || {};
   const nextMsg = JSON.stringify({
     ...buildDefaultMessagingSettings(),
-    ...parseJsonField(existing.messaging_settings_json, {}),
-    ...(updates.messagingSettings || {})
+    ...existingMessaging,
+    ...messagingUpdates
   });
   const nextEcom = JSON.stringify({
     ...buildDefaultEcommerceConfig(),
@@ -328,7 +345,7 @@ async function updateAccountConfigs(accountId, updates = {}, workspaceId = null)
          embedded_signup_config_id = COALESCE($7, embedded_signup_config_id),
          verify_token = COALESCE($8, verify_token),
          is_default = COALESCE($9, is_default),
-         connection_type = 'cloud_api',
+         connection_type = $16,
          ai_config_json = $10::jsonb,
          welcome_config_json = $11::jsonb,
          messaging_settings_json = $12::jsonb,
@@ -339,18 +356,19 @@ async function updateAccountConfigs(accountId, updates = {}, workspaceId = null)
       updates.account_name !== undefined ? String(updates.account_name).trim() : null,
       updates.business_name !== undefined ? String(updates.business_name).trim() : null,
       updates.phone_number !== undefined ? formatPhoneNumber(updates.phone_number) : null,
-      updates.phone_number_id !== undefined ? String(updates.phone_number_id).trim() : null,
+      updates.phone_number_id !== undefined && !isBsp ? String(updates.phone_number_id).trim() : null,
       updates.waba_id !== undefined ? String(updates.waba_id).trim() : null,
       updates.meta_app_id !== undefined ? String(updates.meta_app_id).trim() : null,
       updates.embedded_signup_config_id !== undefined ? String(updates.embedded_signup_config_id).trim() : null,
-      updates.verify_token !== undefined ? String(updates.verify_token).trim() : null,
+      updates.verify_token !== undefined && !isBsp ? String(updates.verify_token).trim() : null,
       updates.is_default !== undefined ? (updates.is_default ? 1 : 0) : null,
       nextAi,
       nextWelcome,
       nextMsg,
       nextEcom,
       accountId,
-      wsId
+      wsId,
+      isBsp ? existing.connection_type : 'cloud_api'
     ]
   );
 
@@ -361,6 +379,7 @@ async function testWhatsAppAccount(accountId, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const acct = await getWhatsAppAccount(accountId, { includeSecrets: true, workspaceId: wsId });
   if (!acct) throw new Error('WhatsApp account not found.');
+  if (isBspAccount(acct)) return require('./whatsappBsp/accounts').testBspAccount(acct.id, wsId);
 
   if (!acct.phone_number_id || !acct.accessToken) {
     const errMsg = 'Phone Number ID and Permanent Access Token are required.';
@@ -518,6 +537,8 @@ async function testWhatsAppAccount(accountId, workspaceId = null) {
 
 async function reconnectWhatsAppAccount(accountId, credentials = {}, workspaceId = null) {
   const wsId = getCurrentWorkspaceId(workspaceId);
+  const current = await getWhatsAppAccount(accountId, { workspaceId: wsId });
+  if (isBspAccount(current)) return await testWhatsAppAccount(accountId, wsId);
   const saved = await saveWhatsAppAccount({ ...credentials, id: accountId }, wsId);
   if (credentials.verifyOnReconnect === false) {
     return { success: true, account: saved };
@@ -529,6 +550,7 @@ async function verifyWhatsAppWebhookSubscription(accountId, { subscribeOnMeta = 
   const wsId = getCurrentWorkspaceId(workspaceId);
   const acct = await getWhatsAppAccount(accountId, { includeSecrets: true, workspaceId: wsId });
   if (!acct) throw new Error('WhatsApp account not found.');
+  if (isBspAccount(acct)) return require('./whatsappBsp/accounts').describeBspWebhookStatus(acct.id, wsId);
 
   if (!acct.verify_token || !String(acct.verify_token).trim()) {
     await execute(

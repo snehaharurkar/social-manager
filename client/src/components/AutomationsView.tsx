@@ -42,7 +42,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
 
   // Form State
   const [name, setName] = useState('');
-  const [platform, setPlatform] = useState<'all' | 'youtube' | 'instagram' | 'telegram'>('all');
+  const [platform, setPlatform] = useState<'all' | 'youtube' | 'instagram' | 'facebook' | 'telegram'>('all');
   const [triggerType, setTriggerType] = useState<'contains' | 'exact' | 'starts_with' | 'regex'>('contains');
   const [keywords, setKeywords] = useState('');
   const [replyTemplate, setReplyTemplate] = useState('');

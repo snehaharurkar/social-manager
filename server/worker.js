@@ -24,6 +24,7 @@ const { handleMissionJob } = require('./jobs/handlers/missionJobsHandler');
 const { handleCommentEngagementJob } = require('./jobs/handlers/commentJobsHandler');
 const { handleKnowledgeIngestionJob } = require('./services/knowledge/ingestion');
 const { recoverStalledMissions } = require('./services/missionRecovery');
+const { handleDailyJobsJob } = require('./services/dailyJobs/pipeline');
 
 const SINGLETON_POLLER_ADVISORY_LOCK_KEY = 7712301;
 
@@ -41,7 +42,8 @@ const WORKER_QUEUES = [
   QUEUES.WEBHOOK_OUTBOX,
   QUEUES.OUTBOX_SWEEPER,
   QUEUES.AGENT_MISSIONS,
-  QUEUES.KNOWLEDGE_INGESTION
+  QUEUES.KNOWLEDGE_INGESTION,
+  QUEUES.DAILY_JOBS
 ];
 
 function getWorkerId() {
@@ -163,6 +165,7 @@ async function startWorker() {
   registerQueueHandler(boss, QUEUES.AGENT_MISSIONS, { batchSize: 2 }, handleMissionJob);
   registerQueueHandler(boss, QUEUES.COMMENT_ENGAGEMENT, { batchSize: 2 }, handleCommentEngagementJob);
   registerQueueHandler(boss, QUEUES.KNOWLEDGE_INGESTION, { batchSize: 1 }, handleKnowledgeIngestionJob);
+  registerQueueHandler(boss, QUEUES.DAILY_JOBS, { batchSize: 1 }, handleDailyJobsJob);
 
   // Register DB-backed recurring schedules in PostgreSQL via pg-boss
   await boss.schedule(QUEUES.SOCIAL_PUBLISH, '* * * * *', { cronSweep: true }, { tz: 'UTC' });
@@ -174,6 +177,8 @@ async function startWorker() {
   await boss.schedule(QUEUES.TELEGRAM_SCHEDULED, '* * * * *', { cronSweep: true }, { tz: 'UTC' });
   await boss.schedule(QUEUES.OUTBOX_SWEEPER, '* * * * *', { cronSweep: true }, { tz: 'UTC' });
   await boss.schedule(QUEUES.AGENT_MISSIONS, '*/2 * * * *', { cronSweep: true }, { tz: 'UTC' });
+  // Daily jobs: checks every 5 minutes whether a workspace's run time (default 06:00 IST) has come.
+  await boss.schedule(QUEUES.DAILY_JOBS, '*/5 * * * *', { cronSweep: true }, { tz: 'UTC' });
 
   // Recover any outbox events left pending while workers were offline
   await sweepPendingOutboxEvents({ limit: 50, enqueue: true }).catch((err) => {

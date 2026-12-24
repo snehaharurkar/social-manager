@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const { query, queryOne, execute, logActivity } = require('../db');
 const { polishReplyWithAi } = require('../services/ai');
@@ -81,7 +82,7 @@ router.post('/', async (req, res) => {
   }
 });
 
-router.put('/:id', async (req, res) => {
+router.put('/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const { id } = req.params;
@@ -126,7 +127,7 @@ router.put('/:id', async (req, res) => {
   }
 });
 
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const info = await execute('DELETE FROM rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);

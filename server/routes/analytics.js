@@ -478,7 +478,7 @@ router.get('/command-centre', async (req, res) => {
     const rawGranularity = String(req.query.granularity || 'daily').toLowerCase();
     const granularity = ['daily', 'weekly', 'monthly'].includes(rawGranularity) ? rawGranularity : 'daily';
     const rawPlatform = String(req.query.platform || 'all').toLowerCase();
-    const platform = ['all', 'youtube', 'instagram', 'telegram'].includes(rawPlatform) ? rawPlatform : 'all';
+    const platform = ['all', 'youtube', 'instagram', 'facebook', 'telegram'].includes(rawPlatform) ? rawPlatform : 'all';
 
     const days = range === '7d' ? 7 : range === '90d' ? 90 : 30;
     const platFilterSql = platform === 'all' ? '' : ' AND platform = $3';
@@ -500,6 +500,7 @@ router.get('/command-centre', async (req, res) => {
     const byPlatformCounts = {
       youtube: channelRows.filter(c => c.platform === 'youtube').length,
       instagram: channelRows.filter(c => c.platform === 'instagram').length,
+      facebook: channelRows.filter(c => c.platform === 'facebook').length,
       telegram: channelRows.filter(c => c.platform === 'telegram').length,
       whatsapp: whatsappRows.filter(w => w.status === 'active').length
     };
@@ -616,6 +617,7 @@ router.get('/command-centre', async (req, res) => {
               COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
               COUNT(*) FILTER (WHERE status = 'published' AND platform = 'youtube')::int AS youtube,
               COUNT(*) FILTER (WHERE status = 'published' AND platform = 'instagram')::int AS instagram,
+              COUNT(*) FILTER (WHERE status = 'published' AND platform = 'facebook')::int AS facebook,
               COUNT(*) FILTER (WHERE status = 'published' AND platform = 'telegram')::int AS telegram
        FROM scheduled_posts
        WHERE workspace_id = $1 AND COALESCE(is_draft, 0) = 0
@@ -636,6 +638,7 @@ router.get('/command-centre', async (req, res) => {
         pending: r?.pending || 0,
         youtube: r?.youtube || 0,
         instagram: r?.instagram || 0,
+        facebook: r?.facebook || 0,
         telegram: r?.telegram || 0
       };
     });
@@ -661,7 +664,7 @@ router.get('/command-centre', async (req, res) => {
       const row = distRows.find(r => r.platform === pk);
       const count = row?.total_posts || 0;
       const publishedCnt = row?.published_posts || 0;
-      const label = pk === 'youtube' ? 'YouTube' : pk === 'instagram' ? 'Instagram' : pk === 'telegram' ? 'Telegram' : pk;
+      const label = pk === 'youtube' ? 'YouTube' : pk === 'instagram' ? 'Instagram' : pk === 'facebook' ? 'Facebook' : pk === 'telegram' ? 'Telegram' : pk;
       return {
         platform: pk,
         label,
@@ -945,6 +948,8 @@ router.get('/command-centre', async (req, res) => {
     const ytCommentsCount = (await safeQueryOne(`SELECT COUNT(*)::int AS c FROM comments WHERE workspace_id = $1 AND platform = 'youtube' AND created_at >= NOW() - ($2::int * INTERVAL '1 day')`, [wsId, days]))?.c || 0;
     const igCommentsCount = (await safeQueryOne(`SELECT COUNT(*)::int AS c FROM comments WHERE workspace_id = $1 AND platform = 'instagram' AND created_at >= NOW() - ($2::int * INTERVAL '1 day')`, [wsId, days]))?.c || 0;
 
+    const fbCommentsCount = (await safeQueryOne(`SELECT COUNT(*)::int AS c FROM social_comments WHERE workspace_id = $1 AND platform = 'facebook' AND is_own_reply = FALSE AND created_at >= NOW() - ($2::int * INTERVAL '1 day')`, [wsId, days]))?.c || 0;
+
     const latestPublishedByPlatformRows = await safeQuery(
       `SELECT DISTINCT ON (platform) platform, id, title, content, published_at, scheduled_at, published_url
        FROM scheduled_posts
@@ -1002,6 +1007,23 @@ router.get('/command-centre', async (req, res) => {
         recentPost: latestPubMap.get('instagram') || null,
         availabilityNote: 'Likes/reach require Meta Insights permissions'
       },
+      // Listed once a Page is connected or has posts, so workspaces without Facebook see no empty row.
+      ...(byPlatformCounts.facebook > 0 || postStatsMap.has('facebook') ? [{
+        platform: 'facebook',
+        label: 'Facebook',
+        connectedAccounts: byPlatformCounts.facebook,
+        accountNames: channelRows.filter(c => c.platform === 'facebook').map(c => c.custom_label || c.display_name),
+        publishedPosts: postStatsMap.get('facebook')?.published || 0,
+        failedPosts: postStatsMap.get('facebook')?.failed || 0,
+        pendingPosts: postStatsMap.get('facebook')?.pending || 0,
+        engagementMetricLabel: 'Comments',
+        engagementValue: byPlatformCounts.facebook > 0 ? fbCommentsCount : null,
+        commentsCount: fbCommentsCount,
+        messagesCount: 0,
+        leadsCount: 0,
+        recentPost: latestPubMap.get('facebook') || null,
+        availabilityNote: 'Likes and reach are not collected yet'
+      }] : []),
       {
         platform: 'telegram',
         label: 'Telegram',

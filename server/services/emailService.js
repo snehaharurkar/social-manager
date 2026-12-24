@@ -175,6 +175,27 @@ async function getPublicBaseOrigin(workspaceId = null) {
   return origin;
 }
 
+/**
+ * Where "Unsubscribe" points. With a public https address it is the app's one-click page. While the
+ * app only runs on a private computer that page cannot open for readers, so it becomes a reply
+ * email that syncEmailAccount recognises (see parseUnsubscribeRequest).
+ */
+function unsubscribeTarget({ publicOrigin, token, recipient, accountEmail }) {
+  const isPublic = /^https:\/\//i.test(publicOrigin) && !/^https:\/\/(localhost|127\.|10\.|192\.168\.)/i.test(publicOrigin);
+  if (isPublic || !isValidEmailAddress(accountEmail)) {
+    return token
+      ? `${publicOrigin}/api/email/unsubscribe/${encodeURIComponent(token)}`
+      : `${publicOrigin}/api/email/unsubscribe?email=${encodeURIComponent(recipient)}`;
+  }
+  return `mailto:${accountEmail}?subject=${encodeURIComponent(token ? `Unsubscribe ${token}` : 'Unsubscribe')}`;
+}
+
+/** Returns { token } when an incoming email asks to unsubscribe, otherwise null. */
+function parseUnsubscribeRequest(subject) {
+  const match = String(subject || '').trim().match(/^unsubscribe(?:\s+([A-Za-z0-9_-]{8,128}))?$/i);
+  return match ? { token: match[1] || null } : null;
+}
+
 function rewriteTrackingLinksAndPixel(html = '', token, { trackOpens = true, trackClicks = true, baseOrigin = 'http://localhost:5000' } = {}) {
   if (!token) return html;
   let updated = String(html || '');
@@ -342,11 +363,12 @@ async function sendEmailMessage({
     ...variables
   };
 
-  if (contactRow?.unsubscribe_token) {
-    mergedVars.unsubscribe_url = `${publicOrigin}/api/email/unsubscribe/${encodeURIComponent(contactRow.unsubscribe_token)}`;
-  } else {
-    mergedVars.unsubscribe_url = `${publicOrigin}/api/email/unsubscribe?email=${encodeURIComponent(primaryRecipient)}`;
-  }
+  mergedVars.unsubscribe_url = unsubscribeTarget({
+    publicOrigin,
+    token: contactRow?.unsubscribe_token,
+    recipient: primaryRecipient,
+    accountEmail: account.email_address
+  });
 
   const finalSubject = renderTemplateVariables(subject || '(No Subject)', mergedVars);
   let finalHtml = renderTemplateVariables(bodyHtml || '', mergedVars);
@@ -655,6 +677,15 @@ async function syncEmailAccount(accountId, { maxResults = 25, workspaceId = null
       insertedCount++;
       const newMsgId = Number(inserted.id);
 
+      const unsubscribe = m.direction === 'inbound' && !isBounce ? parseUnsubscribeRequest(m.subject) : null;
+      if (unsubscribe) {
+        // The token finds the address we wrote to, even when the reply comes from another one.
+        const tokenContact = unsubscribe.token
+          ? await queryOne('SELECT email FROM email_contacts WHERE workspace_id = $1 AND unsubscribe_token = $2', [wsId, unsubscribe.token])
+          : null;
+        await addEmailSuppression(tokenContact?.email || m.fromEmail, 'unsubscribed', 'reply_email', wsId);
+      }
+
       if (isBounce && m.bodyText) {
         const failedMatch = m.bodyText.match(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g) || [];
         const bouncedTarget = failedMatch.find((e) => e.toLowerCase() !== account.email_address.toLowerCase() && !/mailer-daemon|postmaster/i.test(e));
@@ -874,6 +905,8 @@ module.exports = {
   renderTemplateVariables,
   testEmailAccountConnection,
   sendEmailMessage,
+  unsubscribeTarget,
+  parseUnsubscribeRequest,
   syncEmailAccount,
   syncAllActiveEmailAccounts,
   processDueScheduledEmails,

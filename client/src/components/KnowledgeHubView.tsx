@@ -28,6 +28,7 @@ import type {
 } from '../knowledgeTypes';
 import { validateKnowledgeFiles } from '../knowledgeValidation';
 import { MultiFileUploader } from './MultiFileUploader';
+import { CourseCatalogPanel } from './CourseCatalogPanel';
 
 const PAGE_SIZE = 50;
 const MAX_DELETE_PER_REQUEST = 100;
@@ -35,6 +36,7 @@ const EMPTY_SOURCES: KnowledgeSource[] = [];
 const INTEGRATIONS = [
   { id: 'youtube', label: 'YouTube' },
   { id: 'instagram', label: 'Instagram' },
+  { id: 'facebook', label: 'Facebook' },
   { id: 'telegram', label: 'Telegram' },
   { id: 'whatsapp', label: 'WhatsApp' },
   { id: 'email', label: 'Email' }
@@ -718,6 +720,8 @@ export const KnowledgeHubView: React.FC = () => {
           );
         })}
       </section>
+
+      <CourseCatalogPanel onDocumentsChanged={() => { void loadSources(offset, false); }} />
 
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
         <div className="border-b border-slate-100 p-5 sm:p-6">

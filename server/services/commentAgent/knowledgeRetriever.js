@@ -8,6 +8,7 @@
 
 const { query, getSetting } = require('../../db');
 const { getCurrentWorkspaceId } = require('../requestContext');
+const courseCatalog = require('../knowledge/courseCatalog');
 
 const STOP_WORDS = new Set([
   'the', 'is', 'are', 'a', 'an', 'of', 'to', 'in', 'for', 'on', 'with', 'and', 'or', 'do', 'you',
@@ -108,7 +109,8 @@ async function retrieveBusinessKnowledge({
   postContext = '',
   limit = 6,
   minScore = 1.1,
-  sourceIds = null
+  sourceIds = null,
+  linkPlatform = 'comments'
 } = {}) {
   const wsId = getCurrentWorkspaceId(workspaceId);
   const combinedQuery = `${queryText || ''} ${postContext || ''}`.trim();
@@ -254,17 +256,37 @@ async function retrieveBusinessKnowledge({
   const contradictions = detectKnowledgeContradictions(scored);
   const staleWarnings = scored.filter((s) => s.isStale).map((s) => `Knowledge source "${s.title}" is older than 12 months.`);
 
-  const factsBlock = scored
-    .map((s) => `[Source ${s.id} | ${s.title} (${s.category})]: ${s.content}`)
-    .join('\n\n')
-    .slice(0, 4500);
+  // Shared course catalog and Knowledge Hub links (kept outside the 4500-char slice so
+  // a link the agent may share is never cut off).
+  let catalogFacts = '';
+  let links = [];
+  try {
+    [catalogFacts, links] = await Promise.all([
+      courseCatalog.buildCatalogFacts({ workspaceId: wsId, text: combinedQuery, maxCourses: 8 }),
+      courseCatalog.findRelevantLinks({ workspaceId: wsId, text: combinedQuery, platform: linkPlatform, limit: 3 })
+    ]);
+  } catch {
+    catalogFacts = '';
+    links = [];
+  }
+  const hasCatalogCourses = /\n- /.test(catalogFacts);
+
+  const factsBlock = [
+    links.length > 0 ? `[SHAREABLE LINKS]\n${courseCatalog.formatLinksBlock(links)}` : '',
+    hasCatalogCourses ? `[COURSE CATALOG]\n${catalogFacts.slice(0, 1500)}` : '',
+    scored
+      .map((s) => `[Source ${s.id} | ${s.title} (${s.category})]: ${s.content}`)
+      .join('\n\n')
+      .slice(0, 4500)
+  ].filter(Boolean).join('\n\n');
 
   return {
     workspaceId: wsId,
     brandDescription: brandDesc || '',
     sources: scored.map(({ content, ...meta }) => ({ ...meta, content })),
     factsBlock,
-    hasRelevantCoverage: scored.length > 0,
+    links: links.map(({ id, title, url, purpose, share_when: shareWhen }) => ({ id, title, url, purpose, shareWhen })),
+    hasRelevantCoverage: scored.length > 0 || links.length > 0 || hasCatalogCourses,
     contradictions,
     staleWarnings
   };

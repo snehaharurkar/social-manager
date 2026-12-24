@@ -179,6 +179,16 @@ if not errorlevel 1 (
     goto :pg_verified
 )
 
+REM --- Not reachable yet: start the local portable PostgreSQL if this PC has one (same as start.bat) ---
+if "!DB_PORT_IN_ENV!"=="5432" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%\server\scripts\startLocalPostgres.ps1" -Port 5432
+    node "%PROJECT_DIR%\server\scripts\verifyPostgresConnection.js" >nul 2>&1
+    if not errorlevel 1 (
+        echo [OK] Verified existing PostgreSQL connection.
+        goto :pg_verified
+    )
+)
+
 REM --- Existing .env failed initial connection check: only try Docker if .env points to Docker port and Docker is running ---
 if "!USES_5432!"=="1" (
     echo [ERROR] Could not connect to your existing PostgreSQL server on port 5432.

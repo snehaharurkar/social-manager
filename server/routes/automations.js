@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const { query, queryOne, execute, getSetting, setSetting, logAutomationExecution } = require('../db');
 const { ensureExtendedSchema } = require('../services/schemaUpgrades');
@@ -129,7 +130,7 @@ router.post('/notifications', async (req, res) => {
   }
 });
 
-router.put('/notifications/:id', async (req, res) => {
+router.put('/notifications/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -161,7 +162,7 @@ router.put('/notifications/:id', async (req, res) => {
   }
 });
 
-router.post('/notifications/:id/toggle', async (req, res) => {
+router.post('/notifications/:id/toggle', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const existing = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -174,7 +175,7 @@ router.post('/notifications/:id/toggle', async (req, res) => {
   }
 });
 
-router.post('/notifications/:id/test', async (req, res) => {
+router.post('/notifications/:id/test', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const rule = await queryOne('SELECT * FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), wsId]);
@@ -206,7 +207,7 @@ router.post('/notifications/:id/test', async (req, res) => {
   }
 });
 
-router.post('/notifications/logs/:logId/retry', async (req, res) => {
+router.post('/notifications/logs/:logId/retry', requireNumericParams('logId'), async (req, res) => {
   try {
     const result = await retryNotificationLog(Number(req.params.logId), req.user.workspaceId);
     res.json({ success: true, ...result });
@@ -215,7 +216,7 @@ router.post('/notifications/logs/:logId/retry', async (req, res) => {
   }
 });
 
-router.delete('/notifications/:id', async (req, res) => {
+router.delete('/notifications/:id', requireNumericParams('id'), async (req, res) => {
   try {
     await execute('DELETE FROM telegram_notification_rules WHERE id = $1 AND workspace_id = $2', [Number(req.params.id), req.user.workspaceId]);
     res.json({ success: true });

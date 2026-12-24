@@ -52,6 +52,41 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
+  // Username form (admin login name)
+  const [newUsername, setNewUsername] = useState('');
+  const [usernamePassword, setUsernamePassword] = useState('');
+
+  const handleChangeUsername = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNotice(null);
+    const clean = newUsername.trim().toLowerCase();
+    if (!clean || !usernamePassword) {
+      setNotice({ type: 'err', text: 'Enter the new username and your current password.' });
+      return;
+    }
+    if (!/^[a-z0-9_.-]{3,40}$/.test(clean)) {
+      setNotice({ type: 'err', text: 'Username must be 3-40 characters: letters, numbers, dot, dash or underscore.' });
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await api.changeUsername({ currentPassword: usernamePassword, newUsername: clean });
+      if (!res.success) {
+        setNotice({ type: 'err', text: res.error || 'Failed to change username.' });
+        return;
+      }
+      setNewUsername('');
+      setUsernamePassword('');
+      setNotice({ type: 'ok', text: res.message || 'Username updated.' });
+      if (res.user) onUserUpdated?.(res.user);
+      await loadAccountData();
+    } catch (err: any) {
+      setNotice({ type: 'err', text: err?.message || 'Failed to change username.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   // Workspace & invite form
   const [newWsName, setNewWsName] = useState('');
   const [inviteIdentifier, setInviteIdentifier] = useState('');
@@ -415,6 +450,45 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
                 {saving ? 'Saving...' : 'Save Profile'}
               </button>
             </div>
+          </form>
+        </div>
+      )}
+
+      {/* CHANGE USERNAME (admin login name) */}
+      {section === 'password' && (
+        <div className="bg-white border border-slate-200/80 rounded-2xl p-6 shadow-2xs max-w-xl mb-5">
+          <div className="mb-5 pb-4 border-b border-slate-100">
+            <h3 className="text-base font-bold text-slate-900">Change Username</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Current username: <span className="font-semibold text-slate-700">{user?.username || '-'}</span>. After changing it, sign in with the new username.
+            </p>
+          </div>
+          <form onSubmit={handleChangeUsername} className="space-y-4">
+            <div>
+              <label htmlFor="acc-new-username" className="block text-xs font-semibold text-slate-700 mb-1.5">New Username</label>
+              <input
+                id="acc-new-username"
+                type="text"
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value)}
+                autoComplete="username"
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs text-slate-900"
+              />
+            </div>
+            <PasswordStrengthField
+              id="acc-username-current-pw"
+              label="Current Password"
+              value={usernamePassword}
+              onChange={setUsernamePassword}
+              autoComplete="current-password"
+            />
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold transition"
+            >
+              {saving ? 'Updating...' : 'Update Username'}
+            </button>
           </form>
         </div>
       )}

@@ -76,7 +76,7 @@ function requestLoggerMiddleware(req, res, next) {
       workspaceId: req.user?.workspaceId || null,
       userId: req.user?.id || null,
       method: req.method,
-      path: req.originalUrl?.split('?')[0] || req.path,
+      path: (req.originalUrl?.split('?')[0] || req.path).replace(/(\/webhook\/bsp\/[^/]+)\/[^/]+/, '$1/[token]'),
       status: res.statusCode,
       durationMs
     });

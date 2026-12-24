@@ -15,6 +15,7 @@ const {
   retryKnowledgeSource
 } = require('../services/knowledge/ingestion');
 const { searchKnowledge } = require('../services/knowledge/retrieval');
+const courseCatalog = require('../services/knowledge/courseCatalog');
 const {
   MAX_DELETE_IDS,
   deleteKnowledgeSources,
@@ -155,6 +156,24 @@ router.post('/documents', parseUpload, async (req, res) => {
       channelId: req.body?.channelId,
       integrationScope
     });
+    // Optional: file the uploaded documents under a course category (AWS, GCP, ...).
+    const categoryId = String(req.body?.categoryId || '').trim();
+    if (categoryId && Array.isArray(result?.sources) && result.sources.length > 0) {
+      try {
+        await courseCatalog.setSourceCategories(
+          req.user.workspaceId,
+          result.sources.map((source) => source.id),
+          categoryId
+        );
+        result.categoryId = categoryId;
+      } catch (categoryError) {
+        logger.warn('knowledge_upload_category_failed', {
+          workspaceId: req.user.workspaceId,
+          errorCode: categoryError?.code || 'CATEGORY_TAG_FAILED'
+        });
+        result.categoryError = 'The documents were uploaded, but the course category could not be set.';
+      }
+    }
     return res.status(202).json({ success: true, batch: result });
   } catch (error) {
     const safeStatus = Number.isInteger(error?.statusCode) ? error.statusCode : statusForKnowledgeError(error);

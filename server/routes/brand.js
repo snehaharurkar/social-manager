@@ -1,4 +1,5 @@
 const express = require('express');
+const { requireNumericParams } = require('../middleware/validateParams');
 const router = express.Router();
 const { query, queryOne, execute, getSetting, setSetting, logActivity } = require('../db');
 
@@ -47,7 +48,7 @@ router.post('/knowledge', async (req, res) => {
   }
 });
 
-router.put('/knowledge/:id', async (req, res) => {
+router.put('/knowledge/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);
@@ -72,7 +73,7 @@ router.put('/knowledge/:id', async (req, res) => {
   }
 });
 
-router.delete('/knowledge/:id', async (req, res) => {
+router.delete('/knowledge/:id', requireNumericParams('id'), async (req, res) => {
   try {
     const wsId = req.user.workspaceId;
     const id = Number(req.params.id);

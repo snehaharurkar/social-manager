@@ -17,6 +17,7 @@ const aiService = require('./ai');
 const { resolveWorkspaceMediaFile } = require('./pathSecurity');
 const { wrapUntrustedData } = require('./promptGuard');
 const messagingKnowledge = require('./knowledge/messagingKnowledge');
+const courseCatalog = require('./knowledge/courseCatalog');
 const {
   TELEGRAM_TOPIC_DEFINITIONS,
   isCourseQuestion,
@@ -1499,7 +1500,20 @@ async function answerTelegramWithAi(userQuestion, senderName, chatId = null, bot
     };
   }
 
-  if (retrievedChunks.length === 0) {
+  // Shared course catalog facts and Knowledge Hub links relevant to the question.
+  let catalogFacts = '';
+  let relevantLinks = [];
+  try {
+    [catalogFacts, relevantLinks] = await Promise.all([
+      courseCatalog.buildCatalogFacts({ workspaceId: wsId, text: userQuestion }),
+      courseCatalog.findRelevantLinks({ workspaceId: wsId, text: userQuestion, platform: 'telegram', limit: 3 })
+    ]);
+  } catch (err) {
+    logger.warn('telegram_catalog_context_failed', { workspaceId: wsId, errorCode: err.code || null });
+  }
+  const hasCatalogContext = relevantLinks.length > 0 || /\n- /.test(catalogFacts);
+
+  if (retrievedChunks.length === 0 && !hasCatalogContext) {
     logger.info('telegram_ai_fallback', {
       workspaceId: wsId,
       botChannelId: botChannelId || null,
@@ -1539,7 +1553,15 @@ async function answerTelegramWithAi(userQuestion, senderName, chatId = null, bot
       ? messagingKnowledge.cleanPdfArtifactText(chunk.content)
       : chunk.content)
     .join('\n\n');
-  const combinedKb = wrapUntrustedData('internal_reference_info', hubText, { maxLength: 6000 });
+  const catalogText = [
+    catalogFacts ? `COURSE CATALOG:\n${catalogFacts}` : '',
+    relevantLinks.length > 0 ? `SHAREABLE LINKS:\n${courseCatalog.formatLinksBlock(relevantLinks)}` : ''
+  ].filter(Boolean).join('\n\n');
+  const combinedKb = wrapUntrustedData(
+    'internal_reference_info',
+    catalogText ? `${catalogText}\n\n${hubText}` : hubText,
+    { maxLength: 7500 }
+  );
 
   const brandTone = (await getSetting('BRAND_TONE', wsId)) || '';
 
@@ -1555,6 +1577,7 @@ Rules:
 - NEVER invent fees, batch schedules, timings, discounts, certifications, placement guarantees, or contact details not explicitly present below.
 - If the user asks about fees/pricing/installments and exact tuition numbers are not explicitly stated, answer ONLY with: "For course fee details, please connect with our admissions team. Our team will help you with the latest fee structure and available payment options."
 - If the user asks about class timings/batch schedules and exact schedule times are not explicitly stated, answer ONLY with: "For the latest batch schedules and class timings, please contact our admissions team."
+- When the user asks for a link, website, registration/enrolment page, demo, or brochure, include the matching URL from SHAREABLE LINKS (or a course page from COURSE CATALOG) exactly as written, choosing by its "Share when" note. Never invent or alter URLs.
 - If the reference information does not contain the answer to the user's question at all, respond ONLY with "[FALLBACK]".
 
 VERIFIED REFERENCE INFORMATION:
@@ -1759,8 +1782,160 @@ function addTelegramConversationNavigation(markupInput) {
   };
 }
 
-async function getTelegramMainMenuMarkup(_botChannelId, _workspaceId, _configuredMarkup = null) {
-  return buildTelegramMainMenuMarkup();
+// Shared course catalog menu: the workspace's main course categories (AWS, GCP, ...)
+// two per row, then the general enquiry options. Every bot of the workspace shows the
+// same menu. Falls back to the fixed menu above when no category is set up.
+const TELEGRAM_CATALOG_FOOTER_ROWS = [
+  [
+    { text: '💰 Fees', callback_data: 'menu:fees_payment' },
+    { text: '💻 Online Classes', callback_data: 'menu:online_classes' }
+  ],
+  [
+    { text: '🕒 Class Timings', callback_data: 'menu:class_timings' },
+    { text: '🏢 About Company', callback_data: 'menu:about_company' }
+  ],
+  [
+    { text: '👤 Talk to Human', callback_data: 'cmd_human' },
+    { text: '🌐 Explore All Courses', url: VIRAJETECH_PORTAL_URL }
+  ]
+];
+
+function buildTelegramCategoryRows(categories = []) {
+  const rows = [];
+  for (let i = 0; i < categories.length; i += 2) {
+    rows.push(categories.slice(i, i + 2).map((c) => ({
+      text: truncateUtf8Bytes(`${c.emoji ? `${c.emoji} ` : ''}${c.name}`, 60),
+      callback_data: `cat:${c.id}`
+    })));
+  }
+  return rows;
+}
+
+async function listTelegramCatalogCategories(workspaceId) {
+  try {
+    return await courseCatalog.listCategories(workspaceId, { activeOnly: true });
+  } catch (err) {
+    logger.warn('telegram_catalog_categories_unavailable', { workspaceId, errorCode: err.code || null });
+    return [];
+  }
+}
+
+async function buildWorkspaceMainMenuMarkup(workspaceId) {
+  const categories = workspaceId ? await listTelegramCatalogCategories(workspaceId) : [];
+  if (categories.length === 0) return buildTelegramMainMenuMarkup();
+  return {
+    inline_keyboard: [
+      ...buildTelegramCategoryRows(categories),
+      ...TELEGRAM_CATALOG_FOOTER_ROWS.map((row) => row.map((btn) => ({ ...btn })))
+    ]
+  };
+}
+
+async function getTelegramMainMenuMarkup(_botChannelId, workspaceId = null, _configuredMarkup = null) {
+  return buildWorkspaceMainMenuMarkup(workspaceId);
+}
+
+/**
+ * One step of the shared course catalog flow. Returns { text, replyMarkup, type, ... }
+ * or null when the workspace has no catalog (the caller then uses the older flow).
+ *   step.kind = 'categories' | 'category' | 'course'
+ */
+async function buildTelegramCatalogStep(workspaceId, step) {
+  const e = escapeTelegramHtml;
+  const mainMenuBtn = { text: '🏠 Main Menu', callback_data: 'cmd_menu' };
+  if (step.kind === 'categories') {
+    const categories = await listTelegramCatalogCategories(workspaceId);
+    if (categories.length === 0) return null;
+    return {
+      type: 'catalog_categories',
+      text: 'Please choose a course category:',
+      replyMarkup: { inline_keyboard: [...buildTelegramCategoryRows(categories), [mainMenuBtn]] },
+      categoriesCount: categories.length
+    };
+  }
+
+  if (step.kind === 'category') {
+    const offerings = await courseCatalog.getCategoryOfferings(workspaceId, step.categoryId);
+    if (!offerings) {
+      const categories = await listTelegramCatalogCategories(workspaceId);
+      if (categories.length === 0) return null;
+      return {
+        type: 'catalog_category_missing',
+        text: 'That course category is no longer available. Please choose another one:',
+        replyMarkup: { inline_keyboard: [...buildTelegramCategoryRows(categories), [mainMenuBtn]] }
+      };
+    }
+    const { category, documents, courses, links } = offerings;
+    const rows = [];
+    for (const doc of documents) {
+      rows.push([{ text: truncateUtf8Bytes(`📘 ${doc.title}`, 60), callback_data: `course_src:${doc.sourceId}` }]);
+    }
+    for (const course of courses) {
+      rows.push([{ text: truncateUtf8Bytes(`🎓 ${course.name}`, 60), callback_data: `crs:${course.id}` }]);
+    }
+    for (const link of links.slice(0, 3)) {
+      rows.push([{ text: truncateUtf8Bytes(`🔗 ${link.title}`, 60), url: link.url }]);
+    }
+    const heading = `<b>${e(`${category.emoji ? `${category.emoji} ` : ''}${category.name}`)}</b>`;
+    const intro = category.description ? `\n${e(category.description)}` : '';
+    const hasItems = documents.length + courses.length > 0;
+    if (!hasItems) rows.push([{ text: '👤 Talk to Human', callback_data: 'cmd_human' }]);
+    rows.push([{ text: '⬅️ All Categories', callback_data: 'menu:course_details' }, mainMenuBtn]);
+    return {
+      type: 'catalog_category',
+      categoryId: category.id,
+      text: hasItems
+        ? `${heading}${intro}\n\nChoose a course to see its details:`
+        : `${heading}${intro}\n\nCourse details for ${e(category.name)} are being updated. Our team can share them with you right away.`,
+      replyMarkup: { inline_keyboard: rows },
+      itemsCount: documents.length + courses.length
+    };
+  }
+
+  if (step.kind === 'course') {
+    const course = await courseCatalog.getCourse(workspaceId, step.courseId);
+    if (!course || !course.is_active) {
+      return {
+        type: 'catalog_course_missing',
+        text: 'That course is no longer listed. Please choose another one.',
+        replyMarkup: { inline_keyboard: [[{ text: '⬅️ All Categories', callback_data: 'menu:course_details' }, mainMenuBtn]] }
+      };
+    }
+    const lines = [`<b>${e(course.name)}</b>`, `Category: ${e(course.category_name)}`];
+    if (course.duration_text) lines.push(`⏱ ${e(course.duration_text)}`);
+    lines.push(`💰 Fee: ${e(course.fee_text || 'On request')}`);
+    if (course.description) lines.push('', e(course.description));
+    const rows = [];
+    if (course.page_url) rows.push([{ text: '🌐 View Course Page', url: course.page_url }]);
+    if (course.knowledge_source_id) {
+      rows.push([{ text: '📄 Course Details & Brochure', callback_data: `course_src:${course.knowledge_source_id}` }]);
+    }
+    const links = await courseCatalog.listLinks(workspaceId, { activeOnly: true, courseId: course.id }).catch(() => []);
+    for (const link of links.slice(0, 3)) {
+      rows.push([{ text: truncateUtf8Bytes(`🔗 ${link.title}`, 60), url: link.url }]);
+    }
+    rows.push([
+      { text: truncateUtf8Bytes(`⬅️ Back to ${course.category_name}`, 60), callback_data: `cat:${course.category_id}` },
+      mainMenuBtn
+    ]);
+    return {
+      type: 'catalog_course',
+      courseId: course.id,
+      title: course.name,
+      text: lines.join('\n'),
+      replyMarkup: { inline_keyboard: rows }
+    };
+  }
+  return null;
+}
+
+/** Category named by a typed message such as "aws", "AWS courses" or "Full Stack". */
+async function findTypedCatalogCategory(workspaceId, text) {
+  const clean = stripLeadingMenuEmoji(text).replace(/\s+(courses?|programs?|training)$/i, '').trim();
+  if (!clean || clean.length > 40) return null;
+  const categories = await listTelegramCatalogCategories(workspaceId);
+  const squashed = clean.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  return categories.find((c) => c.name.toLowerCase().replace(/[^a-z0-9]+/g, '') === squashed || c.slug.replace(/-/g, '') === squashed) || null;
 }
 
 async function dismissLegacyReplyKeyboardIfNeeded({
@@ -1849,7 +2024,7 @@ const CALLBACK_ALIASES = {
 
 function mapTelegramCallbackText(data, buttonLabel = null) {
   const raw = String(data || '').trim();
-  if (/^(course_src|course_pdf):[0-9a-f-]{36}$/i.test(raw)) {
+  if (/^(course_src|course_pdf|cat|crs):[0-9a-f-]{36}$/i.test(raw)) {
     return raw;
   }
   const normalized = CALLBACK_ALIASES[raw.toLowerCase()] || raw;
@@ -2104,7 +2279,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
       const responseText = cmdToken === 'menu'
         ? 'Please select an option below to get started.'
         : baseWelcome;
-      const replyMarkup = buildTelegramMainMenuMarkup();
+      const replyMarkup = await buildWorkspaceMainMenuMarkup(wsId);
       await sendTrackedReply(chatId, responseText, botToken, {
         botChannelId: effectiveBotKey,
         telegramUserId: participantId,
@@ -2138,7 +2313,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
         ? await renderCommandResponse(rawHelpText, fullName, effectiveBotKey, wsId)
         : null;
       const helpText = customHelp || `Hi ${fullName}! Use any button below (Course Details, Fees, Online Classes, Class Timings, About Company, Talk to Human, Explore All Courses, or Main Menu), or type any question directly.`;
-      const replyMarkup = buildTelegramMainMenuMarkup();
+      const replyMarkup = await buildWorkspaceMainMenuMarkup(wsId);
       await sendTrackedReply(chatId, helpText, botToken, {
         botChannelId: effectiveBotKey,
         telegramUserId: participantId,
@@ -2187,6 +2362,22 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
       return { type: 'escalated', reply: escalationReply, leadId: lead.id, leadStatus: 'escalated' };
     }
 
+    if (cmdToken === 'stopjobs' || cmdToken === 'startjobs') {
+      const stopping = cmdToken === 'stopjobs';
+      await require('./dailyJobs/leads').setLeadOptOut(wsId, chatId, stopping);
+      const responseText = stopping
+        ? 'You will not get daily job updates any more. Send /startjobs if you want them again.'
+        : 'Daily job updates are on. Send /stopjobs to stop them at any time.';
+      await sendTrackedReply(chatId, responseText, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      return { type: 'command', command: cmdToken, reply: responseText, leadId: lead.id };
+    }
+
     if (cmdRow) {
       const responseText = await renderCommandResponse(cmdRow.response_text, fullName, effectiveBotKey, wsId);
       const parsedMarkup = parseJsonField(cmdRow.reply_markup_json, null);
@@ -2218,9 +2409,15 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
 
   const coursePdfMatch = String(callbackData || trimmed).trim().match(/^course_pdf:([0-9a-f-]{36})$/i);
   const courseSrcMatch = String(callbackData || trimmed).trim().match(/^course_src:([0-9a-f-]{36})$/i);
+  const catalogCategoryMatch = String(callbackData || trimmed).trim().match(/^cat:([0-9a-f-]{36})$/i);
+  const catalogCourseMatch = String(callbackData || trimmed).trim().match(/^crs:([0-9a-f-]{36})$/i);
+  const typedCatalogCategory = !topicId && !callbackData && !catalogCategoryMatch && !catalogCourseMatch
+    ? await findTypedCatalogCategory(wsId, mappedText).catch(() => null)
+    : null;
+  const isCatalogAction = Boolean(catalogCategoryMatch || catalogCourseMatch || typedCatalogCategory);
   const isInlineButton = source === 'inline_button';
-  const isGreeting = !topicId && !coursePdfMatch && !courseSrcMatch && /^(hi+|hello+|hey+|good morning|good afternoon|good evening|howdy|namaste|menu|options|start over)(\s+(there|bot|team|assistant))?[!. ,]*$/i.test(mappedText);
-  const isMenuAction = isInlineButton || Boolean(topicId) || isGreeting || Boolean(coursePdfMatch) || Boolean(courseSrcMatch);
+  const isGreeting = !topicId && !coursePdfMatch && !courseSrcMatch && !isCatalogAction && /^(hi+|hello+|hey+|good morning|good afternoon|good evening|howdy|namaste|menu|options|start over)(\s+(there|bot|team|assistant))?[!. ,]*$/i.test(mappedText);
+  const isMenuAction = isInlineButton || Boolean(topicId) || isGreeting || Boolean(coursePdfMatch) || Boolean(courseSrcMatch) || isCatalogAction;
   if (!cfg.autoReplyEnabled || (lead.bot_paused === 1 && !isMenuAction)) {
     logger.info('telegram_inbound_ignored', {
       reason: lead.bot_paused === 1 ? 'bot_paused' : 'auto_reply_disabled',
@@ -2234,7 +2431,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     await execute("UPDATE telegram_leads SET bot_paused = 0, updated_at = NOW() WHERE id = $1", [lead.id]);
   }
 
-  if (!topicId && !coursePdfMatch && !courseSrcMatch && await isHumanEscalationRequested(mappedText, effectiveBotKey, wsId)) {
+  if (!topicId && !coursePdfMatch && !courseSrcMatch && !isCatalogAction && await isHumanEscalationRequested(mappedText, effectiveBotKey, wsId)) {
     const escalationReply = await getHumanEscalationMessage(fullName, effectiveBotKey, wsId);
     await execute("UPDATE telegram_leads SET status = 'escalated', bot_paused = 1, updated_at = NOW() WHERE id = $1", [lead.id]);
     await sendTrackedReply(chatId, escalationReply, botToken, {
@@ -2268,7 +2465,7 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
         ? 'Please select an option below to get started.'
         : `Hi ${fullName}! How can I help you today? Feel free to choose an option below or type your question.`;
     const menuMarkup = isMenuShortcut || shouldShowWelcomeBanner
-      ? buildTelegramMainMenuMarkup()
+      ? await buildWorkspaceMainMenuMarkup(wsId)
       : addTelegramConversationNavigation(null);
     await sendTrackedReply(chatId, greetingText, botToken, {
       botChannelId: effectiveBotKey,
@@ -2416,6 +2613,34 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
     return { type: 'course_pdf_sent', sourceId, fileName: pdfAccess.fileName, messageId: docMsgId, leadId: lead.id };
   }
 
+  // Shared course catalog: Course Details -> categories, category -> its courses, course card
+  if (topicId === 'menu:course_details' || isCatalogAction) {
+    const step = catalogCourseMatch
+      ? { kind: 'course', courseId: catalogCourseMatch[1] }
+      : catalogCategoryMatch
+        ? { kind: 'category', categoryId: catalogCategoryMatch[1] }
+        : typedCatalogCategory
+          ? { kind: 'category', categoryId: typedCatalogCategory.id }
+          : { kind: 'categories' };
+    const catalogReply = await buildTelegramCatalogStep(wsId, step).catch((err) => {
+      logger.warn('telegram_catalog_step_failed', { workspaceId: wsId, kind: step.kind, errorCode: err.code || null });
+      return null;
+    });
+    if (catalogReply) {
+      await sendTrackedReply(chatId, catalogReply.text, botToken, {
+        botChannelId: effectiveBotKey,
+        telegramUserId: participantId,
+        replyMarkup: catalogReply.replyMarkup,
+        senderName: cfg.botName,
+        simulate: source === 'simulator',
+        workspaceId: wsId
+      });
+      await execute("UPDATE telegram_leads SET status = 'contacted', updated_at = NOW() WHERE id = $1 AND status = 'new'", [lead.id]);
+      const { text: catalogText, replyMarkup: _catalogMarkup, ...catalogMeta } = catalogReply;
+      return { ...catalogMeta, reply: catalogText, leadId: lead.id };
+    }
+  }
+
   // Dynamic Course Details menu
   if (topicId === 'menu:course_details' && typeof messagingKnowledge.listKnowledgeCourses === 'function') {
     const courses = await messagingKnowledge.listKnowledgeCourses({
@@ -2468,6 +2693,11 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
       sourceId: matchedCourseId
     });
     if (course) {
+      const sourceCategory = await courseCatalog.getSourceCategory(wsId, course.sourceId).catch(() => null);
+      if (sourceCategory && course.title.toLowerCase().replace(/[^a-z0-9]+/g, '') === sourceCategory.name.toLowerCase().replace(/[^a-z0-9]+/g, '')) {
+        // Brochure header only names the category (e.g. "CERTIFIED AWS PROGRAM"): use the file name.
+        course.title = courseCatalog.titleFromFileName(course.sourceName, course.title);
+      }
       const lines = [
         `<b>${course.title}</b>`,
         '',
@@ -2488,7 +2718,9 @@ async function handleIncomingTelegramMessage({ chatId, botChannelId = '', userna
         inlineRows.push([{ text: '📄 Download Course PDF', callback_data: `course_pdf:${course.sourceId}` }]);
       }
       inlineRows.push([
-        { text: '⬅️ Back to Courses', callback_data: 'menu:course_details' },
+        sourceCategory
+          ? { text: truncateUtf8Bytes(`⬅️ Back to ${sourceCategory.name}`, 60), callback_data: `cat:${sourceCategory.id}` }
+          : { text: '⬅️ Back to Courses', callback_data: 'menu:course_details' },
         { text: '🏠 Main Menu', callback_data: 'cmd_menu' }
       ]);
 
@@ -3265,6 +3497,8 @@ function stopTelegramPolling() {
 
 module.exports = {
   TELEGRAM_MAIN_MENU_ROWS,
+  buildWorkspaceMainMenuMarkup,
+  buildTelegramCatalogStep,
   verifyTelegramBot,
   verifyTelegramChannel,
   resolveBotChannelRow,
